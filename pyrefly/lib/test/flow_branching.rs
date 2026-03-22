@@ -2014,8 +2014,9 @@ def name_not_assigned_in_finally(flag: bool) -> int:
     return sent
 
 def suppressed_by_context_manager() -> None:
+    manager = suppress(ValueError)
     try:
-        with suppress(ValueError):
+        with manager:
             raise ValueError()
         x = 1
     finally:
@@ -2051,8 +2052,9 @@ def raises_in_else(flag: bool) -> None:
 
 def break_inside_statement(flag: bool) -> None:
     x = 1
+    items = range(3)
     try:
-        for _ in range(3):
+        for _ in items:
             if flag:
                 break
         x = 2
@@ -4797,6 +4799,127 @@ def main(resolve: bool) -> None:
         except Exception:
             foo()
     print(node)
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/2845
+testcase!(
+    test_try_finally_preserves_pre_try_possibility_from_terminating_except,
+    r#"
+from typing import assert_type
+
+def something_that_might_throw() -> None:
+    raise Exception()
+
+class Thing:
+    def something(self) -> None:
+        pass
+
+def blah() -> None:
+    x = None
+    try:
+        something_that_might_throw()
+        if x is None:
+            x = Thing()
+    except Exception:
+        raise
+    finally:
+        assert_type(x, Thing | None)
+        x.something()  # E: Object of class `NoneType` has no attribute `something`
+
+def without_handler() -> None:
+    x = None
+    try:
+        something_that_might_throw()
+        if x is None:
+            x = Thing()
+    finally:
+        assert_type(x, Thing | None)
+        x.something()  # E: Object of class `NoneType` has no attribute `something`
+    assert_type(x, Thing)
+"#,
+);
+
+testcase!(
+    test_try_finally_implicit_exception_flows,
+    r#"
+from typing import Literal, assert_type
+
+def may_raise() -> None: ...
+
+def intermediate_assignment() -> None:
+    x = None
+    try:
+        x = 1
+        may_raise()
+        x = "done"
+    finally:
+        assert_type(x, Literal[1, "done"])
+    assert_type(x, Literal["done"])
+
+def attribute_access(obj: object) -> None:
+    x = None
+    try:
+        x = 1
+        obj.__class__
+        x = "done"
+    finally:
+        assert_type(x, Literal[1, "done"])
+
+def subscript_access(values: list[int]) -> None:
+    x = None
+    try:
+        x = 1
+        values[0]
+        x = "done"
+    finally:
+        assert_type(x, Literal[1, "done"])
+
+def argument_evaluation() -> None:
+    x = 0
+    try:
+        (x := 1, may_raise(), x := 2)
+    finally:
+        assert_type(x, Literal[1, 2])
+
+def non_raising_assignment() -> None:
+    x = None
+    try:
+        x = 1
+    finally:
+        assert_type(x, Literal[1])
+
+def nested_finally() -> None:
+    x = None
+    try:
+        try:
+            x = 1
+            may_raise()
+            x = "done"
+        finally:
+            assert_type(x, Literal[1, "done"])
+    finally:
+        assert_type(x, Literal[1, "done"])
+    assert_type(x, Literal["done"])
+
+def deferred_function() -> None:
+    x = None
+    try:
+        def inner() -> None:
+            may_raise()
+        x = 1
+    finally:
+        assert_type(x, Literal[1])
+
+def cleanup_assignment() -> None:
+    x = None
+    try:
+        may_raise()
+        x = 1
+    finally:
+        assert_type(x, Literal[1] | None)
+        x = 2
+    assert_type(x, Literal[2])
 "#,
 );
 
