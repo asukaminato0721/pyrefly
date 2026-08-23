@@ -39,6 +39,121 @@ assert_type(x, list[Any])
 );
 
 testcase!(
+    test_sum_empty_list,
+    r#"
+from typing import Any, Literal, assert_type
+x = []
+y = sum(x)
+assert_type(x, list[Any])
+assert_type(y, Literal[0] | Any)
+x.append(100)
+x.append(1.5)
+
+x2 = []
+y2 = sum(x2, 0)
+assert_type(x2, list[Any])
+assert_type(y2, int | Any)
+"#,
+);
+
+testcase!(
+    test_ambiguous_overload_on_empty_list_does_not_pin,
+    r#"
+from collections.abc import Iterable
+from typing import Any, Literal, assert_type, overload
+
+@overload
+def diff_ret(a: list[int]) -> int: ...
+@overload
+def diff_ret(a: list[str]) -> str: ...
+def diff_ret(a) -> int | str: ...
+
+@overload
+def same_ret(a: list[int]) -> None: ...
+@overload
+def same_ret(a: list[str]) -> None: ...
+def same_ret(a) -> None: ...
+
+@overload
+def narrowed_same_ret(a: Iterable[Literal[1, 2]]) -> int: ...
+@overload
+def narrowed_same_ret(a: Iterable[int]) -> int: ...
+def narrowed_same_ret(a) -> int: ...
+
+@overload
+def agreed_param(a: list[int], b: int) -> None: ...
+@overload
+def agreed_param(a: list[int], b: str) -> None: ...
+def agreed_param(a, b) -> None: ...
+
+def test(q):
+    x1 = []
+    assert_type(diff_ret(x1), Any)
+    assert_type(x1, list[Any])
+
+    x2 = []
+    assert_type(same_ret(x2), None)
+    assert_type(x2, list[Any])
+
+    x3 = []
+    assert_type(narrowed_same_ret(x3), int)
+    assert_type(x3, list[Any])
+
+    x4 = []
+    agreed_param(x4, q)
+    assert_type(x4, list[int])
+"#,
+);
+
+testcase!(
+    test_ambiguous_overload_on_partial_generic_receiver,
+    r#"
+from typing import Any, assert_type, overload
+
+class Box[T]:
+    @overload
+    def get(self: "Box[int]") -> int: ...
+    @overload
+    def get(self: "Box[str]") -> str: ...
+    def get(self) -> int | str: ...
+
+b = Box()
+assert_type(b.get(), Any)
+assert_type(b, Box[Any])
+"#,
+);
+
+testcase!(
+    test_bounded_partial_quantified_overload,
+    r#"
+from collections.abc import Iterable
+from typing import Any, assert_type, overload
+
+def make[T: int]() -> list[T]: ...
+
+@overload
+def accept_int_or_str(a: Iterable[int]) -> int: ...
+@overload
+def accept_int_or_str(a: Iterable[str]) -> str: ...
+def accept_int_or_str(a) -> int | str: ...
+
+@overload
+def accept_bool_or_int(a: Iterable[bool]) -> str: ...
+@overload
+def accept_bool_or_int(a: Iterable[int]) -> int: ...
+def accept_bool_or_int(a) -> int | str: ...
+
+x1 = make()
+assert_type(accept_int_or_str(x1), int)
+assert_type(x1, list[int])
+
+x2 = make()
+assert_type(accept_bool_or_int(x2), Any)
+assert_type(x2, list[Any])
+"#,
+);
+
+testcase!(
     test_simple_int_operation_in_loop,
     r#"
 from typing import assert_type, Literal
@@ -78,6 +193,17 @@ x = []
 def f(x: list[Literal[4]]): ...
 f(x)
 assert_type(x, list[Literal[4]])
+"#,
+);
+
+testcase!(
+    test_empty_list_literal_union_check,
+    r#"
+from typing import Literal, assert_type
+x = []
+def f(x: list[Literal[1, 2]]): ...
+f(x)
+assert_type(x, list[Literal[1, 2]])
 "#,
 );
 

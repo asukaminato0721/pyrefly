@@ -1238,6 +1238,58 @@ impl Solver {
         result
     }
 
+    /// Materializes gradual types and unsolved partial variables (`PartialContained` and
+    /// `PartialQuantified`) in `ty` for overload disambiguation, returning the materialized
+    /// type and whether anything was materialized.
+    pub(crate) fn materialize_for_overload(&self, ty: &Type, env: &dyn TypeEnv) -> (Type, bool) {
+        if !ty.may_contain_placeholder_var() {
+            let materialized = ty.materialize(env);
+            let changed = *ty != materialized;
+            return (materialized, changed);
+        }
+        let expanded = self.expand(ty.clone(), env);
+        let mut has_partial = false;
+        let mut replaced = expanded.clone();
+        replaced.transform_mut(&mut |t| {
+            if let Type::Var(v) = t {
+                let lock = self.variables.lock();
+                let variable = lock.get(*v);
+                match &*variable {
+                    Variable::PartialContained(_) => {
+                        has_partial = true;
+                        *t = self.heap.mk_any_implicit();
+                    }
+                    Variable::PartialQuantified(q) => {
+                        has_partial = true;
+                        let q = q.clone();
+                        drop(variable);
+                        drop(lock);
+                        let materialized =
+                            quantified_gradual_type_without_default(&q, env).materialize(env);
+                        *t = match q.restriction(env).into_owned() {
+                            Restriction::Bound(bound)
+                                if !matches!(bound, Type::IntTuple(ref shape) if shape.is_shapeless()) =>
+                            {
+                                self.heap
+                                    .mk_intersect(vec![materialized.clone(), bound], materialized)
+                            }
+                            Restriction::Constraints(cs) if !cs.is_empty() => {
+                                let bound = unions(cs, env, &self.heap);
+                                self.heap
+                                    .mk_intersect(vec![materialized.clone(), bound], materialized)
+                            }
+                            _ => materialized,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let materialized = replaced.materialize(env);
+        let changed = has_partial || expanded != materialized;
+        (materialized, changed)
+    }
+
     /// Finish the type returned from a function call.
     pub(crate) fn for_return_boundary(
         &self,

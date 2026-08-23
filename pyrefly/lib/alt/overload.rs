@@ -1096,6 +1096,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 }
             }
+            // Placeholder vars from arguments (or `self`) that disagreed across candidate
+            // overloads and were materialized in Step 5. If multiple overloads still survive
+            // Step 5, the call is ambiguous and must not pin these vars to a single overload.
+            let mut ambiguous_vars: Vec<Var> = Vec::new();
             if matched_overloads.len() > 1 {
                 // Step 5: for each overload, check whether it's the case that all possible
                 // materializations of each argument are assignable to the corresponding parameter.
@@ -1107,6 +1111,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // ambiguity in overload selection. This matches pyright, mypy, and ty.
                 let owner = Owner::new();
                 let mut changed = false;
+                let mut collect_ambiguous_vars = |ty: &Type| {
+                    for var in ty.collect_maybe_placeholder_vars() {
+                        if !ambiguous_vars.contains(&var) {
+                            ambiguous_vars.push(var);
+                        }
+                    }
+                };
                 let should_materialize = |position| {
                     let mut param_types = matched_overloads
                         .iter()
@@ -1139,6 +1150,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let changed = &materialized != first;
                     Some((owner.push(materialized), changed))
                 };
+                let materialized_self_obj = self_obj.map(|obj| {
+                    if !should_materialize(ArgumentKey::Positional(0)) {
+                        obj.clone()
+                    } else {
+                        let (materialized, self_changed) =
+                            self.solver().materialize_for_overload(obj, self);
+                        if self_changed {
+                            changed = true;
+                            collect_ambiguous_vars(obj);
+                        }
+                        materialized
+                    }
+                });
                 let self_offset = usize::from(self_obj.is_some());
                 // Re-inferring an expression without a hint can manufacture gradual ambiguity.
                 // Use an agreed lambda type when available, but materialize any genuine `Any`.
@@ -1159,7 +1183,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         } else {
                             arg.materialize(self, &materialize_errors, &owner, self)
                         };
-                        changed |= arg_changed;
+                        if arg_changed {
+                            changed = true;
+                            let (CallArg::Arg(value) | CallArg::Star(value, _)) = arg;
+                            if let TypeOrExpr::Type(ty, _) = value.as_type_or_expr() {
+                                collect_ambiguous_vars(ty);
+                            }
+                        }
                         materialized_arg
                     })
                     .collect::<Vec<_>>();
@@ -1184,7 +1214,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         } else {
                             kw.materialize(self, &materialize_errors, &owner, self)
                         };
-                        changed |= arg_changed;
+                        if arg_changed {
+                            changed = true;
+                            if let TypeOrExpr::Type(ty, _) = kw.value.as_type_or_expr() {
+                                collect_ambiguous_vars(ty);
+                            }
+                        }
                         materialized_kw
                     })
                     .collect::<Vec<_>>();
@@ -1221,7 +1256,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             let res = self.call_overload(
                                 o.func,
                                 metadata,
-                                self_obj,
+                                materialized_self_obj.as_ref(),
                                 &materialized_args,
                                 &materialized_keywords,
                                 arguments_range,
@@ -1238,6 +1273,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let _ = matched_overloads.split_off(split_point);
                 }
             }
+            let is_ambiguous = matched_overloads.len() > 1;
             let selected_overload = self.disambiguate_overload_results(
                 &matched_overloads
                     .iter()
@@ -1250,6 +1286,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .into_iter()
                     .nth(idx)
                     .expect("Could not find selected overload");
+                let ambiguous_snapshot =
+                    is_ambiguous.then(|| self.solver().snapshot_exact_vars(&ambiguous_vars));
                 let snapshot = self.solver().snapshot_reachable_vars(
                     &hint
                         .iter()
@@ -1268,6 +1306,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     Some(&overload.defaults_used),
                     ctor_targs,
                 );
+                if let Some(ambiguous_snapshot) = ambiguous_snapshot {
+                    self.solver().restore_vars(ambiguous_snapshot);
+                }
                 (
                     // The contextual pass may legitimately introduce late resolution errors, so
                     // we only fall back to the no-hint version on hard call errors. See

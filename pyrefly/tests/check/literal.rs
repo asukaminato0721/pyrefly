@@ -566,17 +566,17 @@ def big(x: Literal[
 );
 
 testcase!(
-    bug = "Bad interaction between overload resolution and partial type inference",
     test_partial_inference_literalstring_join,
     r#"
-from typing import assert_type, LiteralString, reveal_type
+from typing import Any, assert_type, LiteralString
 
 def f(x1: list[str], x2: list[LiteralString]):
     x3 = []
     assert_type(", ".join(x1), str)
     assert_type(", ".join(x2), LiteralString)
-    # This is wrong: we should not assume `join`'s `LiteralString` overload is matched.
-    reveal_type(", ".join(x3))  # E: revealed type: LiteralString
+    assert_type(", ".join(x3), Any)
+    assert_type(x3, list[Any])
+    x3.append(x1[0])
     "#,
 );
 

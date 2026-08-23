@@ -189,22 +189,6 @@ impl<'a> CallValue<'a> {
                 .into_ty(),
         }
     }
-
-    fn transform<Ans: LookupAnswer>(
-        &self,
-        solver: &AnswersSolver<Ans>,
-        errors: &ErrorCollector,
-        owner: &'a Owner<Type>,
-        transformation: impl Fn(&Type) -> Type,
-    ) -> (Self, bool) {
-        let ty = self.infer(solver, errors);
-        let transformed = transformation(&ty);
-        let changed = ty != transformed;
-        (
-            Self::Plain(TypeOrExpr::Type(owner.push(transformed), self.range())),
-            changed,
-        )
-    }
 }
 
 /// Owns argument caches for contextual attempts made by one constructor invocation.
@@ -470,27 +454,29 @@ impl<'a> CallKeyword<'a> {
         owner: &'a Owner<Type>,
         env: &dyn TypeEnv,
     ) -> (Self, bool) {
-        let transformation = |ty: &Type| {
-            if self.arg.is_none() && ty.is_any() {
-                // See test::overload::test_kwargs_materialization - we need to turn this
-                // into Mapping[str, Any] to correctly materialize the `**kwargs` type.
-                solver
-                    .heap
-                    .mk_class_type(solver.stdlib.mapping(
-                        solver.heap.mk_class_type(solver.stdlib.str().clone()),
-                        ty.clone(),
-                    ))
-                    .materialize(env)
-            } else {
-                ty.materialize(env)
-            }
+        let ty = self.value.infer(solver, errors);
+        let (materialized, changed) = if self.arg.is_none() && ty.is_any() {
+            // See test::overload::test_kwargs_materialization - we need to turn this
+            // into Mapping[str, Any] to correctly materialize the `**kwargs` type.
+            let mapped = solver
+                .heap
+                .mk_class_type(solver.stdlib.mapping(
+                    solver.heap.mk_class_type(solver.stdlib.str().clone()),
+                    ty.clone(),
+                ))
+                .materialize(env);
+            (mapped, true)
+        } else {
+            solver.solver().materialize_for_overload(&ty, env)
         };
-        let (materialized, changed) = self.value.transform(solver, errors, owner, transformation);
         (
             Self {
                 range: self.range,
                 arg: self.arg,
-                value: materialized,
+                value: CallValue::Plain(TypeOrExpr::Type(
+                    owner.push(materialized),
+                    self.value.range(),
+                )),
             },
             changed,
         )
@@ -574,24 +560,36 @@ impl<'a> CallArg<'a> {
     ) -> (Self, bool) {
         match self {
             Self::Arg(value) => {
-                let (materialized, changed) =
-                    value.transform(solver, errors, owner, |ty| ty.materialize(env));
-                (Self::Arg(materialized), changed)
+                let ty = value.infer(solver, errors);
+                let (materialized, changed) = solver.solver().materialize_for_overload(&ty, env);
+                (
+                    Self::Arg(CallValue::Plain(TypeOrExpr::Type(
+                        owner.push(materialized),
+                        value.range(),
+                    ))),
+                    changed,
+                )
             }
             Self::Star(value, range) => {
-                let (materialized, changed) = value.transform(solver, errors, owner, |ty| {
-                    if ty.is_any() {
-                        // See test::overload::test_varargs_materialization - we need to turn this
-                        // into Iterable[Any] to correctly materialize the `*args` type.
-                        solver
-                            .heap
-                            .mk_class_type(solver.stdlib.iterable(ty.clone()))
-                            .materialize(env)
-                    } else {
-                        ty.materialize(env)
-                    }
-                });
-                (Self::Star(materialized, *range), changed)
+                let ty = value.infer(solver, errors);
+                let (materialized, changed) = if ty.is_any() {
+                    // See test::overload::test_varargs_materialization - we need to turn this
+                    // into Iterable[Any] to correctly materialize the `*args` type.
+                    let iterable = solver
+                        .heap
+                        .mk_class_type(solver.stdlib.iterable(ty.clone()))
+                        .materialize(env);
+                    (iterable, true)
+                } else {
+                    solver.solver().materialize_for_overload(&ty, env)
+                };
+                (
+                    Self::Star(
+                        CallValue::Plain(TypeOrExpr::Type(owner.push(materialized), value.range())),
+                        *range,
+                    ),
+                    changed,
+                )
             }
         }
     }
