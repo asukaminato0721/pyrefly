@@ -96,6 +96,7 @@ mod sklearn;
 mod slots;
 mod sqlalchemy;
 mod state;
+mod struct_format;
 mod subscript_narrow;
 mod suppression;
 mod sys_info;

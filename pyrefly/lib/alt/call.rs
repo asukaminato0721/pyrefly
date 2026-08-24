@@ -3828,6 +3828,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     &callee.expr.arguments.keywords,
                     errors,
                 );
+                if let Some(result) = self.try_call_struct_function(
+                    ty,
+                    &args,
+                    &kws,
+                    callee.expr.func.range(),
+                    callee.expr.arguments.range(),
+                    hint,
+                    errors,
+                ) {
+                    return result;
+                }
                 match ty.callee_kind(self) {
                 Some(CalleeKind::Function(FunctionKind::AssertType)) => self
                     .call_assert_type(

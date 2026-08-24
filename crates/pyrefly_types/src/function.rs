@@ -563,6 +563,11 @@ pub enum FunctionKind {
     InspectUnwrap,
     FunctoolsWraps,
     FunctoolsUpdateWrapper,
+    StructPack,
+    StructPackInto,
+    StructUnpack,
+    StructUnpackFrom,
+    StructIterUnpack,
     Final,
     RuntimeCheckable,
     Synthesized(Arc<FuncSymbol>),
@@ -665,6 +670,11 @@ impl FunctionKind {
             ("inspect", "unwrap") => Self::InspectUnwrap,
             ("functools", "wraps") => Self::FunctoolsWraps,
             ("functools", "update_wrapper") => Self::FunctoolsUpdateWrapper,
+            ("_struct", "pack") => Self::StructPack,
+            ("_struct", "pack_into") => Self::StructPackInto,
+            ("_struct", "unpack") => Self::StructUnpack,
+            ("_struct", "unpack_from") => Self::StructUnpackFrom,
+            ("_struct", "iter_unpack") => Self::StructIterUnpack,
             ("typing" | "typing_extensions", "final") => Self::Final,
             ("typing" | "typing_extensions", "runtime_checkable") => Self::RuntimeCheckable,
             ("typing" | "typing_extensions", "dataclass_transform") => Self::DataclassTransform,
@@ -709,6 +719,11 @@ impl FunctionKind {
             Self::InspectUnwrap => ModuleName::from_str("inspect"),
             Self::FunctoolsWraps => ModuleName::functools(),
             Self::FunctoolsUpdateWrapper => ModuleName::functools(),
+            Self::StructPack
+            | Self::StructPackInto
+            | Self::StructUnpack
+            | Self::StructUnpackFrom
+            | Self::StructIterUnpack => ModuleName::from_str("_struct"),
             Self::RuntimeCheckable => ModuleName::typing(),
             Self::CallbackProtocol(cls) => cls.class_object().module_name(),
             Self::SingleDispatchRegister(_) => ModuleName::functools(),
@@ -754,6 +769,11 @@ impl FunctionKind {
             Self::InspectUnwrap => Cow::Owned(Name::new_static("unwrap")),
             Self::FunctoolsWraps => Cow::Owned(Name::new_static("wraps")),
             Self::FunctoolsUpdateWrapper => Cow::Owned(Name::new_static("update_wrapper")),
+            Self::StructPack => Cow::Owned(Name::new_static("pack")),
+            Self::StructPackInto => Cow::Owned(Name::new_static("pack_into")),
+            Self::StructUnpack => Cow::Owned(Name::new_static("unpack")),
+            Self::StructUnpackFrom => Cow::Owned(Name::new_static("unpack_from")),
+            Self::StructIterUnpack => Cow::Owned(Name::new_static("iter_unpack")),
             Self::RuntimeCheckable => Cow::Owned(Name::new_static("runtime_checkable")),
             Self::CallbackProtocol(_) => Cow::Owned(dunder::CALL),
             Self::SingleDispatchRegister(_) => Cow::Owned(Name::new_static("register")),
@@ -799,6 +819,11 @@ impl FunctionKind {
             Self::InspectUnwrap => None,
             Self::FunctoolsWraps => None,
             Self::FunctoolsUpdateWrapper => None,
+            Self::StructPack
+            | Self::StructPackInto
+            | Self::StructUnpack
+            | Self::StructUnpackFrom
+            | Self::StructIterUnpack => None,
             Self::RuntimeCheckable => None,
             Self::NumbaJit => None,
             Self::NumbaNjit => None,
