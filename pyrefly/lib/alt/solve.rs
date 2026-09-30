@@ -34,7 +34,6 @@ use pyrefly_types::env::TypeEnv;
 use pyrefly_types::facet::FacetChain;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::function::BodyKind;
-use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
@@ -2314,7 +2313,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let is_literal_alias =
             style != TypeAliasStyle::Scoped && matches!(&ty, Type::LiteralAlias(_));
         let untyped = self.untype_opt(ty.clone(), range, errors);
-        let ty = if let Some(untyped) = untyped {
+        let mut ty = if let Some(untyped) = untyped {
             let validated =
                 self.validate_type_form(untyped, range, TypeFormContext::TypeAlias, errors);
             if validated.is_error() {
@@ -2333,6 +2332,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             );
             return TypeAlias::error(name.clone(), style);
         };
+        // Use the declaration module so imports retain the same display identity.
+        if let Type::Union(union) = &mut ty {
+            union.set_display_name((self.module().name(), name.clone()));
+        }
         // An Annotated alias is not a class value, even when its metadata has
         // been interpreted as a shape in this declaration.
         let stored_ty = if let Some(metadata) = annotated_metadata {
@@ -2498,6 +2501,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 format!("Type alias `{name}` exceeds the checker's expansion complexity limit"),
             );
         };
+        // Expansion can expose a union from an inner alias. Display the outer alias name.
+        if let Type::Type(inner) | Type::Annotated(inner, _) = ta.as_type_mut()
+            && let Type::Union(union) = inner.as_mut()
+        {
+            union.set_display_name((self.module().name(), name.clone()));
+        }
 
         // Step 2: Check for cyclic self-references after expansion.
         // If a cycle is found, replace the body with an error type to prevent
@@ -9288,9 +9297,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut aliased_type =
                     self.untype_opt_impl(ta.as_type(), range, errors, context, annotated_metadata)?;
                 if let Type::Union(f) = &mut aliased_type {
-                    f.display_name = IdentityIgnored(
-                        (!ta.is_generic.0).then(|| (self.module().name(), (*ta.name).clone())),
-                    );
+                    if ta.is_generic.0 {
+                        f.take_display();
+                    } else if f.display().is_none() {
+                        f.set_display_name((self.module().name(), (*ta.name).clone()));
+                    }
                 }
                 Some(aliased_type)
             }
