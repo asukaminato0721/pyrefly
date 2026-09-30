@@ -1043,6 +1043,20 @@ def f(x: TA) -> TA:
     )
 }
 
+fn env_with_large_alias_union() -> TestEnv {
+    TestEnv::one(
+        "bar",
+        r#"
+type TA = int | str | bytes
+
+class C: pass
+
+type TB = TA | C
+type TC = TB
+"#,
+    )
+}
+
 testcase!(
     test_alias_union_name,
     env_with_alias(),
@@ -1082,7 +1096,6 @@ c2: Callable[[int], int] = f2  # E: `(x: C | int | str) -> C | int | str` is not
 );
 
 testcase!(
-    bug = "Union alias names are lost when additional members are merged",
     test_alias_display_repeated_composition,
     r#"
 from typing import assert_type, reveal_type
@@ -1092,8 +1105,8 @@ type Alias = int | str | bytes
 def grow(x: Alias | float, y: complex, flag: bool) -> None:
     value = [x if flag else y]
     assert_type(value, list[int | str | bytes | float | complex])
-    reveal_type(value)  # E: revealed type: list[bytes | complex | float | int | str]
-    result: list[None] = value  # E: `list[bytes | complex | float | int | str]` is not assignable to `list[None]`
+    reveal_type(value)  # E: revealed type: list[Alias | complex | float]
+    result: list[None] = value  # E: `list[Alias | complex | float]` is not assignable to `list[None]`
     "#,
 );
 
@@ -1130,6 +1143,34 @@ from b import need
 from c import make
 
 need(make())  # E: Argument `set[TA]` is not assignable to parameter `x` with type `list[TA]` in function `b.need`
+    "#,
+);
+
+testcase!(
+    test_union_display_name_with_pipe_reused,
+    env_with_large_alias_union(),
+    r#"
+from bar import TB
+from typing import Callable
+
+def f3(x: TB | float) -> TB | float:
+  return x
+
+c3: Callable[[int], int] = f3  # E: `(x: TB | float) -> TB | float` is not assignable to `(int) -> int`
+    "#,
+);
+
+testcase!(
+    test_outer_union_alias_display_name,
+    env_with_large_alias_union(),
+    r#"
+from bar import TC
+from typing import Callable
+
+def f(x: TC) -> TC:
+  return x
+
+c: Callable[[int], int] = f  # E: `(x: TC) -> TC` is not assignable to `(int) -> int`
     "#,
 );
 

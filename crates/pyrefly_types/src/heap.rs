@@ -32,7 +32,6 @@ use crate::class::ClassType;
 use crate::dimension::Int;
 use crate::function::Deprecation;
 use crate::function::Function;
-use crate::identity::IdentityIgnored;
 use crate::keywords::CallMetadata;
 use crate::keywords::CallWithMetadata;
 use crate::keywords::KwCall;
@@ -58,6 +57,7 @@ use crate::types::Overload;
 use crate::types::SuperObj;
 use crate::types::Type;
 use crate::types::Union;
+use crate::types::UnionDisplay;
 use crate::types::UnpackKind;
 use crate::types::Var;
 
@@ -149,18 +149,20 @@ impl TypeHeap {
 
     /// Create a `Type::Union` from members.
     pub fn mk_union(&self, members: Vec<Type>) -> Type {
-        Type::Union(Box::new(Union {
-            members,
-            display_name: IdentityIgnored(None),
-        }))
+        Type::Union(Box::new(Union::new(members)))
     }
 
     /// Create a `Type::Union` with a display name.
     pub fn mk_union_with_name(&self, members: Vec<Type>, display_name: (ModuleName, Name)) -> Type {
-        Type::Union(Box::new(Union {
+        Type::Union(Box::new(Union::with_display(
             members,
-            display_name: IdentityIgnored(Some(display_name)),
-        }))
+            UnionDisplay::new(display_name, Box::new([])),
+        )))
+    }
+
+    /// Create a `Type::Union` with structured presentation metadata.
+    pub fn mk_union_with_display(&self, members: Vec<Type>, display: UnionDisplay) -> Type {
+        Type::Union(Box::new(Union::with_display(members, display)))
     }
 
     /// Create a `Type::Callable` from params and return type.
