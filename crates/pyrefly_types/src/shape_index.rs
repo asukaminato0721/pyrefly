@@ -1086,7 +1086,6 @@ mod tests {
 
     use super::*;
     use crate::class::ClassType;
-    use crate::identity::IdentityIgnored;
     use crate::lit_int::LitInt;
     use crate::quantified::AnchorIndex;
     use crate::quantified::Quantified;
@@ -1193,10 +1192,7 @@ mod tests {
     #[test]
     fn empty_integer_union_is_invalid() {
         let env = &TestTypeEnv::new();
-        let empty_union = Type::Union(Box::new(Union {
-            members: Vec::new(),
-            display_name: IdentityIgnored(None),
-        }));
+        let empty_union = Type::Union(Box::new(Union::new(Vec::new())));
         assert_eq!(
             lower_index_type(&empty_union, env),
             IndexTypeLowering::Invalid
