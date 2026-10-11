@@ -2334,6 +2334,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         range: TextRange,
         errors: &ErrorCollector,
     ) -> Type {
+        if let Type::ClassDef(cls) = &decorator
+            && matches!(
+                cls.known(),
+                Some(KnownClass::FunctoolsSingleDispatchMethod | KnownClass::SingleDispatchMethod)
+            )
+        {
+            let mut decoratee = decoratee;
+            if let Some(metadata) = decoratee.toplevel_func_metadata_mut() {
+                metadata.flags.is_singledispatchmethod = true;
+            }
+            return decoratee;
+        }
+        if decorator
+            .toplevel_func_metadata()
+            .is_some_and(|m| matches!(m.kind, FunctionKind::SingleDispatchMethodRegister(..)))
+        {
+            return decoratee;
+        }
         // Bare `@fn.register`: validate the impl's dispatch type against the fallback, then return
         // the impl's own type so direct calls to the registered function are type-checked, rather
         // than the stub `register`'s erased `Callable[..., _T]` return.

@@ -4125,6 +4125,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     )
                 }
+                Some(CalleeKind::Function(FunctionKind::SingleDispatchMethodRegister(target, explicit)))
+                    if let [CallArg::Arg(arg)] = args.as_slice() && kws.is_empty() =>
+                {
+                    let arg = arg.infer(self, errors);
+                    if explicit.is_none()
+                        && let Some((_, dispatch_type)) = self.unwrap_class_object_silently(&arg)
+                    {
+                        self.singledispatchmethod_register(*target, Some(dispatch_type))
+                    } else {
+                        arg
+                    }
+                }
+                _ if ty.toplevel_func_metadata().is_some_and(|m| m.flags.is_singledispatchmethod) => {
+                    self.call_singledispatchmethod(
+                        ty,
+                        &args,
+                        &kws,
+                        callee.expr.func.range(),
+                        callee.expr.arguments.range(),
+                        hint,
+                        errors,
+                    )
+                }
                 // `f.register(C)(impl)`: applying the tagged factory decorator by call.
                 _ if let Some(kw) = ty.kw_call()
                     && matches!(&kw.func_metadata.kind, FunctionKind::SingleDispatchRegister(_))

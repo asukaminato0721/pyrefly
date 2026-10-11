@@ -33,7 +33,7 @@ mod shape_flag;
 mod shape_index;
 mod shape_list_literal;
 mod shaped;
-mod singledispatch;
+pub(crate) mod singledispatch;
 pub(crate) mod solve;
 mod special_calls;
 mod specials;
