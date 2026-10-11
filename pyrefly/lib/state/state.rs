@@ -227,6 +227,8 @@ pub(crate) struct ModuleDeps {
     pub(crate) declarations: SmallSet<DeclarationId>,
     /// Do we depend on module-level Django reverse relation metadata?
     pub(crate) django_relations: bool,
+    /// Do we depend on registrations for method dispatchers?
+    pub(crate) single_dispatch_registry: bool,
 }
 
 /// The exported keys of classes that a module read from another module, or that changed in a
@@ -517,7 +519,8 @@ impl ClassRead {
             | AnyExportedKey::KeyTParamDefault(_)
             | AnyExportedKey::KeySentinelName(_)
             | AnyExportedKey::KeyTParamVariance(_)
-            | AnyExportedKey::KeyDjangoRelations(_) => return None,
+            | AnyExportedKey::KeyDjangoRelations(_)
+            | AnyExportedKey::KeySingleDispatchRegistry(_) => return None,
         };
         Some(Self::kinds(*class, kinds))
     }
@@ -677,6 +680,9 @@ impl ModuleChanges {
         if self.0.django_relations && other.0.django_relations {
             return true;
         }
+        if self.0.single_dispatch_registry && other.0.single_dispatch_registry {
+            return true;
+        }
         for (name, self_dep) in &self.0.names {
             if let Some(other_dep) = other.0.names.get(name) {
                 // Either side is an existence change — overlaps with any
@@ -736,6 +742,9 @@ impl ModuleDeps {
             }
             AnyExportedKey::KeyDjangoRelations(_) => {
                 self.django_relations = true;
+            }
+            AnyExportedKey::KeySingleDispatchRegistry(_) => {
+                self.single_dispatch_registry = true;
             }
             AnyExportedKey::KeyClassField(_)
             | AnyExportedKey::KeyTParams(_)
@@ -801,6 +810,7 @@ impl ModuleDeps {
         self.wildcard |= other.wildcard;
         self.name_set |= other.name_set;
         self.django_relations |= other.django_relations;
+        self.single_dispatch_registry |= other.single_dispatch_registry;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -811,6 +821,7 @@ impl ModuleDeps {
             && self.type_aliases.is_empty()
             && self.declarations.is_empty()
             && !self.django_relations
+            && !self.single_dispatch_registry
     }
 
     /// Check if these dependencies are affected by the given change.
@@ -846,6 +857,9 @@ impl ModuleDeps {
             }
         }
         if self.django_relations && changed.0.django_relations {
+            return true;
+        }
+        if self.single_dispatch_registry && changed.0.single_dispatch_registry {
             return true;
         }
         if self.classes.intersects(&changed.0.classes) {
