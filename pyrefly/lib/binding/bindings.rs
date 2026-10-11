@@ -92,6 +92,7 @@ use crate::binding::binding::BindingDjangoRelations;
 use crate::binding::binding::BindingExpect;
 use crate::binding::binding::BindingExport;
 use crate::binding::binding::BindingLegacyTypeParams;
+use crate::binding::binding::BindingSingleDispatchRegistry;
 use crate::binding::binding::BindingTParamDefault;
 use crate::binding::binding::BindingTParamRestriction;
 use crate::binding::binding::BranchInfo;
@@ -108,11 +109,13 @@ use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClass;
 use crate::binding::binding::KeyClassField;
 use crate::binding::binding::KeyDecoratedFunction;
+use crate::binding::binding::KeyDecorator;
 use crate::binding::binding::KeyDjangoRelations;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::KeyExport;
 use crate::binding::binding::KeyLegacyTypeParams;
 use crate::binding::binding::KeyRead;
+use crate::binding::binding::KeySingleDispatchRegistry;
 use crate::binding::binding::KeyTParamDefault;
 use crate::binding::binding::KeyTParamRestriction;
 use crate::binding::binding::KeyTypeAlias;
@@ -747,6 +750,7 @@ pub(crate) struct BindingsBuilder<'a> {
     unused_imports: Vec<UnusedImport>,
     unused_variables: Vec<UnusedVariable>,
     django_relation_classes: Vec<DjangoRelationClass>,
+    pub(super) single_dispatch_registrations: Vec<(Idx<KeyDecorator>, Idx<KeyDecoratedFunction>)>,
     pytest_info: Option<crate::binding::pytest::PytestBindingInfo>,
     /// Names that a function or class body declares `global`.
     global_declarations: SmallSet<Name>,
@@ -1519,6 +1523,7 @@ impl Bindings {
             unused_imports: Vec::new(),
             unused_variables: Vec::new(),
             django_relation_classes: Vec::new(),
+            single_dispatch_registrations: Vec::new(),
             pytest_info,
             global_declarations: SmallSet::new(),
             environment_definitions: SmallMap::new(),
@@ -1696,6 +1701,12 @@ impl Bindings {
         let functools_wrapper_mutation = builder.table.insert(
             Key::FunctoolsWrapperMutation(x.range),
             Binding::FunctoolsWrapperMutation(builder.has_functools_wrapper_mutation),
+        );
+        builder.table.insert(
+            KeySingleDispatchRegistry,
+            BindingSingleDispatchRegistry {
+                registrations: builder.single_dispatch_registrations.into_boxed_slice(),
+            },
         );
         builder.table.insert(
             KeyDjangoRelations,

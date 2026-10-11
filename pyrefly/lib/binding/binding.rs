@@ -85,6 +85,7 @@ use starlark_map::small_set::SmallSet;
 
 use crate::alt::class::class_field::ClassField;
 use crate::alt::class::variance_inference::VarianceMap;
+use crate::alt::singledispatch::SingleDispatchRegistry;
 use crate::alt::solve::TypeFormContext;
 use crate::alt::types::abstract_class::AbstractClassMembers;
 use crate::alt::types::class_bases::ClassBases;
@@ -138,6 +139,7 @@ assert_bytes!(KeyClassMetadata, 8);
 assert_bytes!(KeyClassDeprecation, 8);
 assert_bytes!(BindingClassDeprecation, 4);
 assert_bytes!(KeyDjangoRelations, 0);
+assert_bytes!(KeySingleDispatchRegistry, 0);
 assert_bytes!(KeyClassMro, 8);
 assert_bytes!(KeyClassDisjointBase, 8);
 assert_bytes!(KeyAbstractClassCheck, 8);
@@ -195,6 +197,7 @@ pub(crate) enum AnyIdx {
     KeyClassMetadata(Idx<KeyClassMetadata>),
     KeyClassDeprecation(Idx<KeyClassDeprecation>),
     KeyDjangoRelations(Idx<KeyDjangoRelations>),
+    KeySingleDispatchRegistry(Idx<KeySingleDispatchRegistry>),
     KeyClassMro(Idx<KeyClassMro>),
     KeyClassDisjointBase(Idx<KeyClassDisjointBase>),
     KeyAbstractClassCheck(Idx<KeyAbstractClassCheck>),
@@ -266,6 +269,9 @@ macro_rules! dispatch_anyidx {
             }
             AnyIdx::KeyDjangoRelations(idx) => {
                 $self.$method::<$crate::binding::binding::KeyDjangoRelations>(*idx)
+            }
+            AnyIdx::KeySingleDispatchRegistry(idx) => {
+                $self.$method::<$crate::binding::binding::KeySingleDispatchRegistry>(*idx)
             }
             AnyIdx::KeyClassMro(idx) => {
                 $self.$method::<$crate::binding::binding::KeyClassMro>(*idx)
@@ -352,6 +358,9 @@ macro_rules! dispatch_anyidx {
             AnyIdx::KeyDjangoRelations(idx) => {
                 $self.$method::<$crate::binding::binding::KeyDjangoRelations>(*idx, $($args),+)
             }
+            AnyIdx::KeySingleDispatchRegistry(idx) => {
+                $self.$method::<$crate::binding::binding::KeySingleDispatchRegistry>(*idx, $($args),+)
+            }
             AnyIdx::KeyClassMro(idx) => {
                 $self.$method::<$crate::binding::binding::KeyClassMro>(*idx, $($args),+)
             }
@@ -414,6 +423,7 @@ impl DisplayWith<Bindings> for AnyIdx {
             Self::KeyClassMetadata(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyClassDeprecation(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyDjangoRelations(idx) => write!(f, "{}", ctx.display(*idx)),
+            Self::KeySingleDispatchRegistry(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyClassMro(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyClassDisjointBase(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyAbstractClassCheck(idx) => write!(f, "{}", ctx.display(*idx)),
@@ -437,6 +447,7 @@ pub(crate) enum AnyExportedKey {
     KeyClassMetadata(KeyClassMetadata),
     KeyClassDeprecation(KeyClassDeprecation),
     KeyDjangoRelations(KeyDjangoRelations),
+    KeySingleDispatchRegistry(KeySingleDispatchRegistry),
     KeyClassMro(KeyClassMro),
     KeyClassDisjointBase(KeyClassDisjointBase),
     KeyAbstractClassCheck(KeyAbstractClassCheck),
@@ -745,6 +756,19 @@ impl Keyed for KeyDjangoRelations {
     }
 }
 impl Exported for KeyDjangoRelations {}
+impl Keyed for KeySingleDispatchRegistry {
+    const EXPORTED: bool = true;
+    type Value = BindingSingleDispatchRegistry;
+    type Answer = SingleDispatchRegistry;
+    fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
+        AnyIdx::KeySingleDispatchRegistry(idx)
+    }
+    range_with!(|_idx, _bindings| TextRange::default());
+    fn try_to_anykey(&self) -> Option<AnyExportedKey> {
+        Some(AnyExportedKey::KeySingleDispatchRegistry(self.clone()))
+    }
+}
+impl Exported for KeySingleDispatchRegistry {}
 impl Keyed for KeyClassMro {
     const EXPORTED: bool = true;
     type Value = BindingClassMro;
@@ -2254,6 +2278,22 @@ impl Ranged for KeyDjangoRelations {
 impl DisplayWith<Module> for KeyDjangoRelations {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
         write!(f, "KeyDjangoRelations")
+    }
+}
+
+/// This key identifies all method registrations in a module.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct KeySingleDispatchRegistry;
+
+impl Ranged for KeySingleDispatchRegistry {
+    fn range(&self) -> TextRange {
+        TextRange::default()
+    }
+}
+
+impl DisplayWith<Module> for KeySingleDispatchRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Module) -> fmt::Result {
+        write!(f, "KeySingleDispatchRegistry")
     }
 }
 
@@ -4720,5 +4760,21 @@ impl DisplayWith<Bindings> for BindingYieldFrom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Bindings) -> fmt::Result {
         let m = ctx.module();
         write!(f, "BindingYieldFrom({})", m.display(&self.expr()))
+    }
+}
+
+/// Registration candidates in source order. Solving determines which dispatchers they extend.
+#[derive(Clone, Debug)]
+pub(crate) struct BindingSingleDispatchRegistry {
+    pub(crate) registrations: Box<[(Idx<KeyDecorator>, Idx<KeyDecoratedFunction>)]>,
+}
+
+impl DisplayWith<Bindings> for BindingSingleDispatchRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Bindings) -> fmt::Result {
+        write!(
+            f,
+            "BindingSingleDispatchRegistry(len={})",
+            self.registrations.len()
+        )
     }
 }

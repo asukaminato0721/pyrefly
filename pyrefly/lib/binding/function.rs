@@ -1504,6 +1504,18 @@ impl<'a> BindingsBuilder<'a> {
         let receiver_uses = self.classmethod_receiver_uses(&x);
         let decorator_keys =
             self.ensure_and_bind_decorators(mem::take(&mut x.decorator_list), def_idx.usage());
+        for &decorator in &decorator_keys {
+            if self
+                .idx_to_binding(decorator)
+                .expect("Decorator is bound before its function")
+                .trailing_name
+                .as_ref()
+                .is_some_and(|name| name == "register")
+            {
+                self.single_dispatch_registrations
+                    .push((decorator, function_idx));
+            }
+        }
         let is_decorated = !decorator_keys.is_empty();
         self.link_shared_parameters(
             &func_name,
