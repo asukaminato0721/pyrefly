@@ -12,5 +12,6 @@ mod partial_generics;
 mod partialmethod;
 mod singledispatch;
 mod singledispatch_register;
+mod singledispatchmethod;
 mod util;
 mod wrapping;
