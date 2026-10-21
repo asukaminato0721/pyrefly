@@ -235,6 +235,7 @@ impl TypeCheckKind {
         match target {
             AnnotationTarget::Param(name)
             | AnnotationTarget::InitReceiver(name)
+            | AnnotationTarget::TritonConstexprParam(name)
             | AnnotationTarget::ArgsParam(name)
             | AnnotationTarget::KwargsParam(name) => Self::CallArgument(Some(name.clone()), None),
             AnnotationTarget::Return(_func) => Self::ExplicitFunctionReturn,

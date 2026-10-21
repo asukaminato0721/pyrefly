@@ -133,6 +133,8 @@ special_exports! {
     AttrsNothing => ("attr" | "attrs", "NOTHING"),
     FunctoolsWraps => ("functools", "wraps"),
     FunctoolsUpdateWrapper => ("functools", "update_wrapper"),
+    TritonJit => ("triton" | "triton.runtime" | "triton.runtime.jit", "jit"),
+    TritonConstexpr => ("triton.language" | "triton.language.core", "constexpr"),
 }
 
 impl SpecialExport {

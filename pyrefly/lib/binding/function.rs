@@ -111,6 +111,7 @@ struct Decorators {
     is_type_shape_dsl: bool,
     may_declare_shapes: bool,
     decorator_kind: FunctionDecorators,
+    is_triton_jit: bool,
 }
 
 struct SuperMethodCallFinder<'a> {
@@ -629,6 +630,7 @@ impl<'a> BindingsBuilder<'a> {
         is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
         ignore_annotations: bool,
+        triton_constexpr_parameters: &SmallSet<Name>,
     ) {
         let has_positional = !x.posonlyargs.is_empty() || !x.args.is_empty();
         let mut self_name = None;
@@ -638,7 +640,9 @@ impl<'a> BindingsBuilder<'a> {
                 self_name = Some(x.parameter.name.clone());
             }
             let name = x.parameter.name.id.clone();
-            let target = if is_first
+            let target = if triton_constexpr_parameters.contains(&name) {
+                AnnotationTarget::TritonConstexprParam(name)
+            } else if is_first
                 && has_positional
                 && is_sync_init
                 && method_self_kind == MethodSelfKind::Instance
@@ -961,6 +965,7 @@ impl<'a> BindingsBuilder<'a> {
         has_receiver: bool,
         is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
+        triton_constexpr_parameters: &SmallSet<Name>,
     ) -> (
         YieldsAndReturns,
         Option<SelfAssignments>,
@@ -978,6 +983,7 @@ impl<'a> BindingsBuilder<'a> {
             is_sync_init,
             override_func,
             false,
+            triton_constexpr_parameters,
         );
         // A docstring, `pass`, and `...` cannot define or capture names. The parameter
         // bindings already describe the entire static scope of such a body.
@@ -1023,6 +1029,7 @@ impl<'a> BindingsBuilder<'a> {
         is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
         ignore_annotations: bool,
+        triton_constexpr_parameters: &SmallSet<Name>,
     ) -> Option<SelfAssignments> {
         // Push a scope to create the parameter keys (but do nothing else with it).
         self.scopes
@@ -1036,6 +1043,7 @@ impl<'a> BindingsBuilder<'a> {
             is_sync_init,
             override_func,
             ignore_annotations,
+            triton_constexpr_parameters,
         );
         self.scopes.pop();
         // Receiver methods use a simple visitor to find `self.<attr>` assignments.
@@ -1254,10 +1262,14 @@ impl<'a> BindingsBuilder<'a> {
             } else {
                 FunctionDecorators::Other
             };
-            // Shape declarations inspect the callee of a call, whereas the other decorators
-            // must be bare references. A bare shape declaration needs a missing-argument error.
-            if d.expression.is_call_expr() {
+            // Shape declarations and Triton JIT decorator factories inspect the callee of a call,
+            // whereas the other decorators must be bare references. A bare shape declaration
+            // needs a missing-argument error.
+            if let Expr::Call(call) = &d.expression {
                 result.may_declare_shapes = true;
+                if self.as_special_export(&call.func) == Some(SpecialExport::TritonJit) {
+                    result.is_triton_jit = true;
+                }
                 continue;
             }
             match self.as_special_export(&d.expression) {
@@ -1275,6 +1287,7 @@ impl<'a> BindingsBuilder<'a> {
                 Some(SpecialExport::StaticJaxtyping | SpecialExport::ShapeVars) => {
                     result.may_declare_shapes = true;
                 }
+                Some(SpecialExport::TritonJit) => result.is_triton_jit = true,
                 _ => {}
             }
         }
@@ -1303,6 +1316,20 @@ impl<'a> BindingsBuilder<'a> {
         undecorated_idx: Idx<KeyUndecoratedFunction>,
         class_key: Option<Idx<KeyClass>>,
     ) -> (BodyKind, bool, bool, bool, Option<SelfAssignments>) {
+        // Resolve markers before parameter names can shadow imports from Triton.
+        let triton_constexpr_parameters = if decorators.is_triton_jit {
+            parameters
+                .iter_non_variadic_params()
+                .filter(|p| {
+                    p.annotation().is_some_and(|annotation| {
+                        self.as_special_export(annotation) == Some(SpecialExport::TritonConstexpr)
+                    })
+                })
+                .map(|p| p.parameter.name.id.clone())
+                .collect::<SmallSet<_>>()
+        } else {
+            SmallSet::new()
+        };
         // If the first statement in the body is a docstring, remove it
         let body_no_docstring = if let Some(s) = body.first()
             && is_docstring(s)
@@ -1389,6 +1416,7 @@ impl<'a> BindingsBuilder<'a> {
                 is_sync_init,
                 override_func,
                 decorators.has_no_type_check,
+                &triton_constexpr_parameters,
             );
             (false, self_assignments)
         } else {
@@ -1412,6 +1440,7 @@ impl<'a> BindingsBuilder<'a> {
                     has_receiver,
                     is_sync_init,
                     override_func,
+                    &triton_constexpr_parameters,
                 );
             // A body bound only for the IDE contributes neither unused-name diagnostics nor
             // an inferred return type.
