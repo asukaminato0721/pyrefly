@@ -102,6 +102,7 @@ mod struct_format;
 mod subscript_narrow;
 mod suppression;
 mod sys_info;
+mod triton;
 mod tsp;
 mod tuple;
 mod type_alias;
