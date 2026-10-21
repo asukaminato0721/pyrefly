@@ -4041,6 +4041,8 @@ pub(crate) enum AnnotationTarget {
     Param(Name),
     /// The first positional parameter of an instance `__init__` method.
     InitReceiver(Name),
+    /// A compile-time parameter of a Triton JIT function.
+    TritonConstexprParam(Name),
     ArgsParam(Name),
     KwargsParam(Name),
     /// A return type annotation on a function. The name is that of the function
@@ -4057,7 +4059,9 @@ pub(crate) enum AnnotationTarget {
 impl Display for AnnotationTarget {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Param(name) | Self::InitReceiver(name) => write!(f, "parameter `{name}`"),
+            Self::Param(name)
+            | Self::InitReceiver(name)
+            | Self::TritonConstexprParam(name) => write!(f, "parameter `{name}`"),
             Self::ArgsParam(name) => write!(f, "args `{name}`"),
             Self::KwargsParam(name) => write!(f, "kwargs `{name}`"),
             Self::Return(name) => write!(f, "`{name}` return"),
@@ -4071,7 +4075,7 @@ impl Display for AnnotationTarget {
 impl AnnotationTarget {
     pub(crate) fn type_form_context(&self) -> TypeFormContext<'static> {
         match self {
-            Self::Param(_) => TypeFormContext::ParameterAnnotation,
+            Self::Param(_) | Self::TritonConstexprParam(_) => TypeFormContext::ParameterAnnotation,
             Self::InitReceiver(_) => TypeFormContext::InitReceiverAnnotation,
             Self::ArgsParam(_) => TypeFormContext::ParameterArgsAnnotation,
             Self::KwargsParam(_) => TypeFormContext::ParameterKwargsAnnotation,
