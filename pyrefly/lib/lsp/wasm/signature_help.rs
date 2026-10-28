@@ -523,6 +523,11 @@ impl Transaction<'_> {
         }
 
         let label = display_type.as_lsp_string(env, LspDisplayMode::SignatureHelp);
+        let label = if label.chars().count() > 88 {
+            display_type.as_lsp_string(env, LspDisplayMode::SignatureHelpMultiline)
+        } else {
+            label
+        };
         let (parameters, active_parameter) = if let Some(Params::List(params)) =
             display_type.to_callable().map(|callable| callable.params)
         {
