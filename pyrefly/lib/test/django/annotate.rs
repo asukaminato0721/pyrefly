@@ -10,7 +10,7 @@ use crate::django_testcase;
 django_testcase!(
     test_annotate_adds_keyword_attributes_to_rows,
     r#"
-from typing import Any, assert_type
+from typing import assert_type
 
 from django.db import models
 from django.db.models.query import QuerySet
@@ -25,15 +25,15 @@ assert_type(annotated.create(title="plain"), Article)
 article = annotated[0]
 plain_article: Article = article
 assert_type(article.title, str)
-assert_type(article.extra_title, Any)
+assert_type(article.extra_title, str)
 Article().extra_title  # E: Object of class `Article` has no attribute `extra_title`
 
 filtered = annotated.filter(title="kept")[0]
-assert_type(filtered.extra_title, Any)
+assert_type(filtered.extra_title, str)
 
 for chained in annotated.annotate(second_title=models.F("title")):
-    assert_type(chained.extra_title, Any)
-    assert_type(chained.second_title, Any)
+    assert_type(chained.extra_title, str)
+    assert_type(chained.second_title, str)
 
 for values_row in Article.objects.values("title").annotate(extra_title=models.F("title")):
     values_row.extra_title  # E: Object of class `dict` has no attribute `extra_title`
@@ -44,7 +44,7 @@ for values_row in Article.objects.values("title").annotate(extra_title=models.F(
 django_testcase!(
     test_annotate_attributes_survive_generic_calls,
     r#"
-from typing import Any, assert_type
+from typing import assert_type
 
 from django.db import models
 
@@ -54,30 +54,30 @@ class Article(models.Model):
 annotated = Article.objects.annotate(extra=models.F("title"))
 
 for a in annotated:
-    assert_type(a.extra, Any)
+    assert_type(a.extra, str)
 for b in annotated.only("title"):
-    assert_type(b.extra, Any)
+    assert_type(b.extra, str)
 for c in annotated.iterator():
-    assert_type(c.extra, Any)
-assert_type(next(annotated.iterator()).extra, Any)
+    assert_type(c.extra, str)
+assert_type(next(annotated.iterator()).extra, str)
 for d in [annotated.get()]:
-    assert_type(d.extra, Any)
+    assert_type(d.extra, str)
 first = annotated.first()
 if first is not None:
-    assert_type(first.extra, Any)
+    assert_type(first.extra, str)
 
 def returned():
     return Article.objects.annotate(extra=models.F("title"))
 
 for e in returned():
-    assert_type(e.extra, Any)
+    assert_type(e.extra, str)
 "#,
 );
 
 django_testcase!(
     test_many_chained_annotate_calls,
     r#"
-from typing import Any, assert_type
+from typing import assert_type
 
 from django.db import models
 
@@ -96,8 +96,8 @@ qs = qs.annotate(a7=models.F("title"))
 row = qs.get()
 plain_row: Article = row
 assert_type(row.title, str)
-assert_type(row.a0, Any)
-assert_type(row.a7, Any)
+assert_type(row.a0, str)
+assert_type(row.a7, str)
 row.missing  # E: Object of class `Article` has no attribute `missing`
 "#,
 );
@@ -128,7 +128,7 @@ assert_type(row.headline, str)
 django_testcase!(
     test_annotate_mixed_generic_inputs,
     r#"
-from typing import Any, assert_type
+from typing import assert_type
 
 from django.db import models
 
@@ -143,7 +143,7 @@ def identity[T](value: T) -> T:
 
 annotated = Article.objects.annotate(extra=models.Value(1)).get()
 plain = Article.objects.get()
-assert_type(identity(annotated).extra, Any)
+assert_type(identity(annotated).extra, int)
 pick_right(annotated, plain).extra  # E: Object of class `Article` has no attribute `extra`
 pick_right(plain, annotated).extra  # E: Object of class `Article` has no attribute `extra`
 "#,
@@ -152,7 +152,7 @@ pick_right(plain, annotated).extra  # E: Object of class `Article` has no attrib
 django_testcase!(
     test_annotate_does_not_make_row_callable,
     r#"
-from typing import Any, assert_type
+from typing import assert_type
 
 from django.db import models
 
@@ -160,7 +160,7 @@ class Article(models.Model):
     title = models.CharField(max_length=100)
 
 row = Article.objects.annotate(__call__=models.Value(1)).get()
-assert_type(row.__call__, Any)
+assert_type(row.__call__, int)
 row()  # E: Expected a callable, got `Article`
 "#,
 );
@@ -168,7 +168,7 @@ row()  # E: Expected a callable, got `Article`
 django_testcase!(
     test_annotate_mixed_custom_queryset_inputs,
     r#"
-from typing import Any, assert_type
+from typing import assert_type
 
 from django.db import models
 
@@ -182,8 +182,104 @@ def pick_right[T](left: T, right: T) -> T:
 
 def check(qs: ArticleQuerySet) -> None:
     annotated = qs.annotate(extra=models.Value(1))
-    assert_type(annotated.get().extra, Any)
+    assert_type(annotated.get().extra, int)
     pick_right(annotated, qs).get().extra  # E: Object of class `Article` has no attribute `extra`
     pick_right(qs, annotated).get().extra  # E: Object of class `Article` has no attribute `extra`
+"#,
+);
+
+django_testcase!(
+    test_annotate_expression_types,
+    r#"
+from decimal import Decimal
+from typing import Any, assert_type
+
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    price = models.DecimalField(max_digits=8, decimal_places=2)
+
+has_books = models.Exists(Book.objects.filter(author=models.OuterRef("pk")))
+total = models.Sum("books__price")
+total_int = models.Sum("books__price", output_field=models.IntegerField())
+
+for author in Author.objects.annotate(
+    n_books=models.Count("books"),
+    has_books=has_books,
+    total=total,
+    total_int=total_int,
+    name_copy=models.F("name"),
+    constant=models.Value(1),
+    unknown=models.Func("name"),
+):
+    assert_type(author.n_books, int)
+    assert_type(author.has_books, bool)
+    assert_type(author.total, Decimal | None)
+    assert_type(author.total_int, int | None)
+    assert_type(author.name_copy, str)
+    assert_type(author.constant, int)
+    assert_type(author.unknown, Any)
+    author.n_books + "x"  # E: `+` is not supported between `int` and `Literal['x']`
+
+for book in Book.objects.annotate(
+    author_key=models.F("author"),
+    price_copy=models.F("price"),
+    total=models.Sum(models.F("price")),
+    total_default=models.Sum("price", default=Decimal(0)),
+    total_output=models.Sum("price", output_field=models.IntegerField(), default=0),
+    text=models.Value(1, output_field=models.CharField()),
+):
+    assert_type(book.author_key, int)
+    assert_type(book.price_copy, Decimal)
+    assert_type(book.total, Decimal | None)
+    assert_type(book.total_default, Decimal)
+    assert_type(book.total_output, int)
+    assert_type(book.text, str)
+"#,
+);
+
+django_testcase!(
+    test_annotate_output_fields_and_unknown_expressions,
+    r#"
+from typing import Any, assert_type
+
+from django.db import models
+from django.db.models.functions import Cast, Length
+
+class Article(models.Model):
+    title = models.CharField(max_length=100)
+    number = models.IntegerField(null=True)
+
+def count() -> models.Count:
+    return models.Count("pk")
+
+for article in Article.objects.annotate(
+    length=Length("title"),
+    text=Cast("pk", models.CharField()),
+    wrapped=models.ExpressionWrapper(models.F("pk"), models.IntegerField()),
+    n=count(),
+    smallest=models.Min("number"),
+    largest=models.Max("number", default=0),
+    nullable=models.F(name="number"),
+    literal=models.Value(value="hello"),
+    unsupported=models.Value(object()),
+    unresolved=models.F("missing"),
+    nullable_default=models.Sum("number", default=models.Value(None)),
+):
+    assert_type(article.length, int)
+    assert_type(article.text, str)
+    assert_type(article.wrapped, int)
+    assert_type(article.n, int)
+    assert_type(article.smallest, int | None)
+    assert_type(article.largest, int)
+    assert_type(article.nullable, int | None)
+    assert_type(article.literal, str)
+    assert_type(article.unsupported, Any)
+    assert_type(article.unresolved, Any)
+    assert_type(article.nullable_default, int | None)
 "#,
 );
