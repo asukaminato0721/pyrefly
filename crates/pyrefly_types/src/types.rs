@@ -352,6 +352,8 @@ pub(crate) enum SpecializationKind {
     Field,
     /// Guaranteed additional instance fields, stored as a `Type::AnonymousTypedDict`.
     InstanceFields,
+    /// The source, explicit output type and default of a Django expression.
+    DjangoExpression,
 }
 
 impl SpecializationKind {
@@ -362,7 +364,7 @@ impl SpecializationKind {
             | Self::TargetPkType
             | Self::EffectiveBase
             | Self::InstanceFields => 1,
-            Self::Field => 3,
+            Self::Field | Self::DjangoExpression => 3,
         }
     }
 }
@@ -387,7 +389,8 @@ impl Visit<Type> for TArgs {
                 SpecializationKind::PartialMethod
                 | SpecializationKind::TargetPkType
                 | SpecializationKind::Field
-                | SpecializationKind::InstanceFields,
+                | SpecializationKind::InstanceFields
+                | SpecializationKind::DjangoExpression,
             ) => specialization.iter().for_each(|ty| ty.visit(f)),
         }
     }
@@ -414,7 +417,8 @@ impl VisitMut<Type> for TArgs {
                 SpecializationKind::PartialMethod
                 | SpecializationKind::TargetPkType
                 | SpecializationKind::Field
-                | SpecializationKind::InstanceFields,
+                | SpecializationKind::InstanceFields
+                | SpecializationKind::DjangoExpression,
             ) => specialization.iter_mut().for_each(|ty| ty.visit_mut(f)),
         }
     }
@@ -511,6 +515,13 @@ impl TArgs {
                 }
             }
             (SpecializationKind::InstanceFields, [_]) => return None,
+            (SpecializationKind::DjangoExpression, [source, output_type, default]) => {
+                DjangoSpecialization::Expression {
+                    source,
+                    output_type,
+                    default,
+                }
+            }
             _ => unreachable!("a specialization has as many types as its kind fixes"),
         })
     }
