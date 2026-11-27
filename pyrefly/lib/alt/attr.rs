@@ -688,6 +688,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             expression: range,
             missing_member,
         } = range.into();
+        if let Some((_, fields)) = self.django_named_row(base)
+            && let Some(field) = fields.field(attr_name)
+        {
+            return field.ty.clone();
+        }
         let attr_base = self.as_attribute_base(base.clone());
         let lookup_result = attr_base.clone().map_or_else(
             || LookupResult::internal_error(InternalError::AttributeBaseUndefined(base.clone())),
