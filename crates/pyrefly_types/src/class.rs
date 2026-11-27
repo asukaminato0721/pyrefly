@@ -599,10 +599,10 @@ pub enum DjangoSpecialization<'a> {
         set_type: &'a Type,
         override_type: &'a Type,
     },
-    /// An expression source, explicit output type and aggregate default. `None` marks an
-    /// absent output type or default. Sources can refer to fields in the receiving query.
+    /// Expression sources, an explicit output type and a default. `None` marks an absent
+    /// output type or default. All expressions store their sources as a tuple.
     Expression {
-        source: &'a Type,
+        sources: &'a [Type],
         output_type: &'a Type,
         default: &'a Type,
     },
@@ -725,12 +725,17 @@ impl ClassType {
     }
 
     /// Retain expression arguments until the receiving query supplies the model.
-    pub fn with_django_expression(self, source: Type, output_type: Type, default: Type) -> Self {
+    pub fn with_django_expression(
+        self,
+        sources: Vec<Type>,
+        output_type: Type,
+        default: Type,
+    ) -> Self {
         Self(
             self.0,
             self.1.with_specialization(
                 SpecializationKind::DjangoExpression,
-                [source, output_type, default],
+                [Type::concrete_tuple(sources), output_type, default],
             ),
         )
     }

@@ -23,7 +23,6 @@ use pyrefly_types::function::Function;
 use pyrefly_types::function::PropertyMetadata;
 use pyrefly_types::function::PropertyRole;
 use pyrefly_types::heap::TypeHeap;
-use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::tuple::Tuple;
@@ -126,7 +125,73 @@ enum DjangoRelationKind {
     ManyToMany,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpressionTypeRule {
+    Reference,
+    Value,
+    When,
+    Case,
+    Sources,
+    Sum,
+    Numeric,
+    OutputField,
+}
+
+#[derive(Clone, Copy)]
+enum SqlNullRule {
+    Never,
+    AnySource,
+    AllSources,
+    Default,
+}
+
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
+    /// Identify expressions and select their value and SQL NULL rules in MRO order.
+    fn django_expression_rule(&self, cls: &Class) -> Option<(ExpressionTypeRule, SqlNullRule)> {
+        // This hook also runs for ordinary constructors, including builtins.
+        if cls.module_name() == ModuleName::builtins() {
+            return None;
+        }
+        // One mapping defines both value types and SQL NULL behavior.
+        let rule = |cls: &Class| {
+            Some(match cls.known()? {
+                KnownClass::DjangoF => (ExpressionTypeRule::Reference, SqlNullRule::Never),
+                KnownClass::DjangoValue => (ExpressionTypeRule::Value, SqlNullRule::AnySource),
+                KnownClass::DjangoWhen => (ExpressionTypeRule::When, SqlNullRule::AnySource),
+                KnownClass::DjangoCase => (ExpressionTypeRule::Case, SqlNullRule::AnySource),
+                KnownClass::DjangoSum => (ExpressionTypeRule::Sum, SqlNullRule::Default),
+                KnownClass::DjangoMin | KnownClass::DjangoMax => {
+                    (ExpressionTypeRule::Sources, SqlNullRule::Default)
+                }
+                KnownClass::DjangoAvg | KnownClass::DjangoStdDev | KnownClass::DjangoVariance => {
+                    (ExpressionTypeRule::Numeric, SqlNullRule::Default)
+                }
+                KnownClass::DjangoCount
+                | KnownClass::DjangoConcat
+                | KnownClass::DjangoBaseExpression => {
+                    (ExpressionTypeRule::OutputField, SqlNullRule::Never)
+                }
+                KnownClass::DjangoAggregate => {
+                    (ExpressionTypeRule::OutputField, SqlNullRule::Default)
+                }
+                KnownClass::DjangoCoalesce => {
+                    (ExpressionTypeRule::Sources, SqlNullRule::AllSources)
+                }
+                KnownClass::DjangoFunc
+                | KnownClass::DjangoCast
+                | KnownClass::DjangoExpressionWrapper => {
+                    (ExpressionTypeRule::OutputField, SqlNullRule::AnySource)
+                }
+                _ => return None,
+            })
+        };
+        rule(cls).or_else(|| {
+            self.get_mro_for_class(cls)
+                .ancestors(self.stdlib)
+                .find_map(|base| rule(base.class_object()))
+        })
+    }
+
     fn is_django_annotate(metadata: &FuncMetadata) -> bool {
         let Some(symbol) = metadata.kind.to_func_symbol() else {
             return false;
@@ -143,21 +208,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         callee: &Type,
         arguments: &Arguments,
         errors: &ErrorCollector,
-    ) -> Option<TypeMap> {
+    ) -> Option<SmallMap<Name, Type>> {
         if !Self::is_django_annotate(callee.toplevel_func_metadata()?) {
             return None;
         }
 
-        let mut attributes = TypeMap::new();
+        let mut attributes = SmallMap::new();
         // Positional annotations require Django's generated expression aliases.
         for keyword in &arguments.keywords {
             if let Some(name) = &keyword.arg {
-                attributes
-                    .0
-                    .insert(name.id.clone(), self.expr_infer(&keyword.value, errors));
+                attributes.insert(name.id.clone(), self.expr_infer(&keyword.value, errors));
             }
         }
-        if attributes.0.is_empty() {
+        if attributes.is_empty() {
             None
         } else {
             Some(attributes)
@@ -167,7 +230,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn apply_django_annotate_call(
         &self,
         result: Type,
-        attributes: Option<TypeMap>,
+        attributes: Option<SmallMap<Name, Type>>,
     ) -> Type {
         let Some(attributes) = attributes else {
             return result;
@@ -195,9 +258,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // passes the row along as a type, including solving the type variables of generic
         // `QuerySet` methods. A later `annotate` overrides a field of the same name.
         let mut fields = row.instance_fields().cloned().unwrap_or_default();
-        for (name, ty) in attributes.0 {
+        // Later annotations can reference the fields introduced by earlier keywords.
+        for (name, expression) in attributes {
+            let context = self
+                .heap
+                .mk_class_type(row.clone().with_instance_fields(fields.clone()));
             let field = TypedDictField {
-                ty: self.django_expression_type(&ty, &self.heap.mk_class_type(row.clone())),
+                ty: self.django_expression_type(&expression, &context),
                 required: true,
                 read_only_reason: None,
             };
@@ -231,28 +298,62 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Type::ClassType(expression) = &result else {
             return result;
         };
-        if self.unwrap_class_object_silently(callee).is_none()
-            || !(expression.is(KnownClass::DjangoF)
-                || self
-                    .get_mro_for_class(expression.class_object())
-                    .ancestors(self.stdlib)
-                    .any(|base| {
-                        base.is(KnownClass::DjangoBaseExpression) || base.is(KnownClass::DjangoF)
-                    }))
-        {
+        let Some((rule, _)) = self.django_expression_rule(expression.class_object()) else {
+            return result;
+        };
+        if self.unwrap_class_object_silently(callee).is_none() {
             return result;
         }
-        let source = arguments
-            .find_argument_value(
-                if expression.is(KnownClass::DjangoF) {
-                    "name"
-                } else {
-                    "value"
-                },
-                0,
-            )
-            .map(|expr| self.expr_infer(expr, errors))
-            .unwrap_or_else(|| self.heap.mk_any_implicit());
+        let sources = if matches!(
+            rule,
+            ExpressionTypeRule::Reference | ExpressionTypeRule::Value
+        ) {
+            vec![
+                arguments
+                    .find_argument_value(
+                        if rule == ExpressionTypeRule::Reference {
+                            "name"
+                        } else {
+                            "value"
+                        },
+                        0,
+                    )
+                    .map(|expr| self.expr_infer(expr, errors))
+                    .unwrap_or_else(|| self.heap.mk_any_implicit()),
+            ]
+        } else if rule == ExpressionTypeRule::When {
+            vec![
+                arguments
+                    .find_argument_value("then", 1)
+                    .map(|expr| self.expr_infer(expr, errors))
+                    .unwrap_or_else(|| self.heap.mk_none()),
+            ]
+        } else {
+            let mut sources = if expression.is(KnownClass::DjangoCast)
+                || expression.is(KnownClass::DjangoExpressionWrapper)
+            {
+                arguments
+                    .find_argument_value("expression", 0)
+                    .into_iter()
+                    .map(|expr| self.expr_infer(expr, errors))
+                    .collect()
+            } else {
+                arguments
+                    .args
+                    .iter()
+                    .map(|expr| self.expr_infer(expr, errors))
+                    .collect()
+            };
+            // A star argument can supply an unknown number of sources.
+            if arguments
+                .args
+                .iter()
+                .any(|arg| matches!(arg, Expr::Starred(_)))
+            {
+                sources = vec![self.heap.mk_any_implicit()];
+            }
+            sources
+        };
         let output_field = if expression.is(KnownClass::DjangoValue)
             || expression.is(KnownClass::DjangoExpressionWrapper)
             || expression.is(KnownClass::DjangoCast)
@@ -272,7 +373,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .mk_class_type(
                 expression
                     .clone()
-                    .with_django_expression(source, output_type, default),
+                    .with_django_expression(sources, output_type, default),
             )
     }
 
@@ -306,32 +407,48 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let Type::ClassType(cls) = expression else {
                 return self.heap.mk_any_implicit();
             };
-            let ancestors = self.get_mro_for_class(cls.class_object());
-            let is = |known| {
-                cls.is(known) || ancestors.ancestors(self.stdlib).any(|base| base.is(known))
+            let Some((rule, nullability)) = self.django_expression_rule(cls.class_object()) else {
+                return self.heap.mk_any_implicit();
             };
-            let (source, output_type, default) = match cls.django_specialization() {
+            let unknown = [self.heap.mk_any_implicit()];
+            let none = self.heap.mk_none();
+            let (sources, output_type, default) = match cls.django_specialization() {
                 Some(DjangoSpecialization::Expression {
-                    source,
+                    sources,
                     output_type,
                     default,
-                }) => {
-                    (source.clone(), output_type.clone(), default.clone())
-                }
-                _ => (
-                    self.heap.mk_any_implicit(),
-                    self.heap.mk_none(),
-                    self.heap.mk_none(),
-                ),
+                }) => (sources, output_type, default),
+                _ => (unknown.as_slice(), &none, &none),
             };
-            let mut ty = if !output_type.is_none() {
-                output_type
-            } else if is(KnownClass::DjangoF) {
-                return self.django_expression_reference(&source, row);
-            } else if is(KnownClass::DjangoValue) {
-                let source = source.promote(self.stdlib);
-                match &source {
-                    Type::None => source,
+            if rule == ExpressionTypeRule::Reference {
+                return sources.first().map_or_else(
+                    || self.heap.mk_any_implicit(),
+                    |source| self.django_expression_reference(source, row),
+                );
+            }
+            let mut sources = sources
+                .iter()
+                .map(|source| {
+                    if rule == ExpressionTypeRule::Value {
+                        source.clone().promote(self.stdlib)
+                    } else {
+                        self.django_expression_source_type(source, row, true)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let default = self.django_expression_source_type(
+                default,
+                row,
+                rule == ExpressionTypeRule::Case,
+            );
+            if rule == ExpressionTypeRule::Case {
+                sources.push(default.clone());
+            }
+            let source_type = self.unions(sources.clone());
+            let inferred = match rule {
+                ExpressionTypeRule::Reference => unreachable!("F references are resolved above"),
+                ExpressionTypeRule::Value => match &source_type {
+                    Type::None => source_type.clone(),
                     Type::ClassType(value)
                         if matches!(
                             value.known(),
@@ -347,9 +464,42 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                     | KnownClass::DatetimeTime
                                     | KnownClass::DatetimeTimedelta
                             )
-                        ) => source,
+                        ) => source_type.clone(),
                     _ => self.heap.mk_any_implicit(),
+                },
+                ExpressionTypeRule::Sources | ExpressionTypeRule::Case | ExpressionTypeRule::When => source_type,
+                ExpressionTypeRule::Sum => {
+                    // SQL adds boolean values as integers and can produce values greater than one.
+                    self.distribute_over_union(&source_type, |ty| {
+                        if matches!(ty, Type::ClassType(cls) if cls.is(KnownClass::Bool)) {
+                            self.heap.mk_class_type(self.stdlib.int().clone())
+                        } else {
+                            ty.clone()
+                        }
+                    })
                 }
+                ExpressionTypeRule::Numeric => {
+                    self.distribute_over_union(&source_type, |ty| {
+                        if matches!(ty, Type::ClassType(cls) if cls.is(KnownClass::Int) || cls.is(KnownClass::Bool)) {
+                            self.heap.mk_class_type(self.stdlib.float().clone())
+                        } else if ty.is_none()
+                            || matches!(ty, Type::ClassType(cls) if matches!(
+                                cls.known(),
+                                Some(KnownClass::Float | KnownClass::Decimal | KnownClass::DatetimeTimedelta)
+                            ))
+                        {
+                            ty.clone()
+                        } else {
+                            self.heap.mk_any_implicit()
+                        }
+                    })
+                }
+                ExpressionTypeRule::OutputField => self.heap.mk_any_implicit(),
+            };
+            let ty = if !output_type.is_none() {
+                output_type.clone()
+            } else if matches!(rule, ExpressionTypeRule::Value | ExpressionTypeRule::When) {
+                inferred
             } else {
                 let field = self.attr_infer_for_type(
                     expression,
@@ -359,44 +509,61 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     None,
                 );
                 let output = self.django_expression_field_type(&field);
-                if !output.is_any() {
-                    output
-                } else if is(KnownClass::DjangoSum)
-                    || is(KnownClass::DjangoMin)
-                    || is(KnownClass::DjangoMax)
-                {
-                    if matches!(&source, Type::Literal(lit) if matches!(&lit.value, Lit::Str(_))) {
-                        self.django_expression_reference(&source, row)
-                    } else {
-                        self.django_expression_type(&source, row)
-                    }
-                } else {
-                    self.heap.mk_any_implicit()
-                }
+                if output.is_any() { inferred } else { output }
             };
-            if is(KnownClass::DjangoAggregate) && !is(KnownClass::DjangoCount) {
-                let default = if matches!(
-                    &default,
-                    Type::ClassType(cls)
-                        if matches!(cls.django_specialization(), Some(DjangoSpecialization::Expression { .. }))
-                ) {
-                    self.django_expression_type(&default, row)
-                } else {
-                    default
-                };
-                if default.is_none()
-                    || default.is_any()
-                    || matches!(&default, Type::Union(union) if union.members.iter().any(Type::is_none))
-                {
-                    ty = self.union(ty, self.heap.mk_none());
-                } else if let Type::Union(union) = ty {
-                    ty = self.unions(
-                        union.members.into_iter().filter(|member| !member.is_none()).collect(),
-                    );
-                }
+            let nullable = match nullability {
+                SqlNullRule::Never => false,
+                SqlNullRule::AnySource => sources.iter().any(|ty| self.django_expression_may_be_none(ty)),
+                SqlNullRule::AllSources => sources.iter().all(|ty| self.django_expression_may_be_none(ty)),
+                SqlNullRule::Default => self.django_expression_may_be_none(&default),
+            };
+            if nullable {
+                self.union(ty, self.heap.mk_none())
+            } else {
+                self.distribute_over_union(&ty, |ty| {
+                    if ty.is_none() {
+                        self.heap.mk_never()
+                    } else {
+                        ty.clone()
+                    }
+                })
             }
-            ty
         })
+    }
+
+    /// Interpret strings as field paths where Django uses F(). Other defaults remain literal values.
+    fn django_expression_source_type(
+        &self,
+        source: &Type,
+        row: &Type,
+        strings_are_fields: bool,
+    ) -> Type {
+        self.distribute_over_union(source, |source| {
+            if strings_are_fields
+                && let Type::Literal(lit) = source
+                && let Lit::Str(path) = &lit.value
+            {
+                // Count("*") counts rows rather than resolving a model field.
+                if path.as_str() == "*" {
+                    return self.heap.mk_any_implicit();
+                }
+                return self.django_expression_reference(source, row);
+            }
+            if let Type::ClassType(cls) = source
+                && self.django_expression_rule(cls.class_object()).is_some()
+            {
+                self.django_expression_type(source, row)
+            } else {
+                source.clone().promote(self.stdlib)
+            }
+        })
+    }
+
+    /// Unknown values can be SQL NULL as well as values of an unresolved type.
+    fn django_expression_may_be_none(&self, ty: &Type) -> bool {
+        let mut nullable = false;
+        self.map_over_union(ty, |ty| nullable |= ty.is_none() || ty.is_any());
+        nullable
     }
 
     /// Resolve a literal Django field path, including traversal through related managers.
@@ -424,9 +591,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 } else {
                     base.clone()
                 };
+                let mut name = Name::new(part);
+                if let Some(ty) = self.django_annotated_fields(&base).get(&name) {
+                    return ty.clone();
+                }
+                if !self.has_attr(&base, &name) {
+                    // Default reverse query names omit the accessor's `_set` suffix.
+                    let reverse = Name::new(format!("{part}_set"));
+                    let reverse_type = self.attr_infer_for_type(
+                        &base,
+                        &reverse,
+                        TextRange::default(),
+                        &self.error_swallower(),
+                        None,
+                    );
+                    if self.is_django_manager_type(&reverse_type) {
+                        name = reverse;
+                    } else {
+                        return self.heap.mk_any_implicit();
+                    }
+                }
                 let ty = self.attr_infer_for_type(
                     &base,
-                    &Name::new(part),
+                    &name,
                     TextRange::default(),
                     &self.error_swallower(),
                     None,

@@ -515,13 +515,14 @@ impl TArgs {
                 }
             }
             (SpecializationKind::InstanceFields, [_]) => return None,
-            (SpecializationKind::DjangoExpression, [source, output_type, default]) => {
-                DjangoSpecialization::Expression {
-                    source,
-                    output_type,
-                    default,
-                }
-            }
+            (
+                SpecializationKind::DjangoExpression,
+                [Type::Tuple(Tuple::Concrete(sources)), output_type, default],
+            ) => DjangoSpecialization::Expression {
+                sources,
+                output_type,
+                default,
+            },
             _ => unreachable!("a specialization has as many types as its kind fixes"),
         })
     }
