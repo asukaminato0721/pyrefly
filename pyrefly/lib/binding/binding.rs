@@ -4059,9 +4059,9 @@ pub(crate) enum AnnotationTarget {
 impl Display for AnnotationTarget {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Param(name)
-            | Self::InitReceiver(name)
-            | Self::TritonConstexprParam(name) => write!(f, "parameter `{name}`"),
+            Self::Param(name) | Self::InitReceiver(name) | Self::TritonConstexprParam(name) => {
+                write!(f, "parameter `{name}`")
+            }
             Self::ArgsParam(name) => write!(f, "args `{name}`"),
             Self::KwargsParam(name) => write!(f, "kwargs `{name}`"),
             Self::Return(name) => write!(f, "`{name}` return"),
