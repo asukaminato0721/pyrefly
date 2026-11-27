@@ -3849,6 +3849,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             _ => None,
         });
         self.distribute_over_union(target.base, |base| {
+            if let Some((tuple, _)) = self.django_named_row(base) {
+                return self.subscript_infer_for_type_with_key_present_inner(
+                    target.with_base(tuple),
+                    slice,
+                    range,
+                    errors,
+                    key_present,
+                    type_form_context,
+                    aliases,
+                );
+            }
             let mut base = base.clone();
             if let Type::Var(v) = base {
                 base = self.solver().force_var(v, self);

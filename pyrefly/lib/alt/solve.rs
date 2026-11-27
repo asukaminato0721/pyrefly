@@ -1817,6 +1817,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     orig_context,
                 )
             }
+            Type::Intersect(_) if let Some((tuple, _)) = self.django_named_row(iterable) => {
+                self.iterate(tuple, range, errors, orig_context)
+            }
             Type::IntTuple(int_tuple) => self.iterate_int_tuple(int_tuple),
             Type::Tuple(Tuple::Concrete(elts)) => vec![Iterable::FixedLen(elts.clone())],
             Type::Tuple(Tuple::Unbounded(elt)) => vec![Iterable::OfType((**elt).clone())],

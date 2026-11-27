@@ -3789,10 +3789,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 callee.expr.arguments.keywords.map(CallKeyword::new),
             )
         };
-        let django_annotate_call = match django_call {
-            Some(DjangoCall::Annotate) => self.infer_django_annotate_call(&kws, errors),
-            _ => None,
-        };
         let django_aggregate_call = match django_call {
             Some(DjangoCall::Aggregate) => {
                 self.infer_django_aggregate_call(&callee.ty, &args, &kws, errors)
@@ -4155,11 +4151,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(DjangoCall::FromQueryset) => {
                 self.apply_django_from_queryset_call(result, &args, &kws, errors)
             }
-            Some(DjangoCall::Annotate | DjangoCall::Aggregate | DjangoCall::AsManager) | None => {
-                result
+            Some(DjangoCall::Queryset) => {
+                self.specialize_django_queryset_call(result, &callee.ty, &args, &kws, errors)
             }
+            Some(DjangoCall::Aggregate | DjangoCall::AsManager) | None => result,
         };
-        let result = self.apply_django_annotate_call(result, django_annotate_call);
         let result = self.apply_django_aggregate_call(result, django_aggregate_call);
         self.apply_polars_call_specialization(result, polars_call)
     }
