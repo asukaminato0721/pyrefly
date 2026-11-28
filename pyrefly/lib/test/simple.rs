@@ -2871,6 +2871,69 @@ assert_type(Foo[0], str)
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5807
+testcase!(
+    test_type_metaclass_getitem,
+    r#"
+from typing import assert_type
+
+class Meta(type):
+    def __getitem__(cls, key: int) -> str:
+        return str(key)
+
+class Foo(metaclass=Meta):
+    pass
+
+class SubMeta(Meta):
+    pass
+
+class Bar(Foo, metaclass=SubMeta):
+    pass
+
+class GenericFoo[T](metaclass=Meta):
+    pass
+
+def check(foo: type[Foo], bar: type[Bar], generic: type[GenericFoo[int]]):
+    assert_type(foo[0], str)
+    assert_type(bar[0], str)
+    assert_type(generic[0], str)
+    foo["bad"]  # E: Argument `Literal['bad']` is not assignable to parameter `key` with type `int`
+
+def check_bound[T: Foo](foo: type[T]):
+    assert_type(foo[0], str)
+
+def check_constraints[T: (Foo, Bar)](foo: type[T]):
+    assert_type(foo[0], str)
+"#,
+);
+
+testcase!(
+    test_type_without_metaclass_getitem,
+    r#"
+from collections.abc import Callable
+
+class Foo:
+    def __getitem__(self, key: int) -> str:
+        return str(key)
+
+def check(foo: type[Foo], builtin: type[list[int]]):
+    foo[0]  # E: `type[Foo]` is not subscriptable
+    builtin[0]  # E: `type[list[int]]` is not subscriptable
+
+def check_unbounded[T](foo: type[T]):
+    foo[0]  # E: `type[T]` is not subscriptable
+
+class Meta(type):
+    def __getattr__(cls, name: str) -> Callable[[int], str]: ...
+
+class Dynamic(metaclass=Meta):
+    pass
+
+def check_dynamic(cls: type[Dynamic]):
+    cls[0]  # E: `type[Dynamic]` is not subscriptable
+"#,
+);
+
 testcase!(
     test_class_getitem_classmethod_does_not_double_bind_cls,
     r#"
