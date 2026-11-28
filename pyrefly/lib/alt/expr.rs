@@ -4098,38 +4098,30 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     type_form_context,
                     errors,
                 ),
-                Type::Type(f) if matches!(&*f, Type::Quantified(q) if q.is_type_var()) => {
+                Type::Type(f)
+                    if let Type::Quantified(q) = f.as_ref()
+                        && q.is_type_var()
+                        && self.is_restricted_to_enum_class_def_type(q) =>
+                {
                     // Repeated match because pattern guards cannot move out of bindings.
                     let Type::Quantified(quantified) = *f else {
-                        unreachable!("guarded by matches! above")
+                        unreachable!("the pattern guard requires a quantified type")
                     };
                     let quantified = *quantified;
                     let base_display_ty =
                         self.heap.mk_type_of(self.heap.mk_quantified(quantified.clone()));
-                    if self.is_restricted_to_enum_class_def_type(&quantified) {
-                        if self.is_subset_eq(
-                            &self.expr_check(slice, None, errors),
-                            &self.heap.mk_class_type(self.stdlib.str().clone()),
-                        ) {
-                            quantified.to_type(self.heap)
-                        } else {
-                            self.error(
-                                errors,
-                                slice.range(),
-                                ErrorKind::BadIndex,
-                                format!(
-                                    "Enum type `{}` can only be indexed by strings",
-                                    self.display(base_display_ty)
-                                ),
-                            )
-                        }
+                    if self.is_subset_eq(
+                        &self.expr_check(slice, None, errors),
+                        &self.heap.mk_class_type(self.stdlib.str().clone()),
+                    ) {
+                        quantified.to_type(self.heap)
                     } else {
                         self.error(
                             errors,
-                            range,
-                            ErrorKind::UnsupportedOperation,
+                            slice.range(),
+                            ErrorKind::BadIndex,
                             format!(
-                                "`{}` is not subscriptable",
+                                "Enum type `{}` can only be indexed by strings",
                                 self.display(base_display_ty)
                             ),
                         )
@@ -4163,6 +4155,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         type_form_context,
                         errors,
                     )
+                }
+                Type::Type(_)
+                    if let Some(result) = self.call_magic_dunder_method(
+                        &base,
+                        &dunder::GETITEM,
+                        range,
+                        &[CallArg::expr(slice)],
+                        &[],
+                        errors,
+                        Some(&|| ErrorContext::Index(self.for_display(base.clone()))),
+                        false,
+                    ) =>
+                {
+                    result
                 }
                 Type::Tuple(ref tuple) => self.infer_tuple_subscript(
                     tuple.clone(),
