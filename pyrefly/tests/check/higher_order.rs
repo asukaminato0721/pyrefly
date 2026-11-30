@@ -1372,6 +1372,42 @@ reveal_type(returner(identity))  # E: () -> Unknown
 );
 
 testcase!(
+    test_generic_callback_respects_return_bound,
+    r#"
+from typing import Callable, assert_type
+
+def identity[Y](y: Y) -> Y: ...
+def bounded_identity[Y: object](y: Y) -> Y: ...
+def bounded[X: int](cb: Callable[[str], X]) -> X: ...
+def compatible[X: str](cb: Callable[[str], X]) -> X: ...
+def int_result[Y: int](value: str) -> Y: ...
+def wider_result[X: object](value: X, cb: Callable[[str], X]) -> None: ...
+
+bounded(identity)  # E: is not assignable
+bounded(bounded_identity)  # E: is not assignable
+assert_type(compatible(identity), str)
+assert_type(compatible(bounded_identity), str)
+wider_result("", int_result)
+    "#,
+);
+
+testcase!(
+    test_generic_callback_respects_return_constraints,
+    r#"
+from typing import Callable, assert_type
+
+def identity[Y](y: Y) -> Y: ...
+def constrained[X: (int, bytes)](cb: Callable[[str], X]) -> X: ...
+def compatible[X: (int, str)](cb: Callable[[str], X]) -> X: ...
+def promoted[X: (int, str)](cb: Callable[[bool], X]) -> X: ...
+
+constrained(identity)  # E: is not assignable
+assert_type(compatible(identity), str)
+assert_type(promoted(identity), int)
+    "#,
+);
+
+testcase!(
     test_overloaded_argument_branch_respects_upper_bound,
     r#"
 from typing import Callable, assert_type, overload
