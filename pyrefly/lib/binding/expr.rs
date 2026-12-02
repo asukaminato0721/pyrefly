@@ -1274,6 +1274,25 @@ impl<'a> BindingsBuilder<'a> {
                 x.recurse_mut(&mut |x| self.ensure_expr(x, usage));
             }
         }
+        // These operations can raise after their operands are evaluated but before the
+        // enclosing assignment completes. A `finally` body must see that intermediate flow.
+        if !usage.is_postponed()
+            && matches!(
+                x,
+                Expr::Call(_)
+                    | Expr::Attribute(_)
+                    | Expr::Subscript(_)
+                    | Expr::BinOp(_)
+                    | Expr::UnaryOp(_)
+                    | Expr::Compare(_)
+                    | Expr::Await(_)
+                    | Expr::YieldFrom(_)
+                    | Expr::FString(_)
+                    | Expr::Starred(_)
+            )
+        {
+            self.scopes.record_try_exit(true);
+        }
     }
 
     fn check_private_attribute_usage(&mut self, attr: &ExprAttribute) {
