@@ -2333,6 +2333,9 @@ impl Scopes {
     /// Record that the current flow leaves every `try` statement it is in, through a `return`
     /// or, if `is_raise`, an exception.
     pub fn record_try_exit(&mut self, is_raise: bool) {
+        if self.current().finally_exits.is_empty() {
+            return;
+        }
         let scope = self.current_mut();
         let flow = mem::take(&mut scope.flow);
         scope.record_finally_exit(0, is_raise, &flow);
