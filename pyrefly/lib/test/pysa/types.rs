@@ -642,6 +642,7 @@ class ConstrainedBox[T: (MyClass, A)]:
                 .answers
                 .heap()
                 .mk_anonymous_typed_dict(AnonymousTypedDictInner {
+                    fallback_value_type: None,
                     fields: vec![(
                         Name::new_static("x"),
                         TypedDictField {

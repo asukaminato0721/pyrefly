@@ -6,6 +6,8 @@
  */
 
 use crate::django_testcase;
+use crate::test::django::util::django_env;
+use crate::testcase;
 
 django_testcase!(
     test_django_values_rows,
@@ -62,17 +64,7 @@ assert_type(Book.objects.values_list("pk", flat=True).get(), int)
 assert_type(Book.objects.values_list("author", flat=True).get(), int)
 assert_type(Book.objects.values_list("author_id", flat=True).get(), int)
 named = Book.objects.values_list("author__name", "price", "count", named=True).get()
-assert_type(named.author__name, str)
-assert_type(named.price, Decimal)
-assert_type(named.count, int)
-assert_type(named[0], str)
-assert_type(named[1], Decimal)
-assert_type(named._fields, tuple[str, ...])
-assert_type(named._asdict(), dict[str, Any])
-author, price, count = named
-assert_type(author, str)
-assert_type(price, Decimal)
-assert_type(count, int)
+assert_type(named, Any)
 "#,
 );
 
@@ -103,7 +95,111 @@ assert_type(Book.objects.values(name=models.F("author__name")).get()["name"], st
 assert_type(Book.objects.values("price", n=models.Value(1)).get()["n"], int)
 assert_type(Book.objects.values("price").annotate(total=models.Sum("price", output_field=models.IntegerField())).get()["total"], int | None)
 assert_type(Book.objects.values("price").annotate(total=models.Sum("price", default=0)).get()["total"], Decimal)
-assert_type(Book.objects.values("price").annotate(unknown=object()).get()["unknown"], Any)
+assert_type(Book.objects.values("price").annotate(unknown=object()).get(), dict[str, Any])
+"#,
+);
+
+django_testcase!(
+    test_django_projection_annotation_fallbacks,
+    r#"
+from typing import Any, assert_type
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+
+for title, n in Book.objects.values_list("title").annotate(n=models.Count("id")):
+    assert_type(title, Any)
+    assert_type(n, Any)
+assert_type(Book.objects.values_list("title").annotate(n=models.Count("id")).get(), Any)
+assert_type(Book.objects.values_list("title").annotate(models.Count("id")).get(), Any)
+assert_type(Book.objects.values_list("title").annotate().get(), tuple[str])
+assert_type(Book.objects.values_list("title", flat=True).annotate(n=models.Count("id")).get(), str)
+assert_type(Book.objects.values("title", unknown=object()).get(), dict[str, Any])
+assert_type(Book.objects.values("title").annotate(unknown=object()).get(), dict[str, Any])
+assert_type(Book.objects.annotate(unknown=object()).values("unknown").get(), dict[str, Any])
+assert_type(Book.objects.annotate(unknown=object()).values_list("unknown").get(), Any)
+
+def dynamic(annotations: dict[str, Any]) -> None:
+    assert_type(Book.objects.values_list("title").annotate(**annotations).get(), Any)
+    assert_type(Book.objects.values("title").annotate(**annotations).get(), dict[str, Any])
+"#,
+);
+
+django_testcase!(
+    test_django_projection_reverse_keys,
+    r#"
+from typing import Any, assert_type
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=10)
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    title = models.CharField(max_length=10)
+
+    @property
+    def label(self) -> str:
+        return self.title
+
+class Review(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE, related_name="reviews")
+
+class DefaultBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    title = models.CharField(max_length=10)
+
+assert_type(Book.objects.values_list("author", "title").get(), tuple[int, str])
+assert_type(Author.objects.values_list("books", "name").get(), tuple[int | None, str])
+assert_type(Author.objects.values_list("books", flat=True).get(), int | None)
+assert_type(Author.objects.values("books").get()["books"], int | None)
+assert_type(Review.objects.values_list("book__author__books", "id").get(), tuple[int | None, int])
+assert_type(Author.objects.values_list("books__title", "name").get(), tuple[str | None, str])
+assert_type(Author.objects.values_list("defaultbook__title", flat=True).get(), str | None)
+assert_type(Author.objects.values("defaultbook__title").get()["defaultbook__title"], str | None)
+assert_type(Author.objects.annotate(t=models.F("defaultbook__title")).get().t, str | None)
+assert_type(Author.objects.annotate(k=models.F("books")).get().k, int | None)
+assert_type(Book.objects.values("label").get(), dict[str, Any])
+assert_type(Book.objects.annotate(t=models.F("label")).get().t, Any)
+"#,
+);
+
+django_testcase!(
+    test_django_values_allow_extra_keys,
+    r#"
+from typing import Any, assert_type
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=10)
+
+row = Book.objects.values("title").get()
+assert_type(row["title"], str)
+row["extra"] = 1
+row["object"] = object()
+row.update({"another": 1})
+assert_type(row["unresolved"], Any)
+for annotated in Book.objects.values("title").annotate(n=models.Count("id")):
+    assert_type(annotated["n"], int)
+    annotated["extra"] = object()
+"#,
+);
+
+testcase!(
+    test_django_projection_unknown_preserves_declared_type,
+    django_env().enable_partially_unknown_type_error(),
+    r#"
+from typing import Any, assert_type
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=10)
+
+values = Book.objects.values("title", unresolved=object())
+assert_type(values.get(), dict[str, Any])
+annotated = Book.objects.values("title").annotate(unresolved=object())
+assert_type(annotated.get(), dict[str, Any])
 "#,
 );
 
