@@ -909,11 +909,7 @@ impl<'a> TypeDisplayContext<'a> {
         }
     }
 
-    /// Format the value type of an anonymous typed dict by computing the union
-    /// of all field types on-the-fly. This avoids storing a redundant clone in the
-    /// type tree (which caused exponential memory growth for nested dict literals).
-    /// Delegates to `compute_value_type` + `fmt_helper_generic` so that union
-    /// display (dedup, literal grouping, etc.) stays in one place.
+    /// Format the dictionary value type with the shared union display rules.
     fn fmt_anonymous_typed_dict_value_type(
         &self,
         inner: &AnonymousTypedDictInner,
