@@ -98,10 +98,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         check_errors: &ErrorCollector,
         item_errors: &ErrorCollector,
     ) {
-        // An anonymous TypedDict has no required fields and no declared name: every key is
-        // optional, and any key it does not have is checked against the union of its field
-        // types, so the "missing required key" and "key not defined" errors below are
-        // unreachable for it.
+        // An anonymous TypedDict has no declared name. Extra keys are checked against its
+        // dictionary value type, so the "key not defined" error is unreachable for it.
         //
         // Only the keys present in the literal need instantiated field types. Instantiating every
         // field would be costly when checking against each member of a union of large TypedDicts.
@@ -880,11 +878,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// If an anonymous TypedDict is assignable to `dict[str, VT]`, return `VT`. This is the
-    /// anonymous counterpart of `get_typed_dict_value_type_as_builtins_dict`: every key of an
-    /// anonymous TypedDict is optional and read-write and its extra items type is the union of
-    /// its field types, so the check reduces to whether each field's type is consistent with
-    /// that union. A heterogeneous dict literal is therefore not assignable to any single
-    /// `dict[str, VT]`.
+    /// anonymous counterpart of `get_typed_dict_value_type_as_builtins_dict`: each field's type
+    /// must be consistent with its dictionary value type. A heterogeneous dict literal is
+    /// therefore not assignable to any single `dict[str, VT]`.
     pub fn get_anonymous_typed_dict_value_type_as_builtins_dict(
         &self,
         typed_dict: &AnonymousTypedDictInner,

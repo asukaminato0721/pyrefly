@@ -96,6 +96,7 @@ const AUTO_FIELD: Name = Name::new_static("AutoField");
 const NULL: Name = Name::new_static("null");
 const BLANK: Name = Name::new_static("blank");
 const MODEL: Name = Name::new_static("Model");
+const ANNOTATE: Name = Name::new_static("annotate");
 const AGGREGATE: Name = Name::new_static("aggregate");
 const MANYRELATEDMANAGER: Name = Name::new_static("ManyRelatedManager");
 const SYMMETRICAL: Name = Name::new_static("symmetrical");
@@ -151,8 +152,9 @@ enum SqlNullRule {
 /// A call whose result type the Django hooks compute from its argument types.
 #[derive(Clone, Copy)]
 pub(crate) enum DjangoCall {
+    Annotate,
     Aggregate,
-    Queryset,
+    Projection,
     Expression(ExpressionTypeRule),
 }
 
@@ -207,7 +209,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let symbol = metadata.kind.to_func_symbol()?;
         let cls = symbol.cls.as_ref()?;
         if cls.is(KnownClass::DjangoQuerySet) || cls.is(KnownClass::DjangoManager) {
-            if symbol.name == AGGREGATE {
+            if symbol.name == ANNOTATE {
+                Some(DjangoCall::Annotate)
+            } else if symbol.name == AGGREGATE {
                 Some(DjangoCall::Aggregate)
             } else {
                 None
@@ -226,11 +230,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return Some(call);
         }
         if callee.toplevel_func_metadata().is_some_and(|metadata| {
-            ["annotate", "values", "values_list"]
+            ["values", "values_list"]
                 .iter()
                 .any(|name| Self::is_django_queryset_method(metadata, name))
         }) {
-            return Some(DjangoCall::Queryset);
+            return Some(DjangoCall::Projection);
         }
         let (_, Type::ClassType(cls)) = self.unwrap_class_object_silently(callee)? else {
             return None;
@@ -294,7 +298,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(AnonymousTypedDictInner { fields })
+        Some(AnonymousTypedDictInner {
+            fields,
+            fallback_value_type: None,
+        })
     }
 
     /// Refine only the dictionary result declared by Django's aggregate stubs.
@@ -327,8 +334,87 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    /// Specialize Django's row-producing methods after checking their stub signatures.
-    pub(crate) fn specialize_django_queryset_call(
+    pub(crate) fn infer_django_annotate_call(
+        &self,
+        keywords: &[CallKeyword],
+        errors: &ErrorCollector,
+    ) -> Option<SmallMap<Name, Type>> {
+        // Positional annotations require Django's generated expression aliases.
+        let attributes: SmallMap<_, _> = keywords
+            .iter()
+            .filter_map(|keyword| {
+                Some((keyword.arg?.id.clone(), keyword.value.infer(self, errors)))
+            })
+            .collect();
+        if attributes.is_empty() {
+            None
+        } else {
+            Some(attributes)
+        }
+    }
+
+    pub(crate) fn apply_django_annotate_call(
+        &self,
+        result: Type,
+        attributes: Option<SmallMap<Name, Type>>,
+    ) -> Type {
+        let Some(attributes) = attributes else {
+            return result;
+        };
+        let mut queryset = match result {
+            Type::ClassType(queryset) => queryset,
+            result => return result,
+        };
+        let Some(mut base) = self.django_queryset_base(&queryset) else {
+            return self.heap.mk_class_type(queryset);
+        };
+        if base.targs().len() != 2 {
+            return self.heap.mk_class_type(queryset);
+        }
+        let Type::ClassType(row) = &base.targs().as_slice()[1] else {
+            return self.heap.mk_class_type(queryset);
+        };
+        if !self
+            .get_metadata_for_class(row.class_object())
+            .is_django_model()
+        {
+            return self.heap.mk_class_type(queryset);
+        }
+        // The added fields live on the row's class type, so they survive every operation that
+        // passes the row along as a type, including solving the type variables of generic
+        // `QuerySet` methods. A later `annotate` overrides a field of the same name.
+        let mut fields = row.instance_fields().cloned().unwrap_or_default();
+        // Later annotations can reference the fields introduced by earlier keywords.
+        for (name, expression) in attributes {
+            let context = self
+                .heap
+                .mk_class_type(row.clone().with_instance_fields(fields.clone()));
+            let field = TypedDictField {
+                ty: self.django_expression_type(&expression, &context),
+                required: true,
+                read_only_reason: None,
+            };
+            match fields
+                .fields
+                .iter_mut()
+                .find(|(existing, _)| existing == &name)
+            {
+                Some((_, existing)) => *existing = field,
+                None => fields.fields.push((name, field)),
+            }
+        }
+        let row = row.clone().with_instance_fields(fields);
+        base.targs_mut().as_mut()[1] = self.heap.mk_class_type(row);
+        if queryset.is(KnownClass::DjangoQuerySet) {
+            queryset = base;
+        } else {
+            queryset = queryset.with_django_base(base);
+        }
+        self.heap.mk_class_type(queryset)
+    }
+
+    /// Refine literal projections and discard a shape when annotations can change it.
+    pub(crate) fn specialize_django_projection_call(
         &self,
         result: Type,
         callee: &Type,
@@ -339,19 +425,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Some(metadata) = callee.toplevel_func_metadata() else {
             return result;
         };
-        if !["annotate", "values", "values_list"]
-            .iter()
-            .any(|name| Self::is_django_queryset_method(metadata, name))
-        {
-            return result;
-        }
         let Type::ClassType(mut queryset) = result else {
             return result;
         };
         if let Some(mut base) = self.django_queryset_base(&queryset)
             && base.targs().len() == 2
             && let Some(row) =
-                self.django_queryset_call_row(&base, callee, metadata, args, keywords, errors)
+                self.django_projection_row(&base, callee, metadata, args, keywords, errors)
         {
             base.targs_mut().as_mut()[1] = row;
             if queryset.is(KnownClass::DjangoQuerySet) {
@@ -363,7 +443,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.heap.mk_class_type(queryset)
     }
 
-    fn django_queryset_call_row(
+    fn django_projection_row(
         &self,
         base: &ClassType,
         callee: &Type,
@@ -372,324 +452,141 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         keywords: &[CallKeyword],
         errors: &ErrorCollector,
     ) -> Option<Type> {
-        let model = &base.targs().as_slice()[0];
-        let source_row = if let Type::BoundMethod(method) = callee
+        let Type::ClassType(model) = &base.targs().as_slice()[0] else {
+            return None;
+        };
+        let row = &base.targs().as_slice()[1];
+        let annotation = Self::is_django_queryset_method(metadata, "annotate");
+        if annotation {
+            if args.is_empty() && keywords.is_empty() {
+                return None;
+            }
+            if matches!(row, Type::Tuple(_)) {
+                // Non-flat values_list rows gain columns when annotations are selected.
+                return Some(self.heap.mk_any_explicit());
+            }
+            if !matches!(row, Type::AnonymousTypedDict(_)) {
+                return None;
+            }
+        }
+        let source = if annotation {
+            Some(row.clone())
+        } else if let Type::BoundMethod(method) = callee
             && let Type::ClassType(receiver) = &method.obj
         {
             self.django_queryset_base(receiver)
-                .filter(|base| base.is(KnownClass::DjangoQuerySet))
                 .and_then(|base| base.targs().as_slice().get(1).cloned())
         } else {
             None
         };
-        let source_row = source_row.as_ref().unwrap_or(model);
-        let mut known_fields = self.django_annotated_fields(source_row);
-        if let Some((_, fields)) = self.django_named_row(source_row) {
-            known_fields.extend(
-                fields
-                    .fields
-                    .iter()
-                    .map(|(name, field)| (name.clone(), field.ty.clone())),
-            );
+        let mut context_fields = match &source {
+            Some(Type::AnonymousTypedDict(fields)) => (**fields).clone(),
+            Some(Type::ClassType(cls)) => cls.instance_fields().cloned().unwrap_or_default(),
+            _ => AnonymousTypedDictInner::default(),
+        };
+        let mut context = self
+            .heap
+            .mk_class_type(model.clone().with_instance_fields(context_fields.clone()));
+        let dictionary = || {
+            self.heap.mk_class_type(self.stdlib.dict(
+                self.heap.mk_class_type(self.stdlib.str().clone()),
+                self.heap.mk_any_explicit(),
+            ))
+        };
+        let unresolved = || annotation.then(dictionary);
+        if keywords.iter().any(|keyword| keyword.arg.is_none()) || (annotation && !args.is_empty())
+        {
+            return unresolved();
         }
-        if let Type::AnonymousTypedDict(row) = source_row {
-            known_fields.extend(
-                row.fields
-                    .iter()
-                    .map(|(name, field)| (name.clone(), field.ty.clone())),
-            );
-        }
-        let mut expressions = SmallMap::new();
         let is_values_list = Self::is_django_queryset_method(metadata, "values_list");
-        if !is_values_list {
-            for keyword in keywords {
-                if let Some(name) = &keyword.arg {
-                    let context = if let Type::ClassType(model) = model {
-                        self.heap.mk_class_type(
-                            model.clone().with_instance_fields(AnonymousTypedDictInner {
-                                fields: known_fields
-                                    .iter()
-                                    .map(|(name, ty)| {
-                                        (
-                                            name.clone(),
-                                            TypedDictField {
-                                                ty: ty.clone(),
-                                                required: true,
-                                                read_only_reason: None,
-                                            },
-                                        )
-                                    })
-                                    .collect(),
-                            }),
-                        )
-                    } else {
-                        model.clone()
-                    };
-                    let expression = keyword.value.infer(self, errors);
-                    let ty = self.django_expression_type(&expression, &context);
-                    known_fields.insert(name.id.clone(), ty.clone());
-                    expressions.insert(name.id.clone(), ty);
+        let mut fields: SmallMap<Name, TypedDictField> = if annotation {
+            context_fields.fields.iter().cloned().collect()
+        } else {
+            SmallMap::new()
+        };
+        let mut flat = false;
+        let mut named = false;
+        for keyword in keywords {
+            let name = keyword.arg?.id.clone();
+            let value = keyword.value.infer(self, errors);
+            if is_values_list {
+                let Type::Literal(literal) = value else {
+                    return None;
+                };
+                let Lit::Bool(value) = literal.value else {
+                    return None;
+                };
+                match name.as_str() {
+                    "flat" => flat = value,
+                    "named" => named = value,
+                    _ => return None,
                 }
+            } else {
+                let ty = self.django_expression_type(&value, &context);
+                if ty.any(Type::is_any) {
+                    return unresolved();
+                }
+                let field = TypedDictField {
+                    ty,
+                    required: true,
+                    read_only_reason: None,
+                };
+                fields.insert(name.clone(), field.clone());
+                context_fields
+                    .fields
+                    .retain(|(existing, _)| existing != &name);
+                context_fields.fields.push((name, field));
+                context = self
+                    .heap
+                    .mk_class_type(model.clone().with_instance_fields(context_fields.clone()));
             }
         }
-        if Self::is_django_queryset_method(metadata, "annotate") {
-            if expressions.is_empty() {
-                return None;
-            }
-            let row = &base.targs().as_slice()[1];
-            if let Type::AnonymousTypedDict(row) = row {
-                let mut fields: SmallMap<_, _> = row.fields.iter().cloned().collect();
-                for (name, ty) in expressions {
-                    fields.insert(
-                        name,
-                        TypedDictField {
-                            ty,
-                            required: true,
-                            read_only_reason: None,
-                        },
-                    );
-                }
-                return Some(self.heap.mk_anonymous_typed_dict(AnonymousTypedDictInner {
-                    fields: fields.into_iter().collect(),
-                }));
-            }
-            let Type::ClassType(row) = row else {
-                return None;
-            };
-            if !self
-                .get_metadata_for_class(row.class_object())
-                .is_django_model()
-            {
-                return None;
-            }
-            let mut fields: SmallMap<_, _> = row
-                .instance_fields()
-                .map(|fields| fields.fields.iter().cloned().collect())
-                .unwrap_or_default();
-            for (name, ty) in expressions {
-                fields.insert(
-                    name,
-                    TypedDictField {
-                        ty,
-                        required: true,
-                        read_only_reason: None,
-                    },
-                );
-            }
-            return Some(self.heap.mk_class_type(row.clone().with_instance_fields(
-                AnonymousTypedDictInner {
-                    fields: fields.into_iter().collect(),
-                },
-            )));
-        }
-        if keywords.iter().any(|keyword| keyword.arg.is_none()) {
+        // Named rows retain the stub type until they can use a nominal named tuple.
+        if named {
             return None;
         }
-        let mut fields = Vec::new();
+        let mut elements = Vec::new();
         for arg in args {
             let CallArg::Arg(value) = arg else {
                 return None;
             };
-            let Type::Literal(literal) = value.infer(self, errors) else {
+            let value = value.infer(self, errors);
+            let Type::Literal(literal) = &value else {
                 return None;
             };
             let Lit::Str(name) = &literal.value else {
                 return None;
             };
-            let name = Name::new(name.as_str());
-            let ty = self.django_lookup_type(model, &known_fields, &name)?;
-            fields.push((name, ty));
-        }
-        if !is_values_list {
-            let mut fields: SmallMap<_, _> = fields.into_iter().collect();
-            fields.extend(expressions);
-            // With no explicit selection, Django also includes all concrete model fields.
-            if fields.is_empty() {
+            let ty = self.django_expression_reference(&value, &context);
+            if ty.any(Type::is_any) {
                 return None;
             }
-            return Some(
-                self.heap.mk_anonymous_typed_dict(AnonymousTypedDictInner {
-                    fields: fields
-                        .into_iter()
-                        .map(|(name, ty)| {
-                            (
-                                name,
-                                TypedDictField {
-                                    ty,
-                                    required: true,
-                                    read_only_reason: None,
-                                },
-                            )
-                        })
-                        .collect(),
-                }),
+            elements.push(ty.clone());
+            fields.insert(
+                Name::new(name.as_str()),
+                TypedDictField {
+                    ty,
+                    required: true,
+                    read_only_reason: None,
+                },
             );
         }
-        let mut flat = false;
-        let mut named = false;
-        for keyword in keywords {
-            let Type::Literal(literal) = keyword.value.infer(self, errors) else {
-                return None;
-            };
-            let Lit::Bool(value) = &literal.value else {
-                return None;
-            };
-            match keyword.arg.as_ref()?.as_str() {
-                "flat" => flat = *value,
-                "named" => named = *value,
-                _ => return None,
-            }
-        }
-        if fields.is_empty() || (flat && (named || fields.len() != 1)) {
-            return None;
-        }
-        if flat {
-            return Some(fields.remove(0).1);
-        }
-        let tuple = self
-            .heap
-            .mk_concrete_tuple(fields.iter().map(|(_, ty)| ty.clone()).collect());
-        if !named {
-            return Some(tuple);
-        }
-        let mut attributes = SmallMap::new();
-        for (name, ty) in fields {
-            if !is_python_identifier(name.as_str())
-                || name.starts_with('_')
-                || attributes
-                    .insert(
-                        name,
-                        TypedDictField {
-                            ty,
-                            required: true,
-                            read_only_reason: None,
-                        },
-                    )
-                    .is_some()
-            {
-                return None;
-            }
-        }
-        let named_row = self
-            .stdlib
-            .named_tuple_fallback()
-            .clone()
-            .with_instance_fields(AnonymousTypedDictInner {
-                fields: attributes.into_iter().collect(),
-            });
-        Some(self.heap.mk_intersect(
-            vec![tuple.clone(), self.heap.mk_class_type(named_row)],
-            tuple,
-        ))
-    }
-
-    /// Return the positional type and named fields of a projected named tuple.
-    pub(crate) fn django_named_row<'a>(
-        &self,
-        ty: &'a Type,
-    ) -> Option<(&'a Type, &'a AnonymousTypedDictInner)> {
-        let Type::Intersect(intersection) = ty else {
-            return None;
-        };
-        if !matches!(&intersection.1, Type::Tuple(_)) {
-            return None;
-        }
-        intersection.0.iter().find_map(|member| {
-            if let Type::ClassType(cls) = member
-                && cls.is(KnownClass::TypeshedNamedTupleFallback)
-            {
-                cls.instance_fields()
-                    .map(|fields| (&intersection.1, fields))
-            } else {
+        if is_values_list {
+            if elements.is_empty() || (flat && elements.len() != 1) {
                 None
-            }
-        })
-    }
-
-    /// Resolve database field paths, including nullable joins and raw relation keys.
-    fn django_lookup_type(
-        &self,
-        model: &Type,
-        annotations: &SmallMap<Name, Type>,
-        lookup: &Name,
-    ) -> Option<Type> {
-        if let Some(ty) = annotations.get(lookup) {
-            return Some(ty.clone());
-        }
-        let mut ty = model.clone();
-        let mut nullable = false;
-        for part in lookup.as_str().split("__") {
-            let mut members = ty.into_unions().into_iter().filter(|member| {
-                if member.is_none() {
-                    nullable = true;
-                    false
-                } else {
-                    true
-                }
-            });
-            ty = members.next()?;
-            if members.next().is_some() {
-                return None;
-            }
-            let Type::ClassType(mut cls) = ty else {
-                return None;
-            };
-            if let Some(manager) = self
-                .get_mro_for_class(cls.class_object())
-                .ancestors(self.stdlib)
-                .find(|base| base.is(KnownClass::DjangoBaseManager))
-            {
-                let manager = manager.substitute_with(&cls.substitution(), self);
-                let Type::ClassType(target) = manager.targs().as_slice().first()? else {
-                    return None;
-                };
-                cls = target.clone();
-                nullable = true;
-            }
-            if !self
-                .get_metadata_for_class(cls.class_object())
-                .is_django_model()
-            {
-                return None;
-            }
-            let name = Name::new(part);
-            if name != PK
-                && let Some(field) =
-                    self.get_non_synthesized_class_member(cls.class_object(), &name)
-                && !matches!(field.ty(), Type::ClassType(field) if self.inherits_from_django_field(field.class_object()))
-            {
-                return None;
-            }
-            let attribute = self.get_instance_attribute(&cls, &name)?;
-            ty = self
-                .resolve_get_class_attr(
-                    &name,
-                    attribute,
-                    TextRange::default(),
-                    &self.error_swallower(),
-                    None,
-                )
-                .ok()?;
-        }
-        // Selecting a relation returns its stored key rather than a model instance.
-        ty = self.distribute_over_union(&ty, |member| {
-            if let Type::ClassType(cls) = member
-                && self
-                    .get_metadata_for_class(cls.class_object())
-                    .is_django_model()
-            {
-                self.get_pk_field_type(cls.class_object())
-                    .map(|(ty, _)| ty)
-                    .unwrap_or_else(|| self.heap.mk_any_implicit())
+            } else if flat {
+                elements.pop()
             } else {
-                member.clone()
+                Some(self.heap.mk_concrete_tuple(elements))
             }
-        });
-        Some(if nullable {
-            self.union(ty, self.heap.mk_none())
+        } else if fields.is_empty() {
+            None
         } else {
-            ty
-        })
+            Some(self.heap.mk_anonymous_typed_dict(AnonymousTypedDictInner {
+                fields: fields.into_iter().collect(),
+                fallback_value_type: Some(self.heap.mk_any_explicit()),
+            }))
+        }
     }
 
     /// Preserve constructor arguments whose meaning depends on the receiving query.
@@ -994,27 +891,42 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if let Some(ty) = self.django_annotated_fields(&base).get(&name) {
                     return ty.clone();
                 }
-                let ty = if let Type::ClassType(model) = &base
-                    && let Some(field) = self.get_class_member(model.class_object(), &name)
-                    && let Some((get_type, _)) = self.django_field_instance_types(&field.ty())
+                let Type::ClassType(model) = &base else {
+                    return self.heap.mk_any_implicit();
+                };
+                if !self
+                    .get_metadata_for_class(model.class_object())
+                    .is_django_model()
+                {
+                    return self.heap.mk_any_implicit();
+                }
+                let declared = self.get_non_synthesized_class_member(model.class_object(), &name);
+                let field_type = declared.as_ref().map(|field| field.ty());
+                let ty = if let Some((get_type, _)) = field_type
+                    .as_ref()
+                    .and_then(|ty| self.django_field_instance_types(ty))
                 {
                     get_type
                 } else {
-                    if !self.has_attr(&base, &name) {
+                    let field = matches!(field_type, Some(Type::ClassType(ref field))
+                        if self.inherits_from_django_field(field.class_object()));
+                    let generated = declared.is_none()
+                        && (name == ID
+                            || name.ends_with("_id")
+                            || self
+                                .django_reverse_relations(model.class_object())
+                                .is_some_and(|fields| fields.get(&name).is_some()));
+                    if !field && !generated && name != PK {
                         // Default reverse query names omit the accessor's `_set` suffix.
                         let reverse = Name::new(format!("{part}_set"));
-                        let reverse_type = self.attr_infer_for_type(
-                            &base,
-                            &reverse,
-                            TextRange::default(),
-                            &self.error_swallower(),
-                            None,
-                        );
-                        if self.is_django_manager_type(&reverse_type) {
-                            name = reverse;
-                        } else {
+                        if declared.is_some()
+                            || !self
+                                .django_reverse_relations(model.class_object())
+                                .is_some_and(|fields| fields.get(&reverse).is_some())
+                        {
                             return self.heap.mk_any_implicit();
                         }
+                        name = reverse;
                     }
                     self.attr_infer_for_type(
                         &base,
@@ -1042,8 +954,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.get_pk_field_type(cls.class_object())
                     .map(|(ty, _)| ty)
                     .unwrap_or_else(|| self.heap.mk_any_implicit())
-            } else if self.is_django_manager_type(ty) {
-                self.heap.mk_any_implicit()
+            } else if self.is_django_manager_type(ty)
+                && let Type::ClassType(manager) = ty
+            {
+                let key = self
+                    .get_mro_for_class(manager.class_object())
+                    .ancestors(self.stdlib)
+                    .find(|base| base.is(KnownClass::DjangoBaseManager))
+                    .map(|base| base.substitute_with(&manager.substitution(), self))
+                    .and_then(|base| base.targs().as_slice().first().cloned())
+                    .and_then(|target| match target {
+                        Type::ClassType(target) => self
+                            .get_pk_field_type(target.class_object())
+                            .map(|(ty, _)| ty),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| self.heap.mk_any_implicit());
+                self.union(key, self.heap.mk_none())
             } else {
                 ty.clone()
             }

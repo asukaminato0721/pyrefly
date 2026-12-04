@@ -1189,9 +1189,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     orig_context,
                 )
             }
-            Type::Intersect(_) if let Some((tuple, _)) = self.django_named_row(iterable) => {
-                self.iterate(tuple, range, errors, orig_context)
-            }
             Type::IntTuple(int_tuple) => self.iterate_int_tuple(int_tuple),
             Type::Tuple(Tuple::Concrete(elts)) => vec![Iterable::FixedLen(elts.clone())],
             Type::Tuple(Tuple::Unbounded(elt)) => vec![Iterable::OfType((**elt).clone())],
@@ -7297,9 +7294,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             errors,
                         )
                     }
-                    // An anonymous TypedDict has no required or read-only keys, and its extra
-                    // items type is the union of its field types, so any string key can be
-                    // assigned; only the value needs checking.
+                    // An anonymous TypedDict permits extra string keys. Their values must
+                    // match its dictionary value type.
                     (Type::AnonymousTypedDict(typed_dict), key)
                         if let Some(field_name) = self.literal_typed_dict_key_name(key) =>
                     {

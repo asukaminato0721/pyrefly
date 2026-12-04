@@ -2517,8 +2517,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 self.is_subset_anonymous_typed_dict(got, want)
             }
             (Type::AnonymousTypedDict(got), Type::PartialTypedDict(want)) => {
-                // Every key of an anonymous TypedDict is optional and read-write, and its extra
-                // items type is the union of its field types.
+                // Extra keys in an anonymous TypedDict use its dictionary value type.
                 let got = GotTypedDict {
                     name: ANONYMOUS_TYPED_DICT.clone(),
                     fields: got.fields.iter().cloned().collect(),
@@ -2530,9 +2529,8 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 self.is_subset_partial_typed_dict(got, want)
             }
             (Type::AnonymousTypedDict(got), Type::AnonymousTypedDict(want)) => {
-                // Every key of an anonymous TypedDict is optional, and a key it does not name may
-                // hold any of its field types. So each field of `got` has to fit the same field of
-                // `want`, or else the union of `want`'s field types.
+                // Each field of `got` must fit the same field of `want`, or else the
+                // dictionary value type of `want`.
                 let want_value_ty = want.compute_value_type(&self.solver.heap, &self.type_order);
                 all(got.fields.iter(), |(name, got_field)| {
                     let want_ty = want
