@@ -466,10 +466,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 )
             })
             .collect();
-        Some(
-            self.heap
-                .mk_anonymous_typed_dict(AnonymousTypedDictInner { fields }),
-        )
+        Some(self.heap.mk_anonymous_typed_dict(AnonymousTypedDictInner {
+            fallback_value_type: None,
+            fields,
+        }))
     }
 
     /// Resolve the `attr.Attribute` / `attrs.Attribute` class from the stubs, if available.
