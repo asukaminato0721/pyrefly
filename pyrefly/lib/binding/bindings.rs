@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
@@ -3286,8 +3287,12 @@ impl<'a> BindingsBuilder<'a> {
 
     pub fn bind_narrow_ops(&mut self, narrow_ops: &NarrowOps, use_location: NarrowUseLocation) {
         let implied = self.scopes.implied_none_narrows(narrow_ops);
-        self.scopes.apply_guarded_initializations(narrow_ops);
-        for (name, (op, op_range)) in narrow_ops.0.iter_hashed().chain(implied.0.iter_hashed()) {
+        let guarded = self.scopes.apply_guarded_initializations(narrow_ops);
+        let mut combined = Cow::Borrowed(narrow_ops);
+        for (name, (op, range)) in implied.0.into_iter().chain(guarded.0) {
+            combined.to_mut().and(name, op, range);
+        }
+        for (name, (op, op_range)) in combined.0.iter_hashed() {
             // Narrowing operations should not pin partial types, but they also
             // should not permanently block pinning. Leave the first-use state
             // as Undetermined so a subsequent non-narrowing read can still pin.

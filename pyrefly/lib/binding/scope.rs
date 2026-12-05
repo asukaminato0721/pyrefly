@@ -82,6 +82,7 @@ use crate::binding::function::SelfAssignments;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::ExcludedNonePair;
 use crate::binding::narrow::ExcludedNonePairs;
+use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowOps;
 use crate::export::definitions::Definition;
 use crate::export::definitions::DefinitionSites;
@@ -675,7 +676,7 @@ pub struct Flow {
     /// Attribute initialization has no type to merge and needs no Phi bindings.
     /// An absent entry means the attribute is not initialized on this path.
     instance_attribute_initialization: SmallMap<Name, InitializationStatus>,
-    /// Names that are initialized whenever a test of another name holds.
+    /// Initialization and value facts guarded by a test of another name.
     guarded_initializations: Vec<GuardedInitialization>,
     // Have we seen control flow terminate?
     //
@@ -800,11 +801,15 @@ pub struct GuardedInitialization {
     test: AtomicNarrowOp,
     guard_value: FlowIdx,
     name: Name,
+    /// The inferred value at the end of the guarded branch.
+    value: Idx<Key>,
+    /// The merged assignment to which `value` applies. Later assignments invalidate it.
+    merged_value: Option<FlowIdx>,
     /// Whether a narrow has guaranteed `test` on every path to this point in the flow.
     active: bool,
 }
 
-/// Compares facts regardless of whether they are active.
+/// Compare initialization facts. Branch values and activation are merged separately.
 impl PartialEq for GuardedInitialization {
     fn eq(&self, other: &Self) -> bool {
         self.guard == other.guard
@@ -3366,8 +3371,8 @@ impl Scopes {
         Some(self.current().forks.last()?.base.get_info(name)?.idx())
     }
 
-    /// Record the names that the current branch initializes, given the narrows that decide
-    /// whether the branch runs.
+    /// Record initialized names that the current branch assigns, given the narrows that
+    /// decide whether the branch runs.
     pub fn guarded_initializations_for_current_branch(
         &self,
         narrow_ops: &NarrowOps,
@@ -3397,16 +3402,20 @@ impl Scopes {
             .iter()
             .filter_map(|(name, info)| {
                 if info.initialized() == InitializationStatus::Initialized
-                    && !fork
-                        .base
-                        .get_info(name)
-                        .is_some_and(|base| base.initialized() == InitializationStatus::Initialized)
+                    && !fork.base.get_info(name).is_some_and(|base| {
+                        base.initialized() == InitializationStatus::Initialized
+                            && base.value().map(|value| value.idx)
+                                == info.value().map(|value| value.idx)
+                    })
                 {
+                    // An assignment in this branch has a concrete key, even inside a loop.
                     Some(GuardedInitialization {
                         guard: guard.clone(),
                         test: test.clone(),
                         guard_value: base_value.idx,
                         name: name.clone(),
+                        value: info.idx().after_loops(),
+                        merged_value: None,
                         active: false,
                     })
                 } else {
@@ -3419,28 +3428,52 @@ impl Scopes {
     /// Add initialization facts after merging the branches that established them.
     pub fn add_guarded_initializations(&mut self, facts: Vec<GuardedInitialization>) {
         let flow = &mut self.current_mut().flow;
-        for fact in facts {
+        for mut fact in facts {
             // A sibling branch can change the guard before control reaches the merge.
             if flow
                 .get_value(&fact.guard)
                 .is_some_and(|value| value.idx == fact.guard_value)
-                && !flow.guarded_initializations.contains(&fact)
             {
-                flow.guarded_initializations.push(fact);
+                fact.merged_value = flow.get_value(&fact.name).map(|value| value.idx);
+                if let Some(existing) = flow
+                    .guarded_initializations
+                    .iter_mut()
+                    .find(|existing| **existing == fact)
+                {
+                    existing.value = fact.value;
+                    existing.merged_value = fact.merged_value;
+                } else {
+                    flow.guarded_initializations.push(fact);
+                }
             }
         }
     }
 
-    /// Activate the facts whose tests `narrow_ops` guarantee, without changing the values or
-    /// flow styles of their names.
-    pub fn apply_guarded_initializations(&mut self, narrow_ops: &NarrowOps) {
-        for fact in &mut self.current_mut().flow.guarded_initializations {
-            if let Some((op, _)) = narrow_ops.0.get(&fact.guard)
+    /// Activate initialization facts and narrow unchanged assignments to their branch values.
+    pub fn apply_guarded_initializations(&mut self, narrow_ops: &NarrowOps) -> NarrowOps {
+        let flow = &mut self.current_mut().flow;
+        let mut implied = NarrowOps::new();
+        for fact in &mut flow.guarded_initializations {
+            if let Some((op, range)) = narrow_ops.0.get(&fact.guard)
                 && op.implies(&fact.test)
             {
                 fact.active = true;
+                if let Some(merged_value) = fact.merged_value
+                    && flow
+                        .info
+                        .get(&fact.name)
+                        .and_then(FlowInfo::value)
+                        .is_some_and(|value| value.idx == merged_value)
+                {
+                    implied.and(
+                        fact.name.clone(),
+                        NarrowOp::Atomic(None, AtomicNarrowOp::GuardedValue(fact.value)),
+                        *range,
+                    );
+                }
             }
         }
+        implied
     }
 
     /// Copy walrus-defined names from the current branch flow into the fork's
@@ -5597,6 +5630,9 @@ impl<'a> BindingsBuilder<'a> {
                         .find(|other| *other == fact);
                     if let Some(other) = other {
                         fact.active &= other.active;
+                        if fact.value != other.value || fact.merged_value != other.merged_value {
+                            fact.merged_value = None;
+                        }
                     }
                     other.is_some()
                 });
