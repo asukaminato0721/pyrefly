@@ -130,6 +130,8 @@ pub(crate) enum AtomicNarrowOp {
     /// operation widens the name again. In a position where the whole test is known to have
     /// passed, such as the body of `if u and (u := str(u)):`, this restores the assigned type.
     WalrusValue(Idx<Key>),
+    /// Intersect with the value from a branch selected by a repeated condition.
+    GuardedValue(Idx<Key>),
     /// Narrowing for sequence pattern matching - confirms the subject is a sequence type
     IsSequence,
     /// Negation of IsSequence - confirms the subject is NOT a sequence type
@@ -197,6 +199,7 @@ impl NarrowOp {
                     | AtomicNarrowOp::IsFalsy
                     | AtomicNarrowOp::MatchSubjectElement(_, _)
                     | AtomicNarrowOp::WalrusValue(_)
+                    | AtomicNarrowOp::GuardedValue(_)
                     | AtomicNarrowOp::Placeholder
             ),
             Self::And(ops) | Self::Or(ops) => ops.iter().all(Self::is_plain_root),
@@ -292,6 +295,7 @@ impl DisplayWith<Module> for AtomicNarrowOp {
                 write!(f, "MatchSubjectElement({subject:?}, {index})")
             }
             AtomicNarrowOp::WalrusValue(value) => write!(f, "WalrusValue({value:?})"),
+            AtomicNarrowOp::GuardedValue(value) => write!(f, "GuardedValue({value:?})"),
             AtomicNarrowOp::IsNotSequence => write!(f, "IsNotSequence"),
             AtomicNarrowOp::IsMapping => write!(f, "IsMapping"),
             AtomicNarrowOp::IsNotMapping => write!(f, "IsNotMapping"),
@@ -449,6 +453,7 @@ impl AtomicNarrowOp {
             Self::Placeholder => None,
             Self::MatchSubjectElement(_, _) => None,
             Self::WalrusValue(_) => None,
+            Self::GuardedValue(_) => None,
             Self::ClassCoverageGate(_) | Self::ClassCoverageGateNeg(_) => None,
         }
     }
@@ -505,6 +510,7 @@ impl AtomicNarrowOp {
             Self::Placeholder => Self::Placeholder,
             // Element projections apply only within the current case.
             Self::MatchSubjectElement(_, _) => Self::Placeholder,
+            Self::GuardedValue(_) => Self::Placeholder,
             // Whether the test passed or failed, an evaluated walrus has assigned its value.
             Self::WalrusValue(value) => Self::WalrusValue(*value),
             Self::ClassCoverageGate(ks) => Self::ClassCoverageGateNeg(ks.clone()),
@@ -1082,7 +1088,7 @@ impl NarrowOps {
             .0
     }
 
-    fn and(&mut self, name: Name, op: NarrowOp, range: TextRange) {
+    pub(super) fn and(&mut self, name: Name, op: NarrowOp, range: TextRange) {
         let existing_op = self.get_or_placeholder(name, range);
         existing_op.and(op)
     }

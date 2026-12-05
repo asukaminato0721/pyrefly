@@ -1709,6 +1709,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.intersect_with_fallback(ty, &element, IntersectFallback::Right)
             }
             AtomicNarrowOp::WalrusValue(value) => self.get_idx(*value).ty().clone(),
+            AtomicNarrowOp::GuardedValue(value) => {
+                let value = self.get_idx(*value);
+                // Preserve existing narrows, including those that reduce `Any | None` to `Any`.
+                if self.is_subset_eq(ty, value.ty()) {
+                    ty.clone()
+                } else {
+                    self.intersect_with_fallback(ty, value.ty(), IntersectFallback::Right)
+                }
+            }
             AtomicNarrowOp::ClassCoverageGate(_) => ty.clone(),
             AtomicNarrowOp::ClassCoverageGateNeg(keys) => {
                 // Subtract the class only when every positional slot's sub-pattern exhausts its

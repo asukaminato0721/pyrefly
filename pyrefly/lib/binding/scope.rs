@@ -102,6 +102,7 @@ use crate::binding::function::SelfAssignments;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::ExcludedNonePair;
 use crate::binding::narrow::ExcludedNonePairs;
+use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowOps;
 use crate::binding::scope::flow::Delta;
 use crate::binding::scope::flow::Mark;
@@ -786,6 +787,10 @@ pub(crate) struct GuardedInitialization {
     test: AtomicNarrowOp,
     guard_value: FlowIdx,
     name: Name,
+    /// The inferred value at the end of the guarded branch.
+    value: Idx<Key>,
+    /// The merged assignment to which `value` applies. Later assignments invalidate it.
+    merged_value: Option<FlowIdx>,
     /// Whether a narrow has guaranteed `test` on every path to this point in the flow.
     active: bool,
 }
@@ -3665,8 +3670,8 @@ impl Scopes {
         Some(scope.seen_at(fork.mark, id, info, stamp).idx())
     }
 
-    /// Record the names that the current branch initializes, given the narrows that decide
-    /// whether the branch runs.
+    /// Record initialized names that the current branch assigns, given the narrows that
+    /// decide whether the branch runs.
     pub(crate) fn guarded_initializations_for_current_branch(
         &self,
         narrow_ops: &NarrowOps,
@@ -3713,8 +3718,10 @@ impl Scopes {
                 let info = scope.flow_info_of(id)?;
                 if info.initialized() == InitializationStatus::Initialized
                     && !at_fork.is_some_and(|(base, stamp)| {
-                        scope.seen_at(fork.mark, id, base, stamp).initialized()
-                            == InitializationStatus::Initialized
+                        let base = scope.seen_at(fork.mark, id, base, stamp);
+                        base.initialized() == InitializationStatus::Initialized
+                            && base.value().map(|value| value.idx)
+                                == info.value().map(|value| value.idx)
                     })
                 {
                     Some(GuardedInitialization {
@@ -3722,6 +3729,8 @@ impl Scopes {
                         test: test.clone(),
                         guard_value: base_value.idx,
                         name: scope.flow.name(id).clone(),
+                        value: info.idx().after_loops(),
+                        merged_value: None,
                         active: false,
                     })
                 } else {
@@ -3764,28 +3773,56 @@ impl Scopes {
 
     pub(crate) fn add_guarded_initializations(&mut self, facts: Vec<GuardedInitialization>) {
         let scope = self.current_mut();
-        for fact in facts {
+        for mut fact in facts {
             // A sibling branch can change the guard before control reaches the merge.
             if scope
                 .flow_value(Hashed::new(&fact.guard))
                 .is_some_and(|value| value.idx == fact.guard_value)
-                && !scope.flow.facts.guarded_initializations.contains(&fact)
             {
-                scope.flow.facts.guarded_initializations.push(fact);
+                fact.merged_value = scope
+                    .flow_value(Hashed::new(&fact.name))
+                    .map(|value| value.idx);
+                if let Some(existing) = scope
+                    .flow
+                    .facts
+                    .guarded_initializations
+                    .iter_mut()
+                    .find(|existing| **existing == fact)
+                {
+                    existing.value = fact.value;
+                    existing.merged_value = fact.merged_value;
+                } else {
+                    scope.flow.facts.guarded_initializations.push(fact);
+                }
             }
         }
     }
 
-    /// Activate the facts whose tests `narrow_ops` guarantee, without changing the values or
-    /// flow styles of their names.
-    pub(crate) fn apply_guarded_initializations(&mut self, narrow_ops: &NarrowOps) {
-        for fact in &mut self.current_mut().flow.facts.guarded_initializations {
-            if let Some((op, _)) = narrow_ops.0.get(&fact.guard)
+    /// Activate initialization facts and narrow unchanged assignments to their branch values.
+    pub(crate) fn apply_guarded_initializations(&mut self, narrow_ops: &NarrowOps) -> NarrowOps {
+        let scope = self.current_mut();
+        let mut facts = mem::take(&mut scope.flow.facts.guarded_initializations);
+        let mut implied = NarrowOps::new();
+        for fact in &mut facts {
+            if let Some((op, range)) = narrow_ops.0.get(&fact.guard)
                 && op.implies(&fact.test)
             {
                 fact.active = true;
+                if let Some(merged_value) = fact.merged_value
+                    && scope
+                        .flow_value(Hashed::new(&fact.name))
+                        .is_some_and(|value| value.idx == merged_value)
+                {
+                    implied.and(
+                        fact.name.clone(),
+                        NarrowOp::Atomic(None, AtomicNarrowOp::GuardedValue(fact.value)),
+                        *range,
+                    );
+                }
             }
         }
+        scope.flow.facts.guarded_initializations = facts;
+        implied
     }
 
     /// Return the current binding index and flow style for `name`, if it exists
@@ -6233,17 +6270,20 @@ impl<'a> BindingsBuilder<'a> {
                     break;
                 }
                 // Keep facts on every path, active only if they are active on every path.
-                let active_by_fact: SmallMap<_, bool> = flow
+                let facts_by_key: SmallMap<_, &GuardedInitialization> = flow
                     .facts
                     .guarded_initializations
                     .iter()
-                    .map(|other| (other.key(), other.active))
+                    .map(|other| (other.key(), other))
                     .collect();
                 guarded_initializations.retain_mut(|fact| {
-                    let Some(&other_active) = active_by_fact.get(&fact.key()) else {
+                    let Some(&other) = facts_by_key.get(&fact.key()) else {
                         return false;
                     };
-                    fact.active &= other_active;
+                    fact.active &= other.active;
+                    if fact.value != other.value || fact.merged_value != other.merged_value {
+                        fact.merged_value = None;
+                    }
                     true
                 });
             }

@@ -78,7 +78,7 @@ pub(super) struct PathFacts {
     /// Attribute initialization has no type to merge and needs no Phi bindings.
     /// An absent entry means the attribute is not initialized on this path.
     pub(super) instance_attribute_initialization: SmallMap<Name, InitializationStatus>,
-    /// Names that are initialized whenever a test of another name holds.
+    /// Initialization and value facts guarded by a test of another name.
     pub(super) guarded_initializations: Vec<GuardedInitialization>,
     /// Whether control flow has terminated on this path.
     ///
