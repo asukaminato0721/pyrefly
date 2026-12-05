@@ -252,14 +252,14 @@ print("not reported for parity") if False else None
 testcase!(
     test_guarded_initialization_preserves_narrowing,
     r#"
-from typing import assert_type
+from typing import Literal, assert_type
 
 def f(b: str):
     x: int | None = None
     if b == "bar":
         x = 3
     if b == "bar":
-        assert_type(x, int | None)
+        assert_type(x, Literal[3])
 
 def narrowed(a: bool, z: int | None) -> None:
     x: int | None = None
@@ -277,6 +277,152 @@ def invalidated_predicate(b: str):
     b = "baz"
     if b == "bar":
         assert_type(x, int | None)
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_narrowing,
+    r#"
+from typing import Any, Literal, assert_type
+
+def original():
+    x: int | None = None
+    b = "foo"
+    if b == "bar":
+        x = 3
+    if b == "bar":
+        assert_type(x, Literal[3])
+
+def repeated(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, Literal[3])
+    if a:
+        assert_type(x, Literal[3])
+    assert_type(x, int | None)
+
+def negated(a: str):
+    x: int | None = None
+    if a != "ready":
+        x = 3
+    if not (a == "ready"):
+        assert_type(x, Literal[3])
+
+def short_circuit(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    a and assert_type(x, Literal[3])
+    assert a
+    assert_type(x, Literal[3])
+
+def later_assignment(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        x = 4
+    if a:
+        assert_type(x, Literal[4])
+
+def intervening_narrow(a: bool, z: int | str | None):
+    x: int | str | None = None
+    if a:
+        x = z
+    assert isinstance(x, int)
+    if a:
+        assert_type(x, int)
+
+def gradual_narrow(a: bool, z: Any | None):
+    x: Any | None = None
+    if a:
+        x = z
+    if a and x:
+        assert_type(x, Any)
+    assert x
+    if a:
+        assert_type(x, Any)
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_invalidation,
+    r#"
+from typing import Literal, assert_type
+
+def assigned(a: bool):
+    x: int | str = "before"
+    if a:
+        x = 3
+    x = "after"
+    if a:
+        assert_type(x, Literal["after"])
+
+def conditional_assignment(a: bool, b: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if b:
+        x = None
+    if a:
+        assert_type(x, int | None)
+
+def conditional_guard_write(a: bool, b: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if b:
+        a = True
+    if a:
+        assert_type(x, int | None)
+
+def conditional_guarded_assignment(a: bool, b: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if b:
+        if a:
+            x = 4
+    if a:
+        assert_type(x, int | None)
+
+def sibling_write(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    else:
+        a = True
+    if a:
+        assert_type(x, int | None)
+
+def loop_boundary(a: bool, items: list[int]):
+    x: int | None = None
+    if a:
+        x = 3
+    for _ in items:
+        if a:
+            assert_type(x, int | None)
+    if a:
+        assert_type(x, int | None)
+
+def exception_boundary(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    try:
+        if a:
+            assert_type(x, int | None)
+    except Exception:
+        pass
+
+def deleted(a: bool):
+    if a:
+        x = 3
+    del x  # E: `x` may be uninitialized
+    if a:
+        print(x)  # E: `x` is uninitialized
 "#,
 );
 
@@ -341,13 +487,15 @@ def false_branch(a: bool):
     if not a:
         print(x)
 
-def no_type_narrowing(a: bool):
+def branch_types(a: bool):
     if a:
         x = 1
     else:
         x = "other"
     if a:
-        assert_type(x, Literal[1, "other"])
+        assert_type(x, Literal[1])
+    else:
+        assert_type(x, Literal["other"])
 "#,
 );
 
