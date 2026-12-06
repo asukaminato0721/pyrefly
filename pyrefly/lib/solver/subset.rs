@@ -103,6 +103,7 @@ fn as_type_alias(ty: &Type) -> Option<&TypeAliasData> {
 #[derive(Clone, Copy)]
 struct ParamListCheck {
     u_gradual: bool,
+    overload_input: bool,
 }
 
 enum OverloadCapture {
@@ -331,9 +332,37 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         self.compare_param_list(
             l_params,
             u_params,
-            ParamListCheck { u_gradual },
+            ParamListCheck {
+                u_gradual,
+                overload_input: false,
+            },
             Self::is_subset_eq,
         )
+    }
+
+    /// Check an implementation's input signature against an overload's input signature.
+    pub(crate) fn is_overload_input_subset(
+        &mut self,
+        implementation: &Callable,
+        overload: &Callable,
+    ) -> Result<(), SubsetError> {
+        let l_gradual = params_have_any_args_and_kwargs(&implementation.params)
+            && !self.solver.config.strict_callable_subtyping;
+        let u_gradual = params_have_any_args_and_kwargs(&overload.params)
+            && !self.solver.config.strict_callable_subtyping;
+        match (&implementation.params, &overload.params) {
+            (Params::List(l_args), Params::List(u_args)) => self.compare_param_list(
+                l_args.items(),
+                u_args.items(),
+                ParamListCheck {
+                    u_gradual,
+                    overload_input: true,
+                },
+                Self::is_subset_eq,
+            ),
+            (l_params, u_params) => self.is_subset_params(l_params, u_params, l_gradual, u_gradual),
+        }
+        .map_err(|e| SubsetError::Callable(Box::new(CallableSubsetError::Params(*e))))
     }
 
     /// Match argument shapes once, with a relation for individual (non-unpacked) input types.
@@ -786,13 +815,26 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     return Err(lists.error_at(None, u_kwargs_param, SubsetError::Other));
                 }
             }
-            // Named upper keywords have already matched and removed their lower entries.
-            for (_, (l_ty, _, l_param)) in l_keywords
-                .iter()
-                .sorted_by_key(|(name, (_, _, param))| (ptr::from_ref(*param), *name))
-            {
-                compare(self, u_ty, l_ty)
-                    .map_err(|e| lists.error_at(Some(l_param), u_kwargs_param, e))?;
+            // Calls do not check hidden keys of an open TypedDict against named parameters.
+            // Only declared extra items constrain unmatched implementation parameters.
+            let implicit_overload_kwargs = check.overload_input
+                && u_kwargs_param.is_some_and(|param| {
+                    param.as_type().unpacked_typed_dict().is_some_and(|td| {
+                        matches!(
+                            self.type_order.typed_dict_extra_items(td),
+                            ExtraItems::Default
+                        )
+                    })
+                });
+            if !implicit_overload_kwargs {
+                // Named upper keywords have already matched and removed their lower entries.
+                for (_, (l_ty, _, l_param)) in l_keywords
+                    .iter()
+                    .sorted_by_key(|(name, (_, _, param))| (ptr::from_ref(*param), *name))
+                {
+                    compare(self, u_ty, l_ty)
+                        .map_err(|e| lists.error_at(Some(l_param), u_kwargs_param, e))?;
+                }
             }
         }
         // Report the first required keyword parameter of `l` that `u` does not provide.

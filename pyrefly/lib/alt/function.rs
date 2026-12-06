@@ -3015,8 +3015,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let has_self_param = def.defining_cls.is_some() && !def.metadata.flags.is_staticmethod;
         let sig_for_input_check = |sig: &Callable| {
             let mut sig = sig.clone();
-            // Set the return type to `Any` so that we check just the input signature.
-            sig.ret = self.heap.mk_any_implicit();
             // Skip self/cls to avoid false positive overload errors on narrowed self types.
             if has_self_param && let Some(rest) = sig.strip_first_param() {
                 sig = rest;
@@ -3070,22 +3068,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // signature of the overload and that the return type of the overload is assignable
             // to the return type of the implementation. (Note that the two assignability checks
             // are in opposite directions.)
-            self.check_type(
-                &self
-                    .heap
-                    .mk_callable_from(sig_for_input_check(&impl_func.signature)),
-                &self
-                    .heap
-                    .mk_callable_from(sig_for_input_check(&overload_func.signature)),
-                *range,
-                errors,
-                &|| {
-                    TypeCheckContext::of_kind(TypeCheckKind::OverloadInput(
-                        original_overload_func.signature.clone(),
-                        impl_sig.clone(),
-                    ))
-                },
-            );
+            let impl_input = sig_for_input_check(&impl_func.signature);
+            let overload_input = sig_for_input_check(&overload_func.signature);
+            if let Err(error) = self.solver().is_overload_input_subset(
+                &impl_input,
+                &overload_input,
+                self.type_order(),
+            ) {
+                self.report_type_error(
+                    &self.heap.mk_callable_from(impl_input),
+                    &self.heap.mk_callable_from(overload_input),
+                    errors,
+                    *range,
+                    &|| {
+                        TypeCheckContext::of_kind(TypeCheckKind::OverloadInput(
+                            original_overload_func.signature.clone(),
+                            impl_sig.clone(),
+                        ))
+                    },
+                    error,
+                );
+            }
             if let Err(specialization_errors) = self.finish_quantified(vs, false) {
                 let mut builder = errors.error_builder(
                     *range,

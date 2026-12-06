@@ -3044,6 +3044,17 @@ impl Solver {
         subset.with_active_call_context(call_context.cloned(), |me| me.is_subset_eq(got, want))
     }
 
+    /// Check whether an implementation accepts the inputs described by an overload.
+    pub fn is_overload_input_subset<Ans: LookupAnswer>(
+        &self,
+        implementation: &Callable,
+        overload: &Callable,
+        type_order: TypeOrder<Ans>,
+    ) -> Result<(), SubsetError> {
+        self.subset(type_order)
+            .is_overload_input_subset(implementation, overload)
+    }
+
     pub fn is_consistent<Ans: LookupAnswer>(
         &self,
         got: &Type,
