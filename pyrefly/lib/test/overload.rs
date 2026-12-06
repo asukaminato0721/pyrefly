@@ -2579,6 +2579,95 @@ async def check(factory: StreamFactory) -> None:
 );
 
 testcase!(
+    test_overload_unpack_optional_parameter,
+    r#"
+from typing import TypedDict, Unpack, assert_type, overload
+
+class Foo(TypedDict, total=False):
+    a: int
+
+@overload
+def foo(asdf: int, **args: Unpack[Foo]) -> int: ...
+@overload
+def foo(**args: Unpack[Foo]) -> str: ...
+def foo(asdf: int = 1, **args: Unpack[Foo]) -> int | str: ...
+
+assert_type(foo(), str)
+assert_type(foo(a=1), str)
+assert_type(foo(1, a=1), int)
+assert_type(foo(asdf=1), int)
+    "#,
+);
+
+testcase!(
+    test_overload_unpack_optional_keyword_parameter,
+    TestEnv::new().enable_strict_callable_subtyping(),
+    r#"
+from typing import TypedDict, Unpack, assert_type, overload
+
+class Foo(TypedDict, total=False):
+    a: int
+
+@overload
+def foo(*, flag: bool, **args: Unpack[Foo]) -> int: ...
+@overload
+def foo(**args: Unpack[Foo]) -> str: ...
+def foo(*, flag: bool = False, **args: Unpack[Foo]) -> int | str: ...
+
+assert_type(foo(a=1), str)
+assert_type(foo(flag=True, a=1), int)
+    "#,
+);
+
+testcase!(
+    test_overload_unpack_parameter_consistency,
+    r#"
+from typing import Any, TypedDict, Unpack, overload
+
+class Foo(TypedDict, total=False):
+    a: int
+
+# An optional implementation parameter cannot replace a declared field of another type.
+@overload
+def wrong_field(x: int, **args: Unpack[Foo]) -> int: ...  # E: does not accept all arguments
+@overload
+def wrong_field(**args: Unpack[Foo]) -> str: ...  # E: does not accept all arguments
+def wrong_field(x: int = 1, *, a: str = "", **args: object) -> int | str: ...
+
+# An overload without x cannot satisfy a required implementation parameter.
+@overload
+def required(x: int, **args: Unpack[Foo]) -> int: ...
+@overload
+def required(**args: Unpack[Foo]) -> str: ...  # E: does not accept all arguments
+def required(x: int, **args: Unpack[Foo]) -> int | str: ...
+
+class Extra(TypedDict, extra_items=str):
+    a: int
+
+# Explicit extra items constrain optional implementation parameters.
+@overload
+def explicit_extra(x: int, **args: Unpack[Extra]) -> int: ...
+@overload
+def explicit_extra(**args: Unpack[Extra]) -> str: ...  # E: does not accept all arguments
+def explicit_extra(x: int = 1, **args: Unpack[Extra]) -> int | str: ...
+
+# The implementation must still accept extra keys from an unpacked open TypedDict.
+@overload
+def regular_kwargs(x: int, **args: Unpack[Foo]) -> int: ...  # E: does not accept all arguments
+@overload
+def regular_kwargs(**args: Unpack[Foo]) -> str: ...  # E: does not accept all arguments
+def regular_kwargs(x: int = 1, **args: int) -> int | str: ...
+
+# Hidden keys do not make the entire parameter list gradual.
+@overload
+def varargs(*values: Any, x: int, **args: Unpack[Foo]) -> int: ...
+@overload
+def varargs(*values: Any, **args: Unpack[Foo]) -> str: ...  # E: does not accept all arguments
+def varargs(*values: Any, x: int, **args: Unpack[Foo]) -> int | str: ...
+    "#,
+);
+
+testcase!(
     test_param_consistency,
     r#"
 from typing import overload
