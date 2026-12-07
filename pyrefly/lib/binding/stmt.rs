@@ -49,6 +49,8 @@ use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use starlark_map::unordered_map::UnorderedMap;
 
+use crate::binding::argparse::ArgparseMutationKind;
+use crate::binding::argparse::collect_argparse_mutations;
 use crate::binding::binding::AnnAssignHasValue;
 use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::Binding;
@@ -1452,12 +1454,18 @@ impl<'a> BindingsBuilder<'a> {
                         }
                     }
                     self.scopes.record_new_instance_name(&name.id, &x.value);
+                    let argparse_mutations = collect_argparse_mutations(
+                        &x.value,
+                        &self.argparse_candidates,
+                        &[&name.id],
+                    );
                     self.bind_single_name_assign(
                         &Ast::expr_name_identifier(name.clone()),
                         x.value,
                         None,
                         true,
                     );
+                    self.bind_argparse_mutations(argparse_mutations);
                 } else if let Expr::Call(call) = &mut *x.value
                     && matches!(call.arguments.args.first(), Some(Expr::StringLiteral(_)))
                     && let Some(
@@ -1467,7 +1475,18 @@ impl<'a> BindingsBuilder<'a> {
                 {
                     self.bind_multi_target_named_tuple(&mut x.targets, call, special);
                 } else {
+                    let excluded: Vec<&Name> = x
+                        .targets
+                        .iter()
+                        .filter_map(|t| match t {
+                            Expr::Name(n) => Some(&n.id),
+                            _ => None,
+                        })
+                        .collect();
+                    let argparse_mutations =
+                        collect_argparse_mutations(&x.value, &self.argparse_candidates, &excluded);
                     self.bind_targets_with_value(&mut x.targets, &mut x.value);
+                    self.bind_argparse_mutations(argparse_mutations);
                 }
             }
             Stmt::AnnAssign(mut x) => match *x.target {
@@ -1562,12 +1581,21 @@ impl<'a> BindingsBuilder<'a> {
                         },
                     );
                     let canonical_ann_idx = match value {
-                        Some(value) => self.bind_single_name_assign(
-                            &name,
-                            value,
-                            Some((&x.annotation, ann_idx)),
-                            true,
-                        ),
+                        Some(value) => {
+                            let argparse_mutations = collect_argparse_mutations(
+                                &value,
+                                &self.argparse_candidates,
+                                &[&name.id],
+                            );
+                            let res = self.bind_single_name_assign(
+                                &name,
+                                value,
+                                Some((&x.annotation, ann_idx)),
+                                true,
+                            );
+                            self.bind_argparse_mutations(argparse_mutations);
+                            res
+                        }
                         None => self.bind_definition(
                             &name,
                             Binding::AnnotatedType(
@@ -2761,6 +2789,8 @@ impl<'a> BindingsBuilder<'a> {
                         }
                     }
                 }
+                let argparse_mutations =
+                    collect_argparse_mutations(&x.value, &self.argparse_candidates, &[]);
                 let key = self
                     .insert_binding_current(current, Binding::StmtExpr(x.value, special_export));
                 // Track this StmtExpr as the trailing statement for type-based termination
@@ -2776,6 +2806,7 @@ impl<'a> BindingsBuilder<'a> {
                     );
                     self.bind_narrow_ops(&narrow_ops, NarrowUseLocation::Span(range));
                 }
+                self.bind_argparse_mutations(argparse_mutations);
             }
             Stmt::Pass(_) => { /* no-op */ }
             Stmt::Break(x) => {
@@ -2943,6 +2974,20 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 self.bind_definition(&asname, val, FlowStyle::Import(m, x.name.id));
             }
+        }
+    }
+
+    fn bind_argparse_mutations(&mut self, mutations: Vec<(Name, TextRange, ArgparseMutationKind)>) {
+        for (name, range, kind) in mutations {
+            let mut narrow_ops = NarrowOps::new();
+            narrow_ops.0.insert(
+                name,
+                (
+                    NarrowOp::Atomic(None, AtomicNarrowOp::ArgparseMutation(kind)),
+                    range,
+                ),
+            );
+            self.bind_narrow_ops(&narrow_ops, NarrowUseLocation::Span(range));
         }
     }
 }

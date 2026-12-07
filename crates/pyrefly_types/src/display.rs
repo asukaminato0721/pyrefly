@@ -275,6 +275,9 @@ impl<'a> TypeDisplayContext<'a> {
             if let Type::Series(schema) = t {
                 self.add_qname(schema.underlying.qname(env));
             }
+            if let Type::Argparse(schema) = t {
+                self.add_qname(schema.underlying.qname(env));
+            }
             // A singledispatch dispatcher is displayed as its backing `_SingleDispatchCallable`
             // class, so that class needs a registered qname to display unqualified.
             if let Type::Function(func) = t
@@ -1180,6 +1183,29 @@ impl<'a> TypeDisplayContext<'a> {
                 output.write_str("[")?;
                 output.write_fmt(format_args!("{}", schema.dtype))?;
                 output.write_str("]")
+            }
+            Type::Argparse(schema) if self.use_annotation_syntax => {
+                self.fmt_helper_generic(&schema.underlying_type(), false, output)
+            }
+            Type::Argparse(schema) => {
+                self.fmt_helper_generic(&schema.underlying_type(), false, output)?;
+                output.write_str("[")?;
+                for (i, (name, field)) in schema.fields.iter().enumerate() {
+                    if i > 0 {
+                        output.write_str(", ")?;
+                    }
+                    output.write_str(name.as_str())?;
+                    output.write_str(": ")?;
+                    self.fmt_helper_generic(&field.ty, false, output)?;
+                }
+                if schema.completeness == SchemaCompleteness::Partial {
+                    if !schema.fields.is_empty() {
+                        output.write_str(", ")?;
+                    }
+                    output.write_str("...")?;
+                }
+                output.write_str("]")?;
+                Ok(())
             }
             Type::Int(dim) => {
                 output.write_str("Int[")?;

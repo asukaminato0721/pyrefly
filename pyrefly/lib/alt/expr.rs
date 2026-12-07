@@ -1785,7 +1785,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // and deprecation check here as that path would for any other expression.
             self.check_for_deprecated_call(attr.ty(), func.range(), errors);
             self.record_type_trace(func.range(), attr.ty());
-            attr.into_ty()
+            let attr_ty = attr.into_ty();
+            if Self::is_argparse_parse_method(base.ty(), func.attr.id.as_str()) {
+                let ret = self.expr_call_infer(
+                    ExprCallee {
+                        ty: attr_ty,
+                        expr: x,
+                    },
+                    None,
+                    errors,
+                );
+                return PreparedExprCall::Resolved(self.argparse_parse_args_return(
+                    base.ty(),
+                    func.attr.id.as_str(),
+                    &x.arguments,
+                    ret,
+                ));
+            }
+            attr_ty
         } else {
             self.expr_infer(&x.func, errors)
         };
@@ -1876,7 +1893,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     errors,
                 );
             }
-            self.expr_call_infer(callee, hint, errors)
+            let is_argparse_ctor = self.is_argparse_parser_constructor(&callee.ty);
+            let call_args = &callee.expr.arguments;
+            let ret = self.expr_call_infer(callee, hint, errors);
+            if is_argparse_ctor {
+                self.argparse_constructor_return(call_args, ret)
+            } else {
+                ret
+            }
         }
     }
 

@@ -41,6 +41,7 @@ use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
+use crate::binding::argparse::ArgparseMutationKind;
 use crate::binding::binding::Binding;
 use crate::binding::binding::Key;
 use crate::binding::bindings::BindingsBuilder;
@@ -145,6 +146,8 @@ pub enum AtomicNarrowOp {
     IsFalsy,
     /// An unconditional in-place DataFrame schema mutation.
     PolarsColumnMutation(PolarsMutationKind),
+    /// An unconditional in-place `argparse.ArgumentParser` mutation or escape.
+    ArgparseMutation(ArgparseMutationKind),
     /// An operation that might be true or false, but does not narrow the name
     /// currently under consideration (for example, if we are modeling the
     /// narrowing for name `x` from `x is None or y is None`). We need to
@@ -311,6 +314,9 @@ impl DisplayWith<ModuleInfo> for AtomicNarrowOp {
             AtomicNarrowOp::PolarsColumnMutation(kind) => {
                 write!(f, "PolarsColumnMutation({kind:?})")
             }
+            AtomicNarrowOp::ArgparseMutation(kind) => {
+                write!(f, "ArgparseMutation({kind:?})")
+            }
             AtomicNarrowOp::Placeholder => write!(f, "Placeholder"),
             AtomicNarrowOp::ClassCoverageGate(ks) => write!(f, "ClassCoverageGate({ks:?})"),
             AtomicNarrowOp::ClassCoverageGateNeg(ks) => write!(f, "ClassCoverageGateNeg({ks:?})"),
@@ -429,6 +435,7 @@ impl AtomicNarrowOp {
             Self::IsTruthy => Some(subject.to_owned()),
             Self::IsFalsy => Some(format!("not {subject}")),
             Self::PolarsColumnMutation(_) => None,
+            Self::ArgparseMutation(_) => None,
             Self::TypeGuard(_, arguments) => Some(format!(
                 "TypeGuard{}",
                 snippet(arguments.range()).unwrap_or_default()
@@ -501,6 +508,7 @@ impl AtomicNarrowOp {
             Self::IsTruthy => Self::IsFalsy,
             Self::IsFalsy => Self::IsTruthy,
             Self::PolarsColumnMutation(kind) => Self::PolarsColumnMutation(kind.clone()),
+            Self::ArgparseMutation(kind) => Self::ArgparseMutation(kind.clone()),
             Self::Placeholder => Self::Placeholder,
             // Element projections apply only within the current case.
             Self::MatchSubjectElement(_, _) => Self::Placeholder,

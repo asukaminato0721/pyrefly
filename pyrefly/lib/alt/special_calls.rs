@@ -242,7 +242,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 errors,
             )
             .ty;
-        if !matches!(obj_ty, Type::ClassType(_)) {
+        if !matches!(obj_ty, Type::ClassType(_) | Type::Argparse(_)) {
             return fallback;
         }
         // Hook or descriptor errors make refinement unavailable, but do not invalidate the call.

@@ -596,6 +596,9 @@ impl<Ans: LookupAnswer> AnswersSolver<'_, '_, Ans> {
             Type::Series(schema) => {
                 self.on_type(path, &schema.underlying_type(), on_edge, on_var);
             }
+            Type::Argparse(schema) => {
+                self.on_type(path, &schema.underlying_type(), on_edge, on_var);
+            }
             Type::Tuple(t) => {
                 self.on_tuple(t, path, on_edge, on_var);
             }

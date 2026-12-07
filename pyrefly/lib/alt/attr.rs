@@ -56,6 +56,7 @@ use crate::error::style::ErrorStyle;
 use crate::solver::solver::SubsetError;
 use crate::state::loader::FindError;
 use crate::state::loader::FindingOrError;
+use crate::types::argparse::ArgparseSchema;
 use crate::types::callable::Param;
 use crate::types::callable::Params;
 use crate::types::callable::PrefixParam;
@@ -548,6 +549,8 @@ enum AttributeBase1 {
     ClassInstance(ClassType),
     /// A function with a precise `__wrapped__` attribute and ordinary function behavior.
     WrappedFunction(ClassType, Type),
+    /// A tracked `argparse.Namespace` with statically known CLI argument fields.
+    ArgparseNamespace(ArgparseSchema),
     ClassObject(ClassBase),
     Module(ModuleType),
     /// Attribute access on a type parameter in a value position.
@@ -785,6 +788,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AttributeBase1::WrappedFunction(class, _) => {
                 self.add_class_fields(class.class_object(), candidates);
                 candidates.insert(Name::new_static("__wrapped__"));
+            }
+            AttributeBase1::ArgparseNamespace(schema) => {
+                self.add_class_fields(schema.underlying.class_object(), candidates);
+                for (name, _) in &schema.fields {
+                    candidates.insert(name.clone());
+                }
             }
             AttributeBase1::ClassObject(class_base) => {
                 self.add_class_fields(class_base.class_object(), candidates);
@@ -2169,6 +2178,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     );
                 }
             }
+            AttributeBase1::ArgparseNamespace(schema) => {
+                if let Some(field) = schema.field(attr_name) {
+                    acc.found_type(field.ty.clone(), base);
+                    return;
+                }
+                let metadata = self.get_metadata_for_class(schema.underlying.class_object());
+                match self.get_enum_or_instance_attribute(&schema.underlying, metadata, attr_name) {
+                    Some(attr) => acc.found_class_attribute(attr, base),
+                    None => acc.not_found(NotFoundOn::ClassInstance(
+                        schema.underlying.class_object().dupe(),
+                        base,
+                    )),
+                }
+            }
             AttributeBase1::BoundMethod(bound_func) => {
                 let method_type_base =
                     AttributeBase1::ClassInstance(self.stdlib.method_type().clone());
@@ -2583,6 +2606,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AttributeBase1::TypedDict(typed_dict) if *dunder_name == dunder::GETATTRIBUTE => {
                 acc.not_found(NotFoundOn::ClassInstance(*typed_dict.class_object(), base))
             }
+            AttributeBase1::ArgparseNamespace(schema)
+                if schema.is_complete()
+                    && (*dunder_name == dunder::GETATTR
+                        || *dunder_name == dunder::SETATTR
+                        || *dunder_name == dunder::DELATTR
+                        || *dunder_name == dunder::GETATTRIBUTE) =>
+            {
+                acc.not_found(NotFoundOn::ClassInstance(
+                    *schema.underlying.class_object(),
+                    base,
+                ))
+            }
+            AttributeBase1::ArgparseNamespace(schema) => self.lookup_magic_dunder_attr1(
+                AttributeBase1::ClassInstance(schema.underlying.clone()),
+                dunder_name,
+                acc,
+            ),
             _ => self.lookup_attr_static1(base, dunder_name, acc),
         }
     }
@@ -2857,6 +2897,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Type::DataFrame(schema) => self.as_attribute_base1(schema.underlying_type(), acc),
             Type::Series(schema) => self.as_attribute_base1(schema.underlying_type(), acc),
+            Type::Argparse(schema) if schema.is_namespace() => {
+                acc.push(AttributeBase1::ArgparseNamespace(*schema))
+            }
+            Type::Argparse(schema) => self.as_attribute_base1(schema.underlying_type(), acc),
             Type::Int(_) => {
                 // Dimension values behave like int for attribute access
                 acc.push(AttributeBase1::ClassInstance(self.stdlib.int().clone()))
@@ -3869,6 +3913,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             AttributeBase1::LiteralString
             | AttributeBase1::WrappedFunction(..)
+            | AttributeBase1::ArgparseNamespace(_)
             | AttributeBase1::Module(_)
             | AttributeBase1::QuantifiedValue(_)
             | AttributeBase1::Any(_)
@@ -3920,6 +3965,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         is_from_object: false,
                     });
                 }
+            }
+            AttributeBase1::ArgparseNamespace(schema) => {
+                for (name, field) in &schema.fields {
+                    if expected_attribute_name.is_none_or(|expected| expected == name) {
+                        res.push(AttrInfo {
+                            name: name.clone(),
+                            ty: Some(field.ty.clone()),
+                            is_deprecated: false,
+                            definition: AttrDefinition::Synthetic,
+                            is_reexport: false,
+                            is_from_object: false,
+                        });
+                    }
+                }
+                self.completions_class_type(&schema.underlying, expected_attribute_name, res);
             }
             AttributeBase1::LiteralString => {
                 self.completions_class_type(self.stdlib.str(), expected_attribute_name, res)

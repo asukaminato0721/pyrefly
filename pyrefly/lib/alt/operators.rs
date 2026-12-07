@@ -1246,6 +1246,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 | Type::Quantified(_)
                 | Type::DataFrame(_)
                 | Type::Series(_)
+                | Type::Argparse(_)
                 | Type::Intersect(_) => {
                     self.call_method_or_error(t, method, x.range, &[], &[], errors, Some(&context))
                 }

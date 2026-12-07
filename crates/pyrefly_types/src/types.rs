@@ -35,6 +35,7 @@ use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
+use crate::argparse::ArgparseSchema;
 use crate::callable::Callable;
 use crate::callable::Param;
 use crate::callable::ParamList;
@@ -1217,6 +1218,8 @@ pub enum Type {
     DataFrame(Box<DataFrameSchema>),
     /// Series instance carrying its element dtype.
     Series(Box<SeriesSchema>),
+    /// `argparse.ArgumentParser` or `argparse.Namespace` carrying tracked argument fields.
+    Argparse(Box<ArgparseSchema>),
     /// Dimension value type - represents values that satisfy Dim bound
     /// Examples:
     ///   - `Type::Int(Int::Literal(6))` for concrete dimension 6
@@ -1339,6 +1342,7 @@ impl Visit for Type {
             Type::NamedInts(x) => x.visit(f),
             Type::DataFrame(x) => x.visit(f),
             Type::Series(x) => x.visit(f),
+            Type::Argparse(x) => x.visit(f),
             Type::Int(x) => x.visit(f),
             Type::Tuple(x) => x.visit(f),
             Type::Module(x) => x.visit(f),
@@ -1402,6 +1406,7 @@ impl VisitMut for Type {
             Type::NamedInts(x) => x.visit_mut(f),
             Type::DataFrame(x) => x.visit_mut(f),
             Type::Series(x) => x.visit_mut(f),
+            Type::Argparse(x) => x.visit_mut(f),
             Type::Int(x) => x.visit_mut(f),
             Type::Tuple(x) => x.visit_mut(f),
             Type::Module(x) => x.visit_mut(f),
@@ -2691,6 +2696,7 @@ impl Type {
         self.transform(&mut |t| match t {
             Type::DataFrame(schema) => *t = schema.underlying_type(),
             Type::Series(schema) => *t = schema.underlying_type(),
+            Type::Argparse(schema) => *t = schema.underlying_type(),
             _ => {}
         })
     }
@@ -2875,6 +2881,7 @@ impl Type {
             | Type::NamedInts(_)
             | Type::DataFrame(_)
             | Type::Series(_)
+            | Type::Argparse(_)
             | Type::Int(_)
             | Type::Tuple(_)
             | Type::Forall(_)

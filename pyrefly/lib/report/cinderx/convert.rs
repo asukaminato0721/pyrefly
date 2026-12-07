@@ -479,6 +479,7 @@ pub(crate) fn type_to_structured(
         | Type::NamedInts(_)
         | Type::DataFrame(_)
         | Type::Series(_)
+        | Type::Argparse(_)
         | Type::Int(_)
         | Type::TypeLevelDslCall(_) => insert_simple_other_form("typing.Any", table),
     }

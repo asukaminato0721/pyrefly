@@ -9,6 +9,7 @@
 
 mod abstract_methods;
 mod annotation;
+mod argparse;
 mod assign;
 mod assign_any;
 mod attribute_narrow;

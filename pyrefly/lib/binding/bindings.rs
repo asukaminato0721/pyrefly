@@ -65,6 +65,7 @@ use starlark_map::small_set::SmallSet;
 use thin_vec::ThinVec;
 use vec1::Vec1;
 
+use crate::binding::argparse::collect_argparse_candidates;
 use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAnnotation;
@@ -626,6 +627,8 @@ pub struct BindingsBuilder<'a> {
     subsequently_initialized: SmallSet<Idx<KeyAnnotation>>,
     /// See `Bindings::class_scope_fallback`.
     pub(super) class_scope_fallbacks: SmallMap<TextRange, Idx<Key>>,
+    /// Candidate local variable names that may hold an `argparse.ArgumentParser`.
+    pub(super) argparse_candidates: SmallSet<Name>,
     /// Defaults extracted from an adjacent `__new__.__defaults__` assignment,
     /// set by `stmts()` and consumed by namedtuple synthesis in `stmt()`.
     pub adjacent_namedtuple_defaults: Option<Vec<Expr>>,
@@ -1138,6 +1141,7 @@ impl Bindings {
         } else {
             ShapeComments::default()
         };
+        let argparse_candidates = collect_argparse_candidates(&x.body);
         let mut builder = BindingsBuilder {
             loop_mentions: LoopMentions::default(),
             module_info: module_info.dupe(),
@@ -1181,6 +1185,7 @@ impl Bindings {
             shape_string_annotation: None,
             subsequently_initialized: SmallSet::new(),
             class_scope_fallbacks: SmallMap::new(),
+            argparse_candidates,
             adjacent_namedtuple_defaults: None,
             promote_ranges: SmallSet::new(),
             forward_ref_ranges: SmallSet::new(),

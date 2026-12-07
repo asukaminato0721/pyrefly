@@ -217,6 +217,7 @@ fn format_hints(
             let qname = match sub_type {
                 Type::DataFrame(schema) => Some(schema.underlying.qname(env)),
                 Type::Series(schema) => Some(schema.underlying.qname(env)),
+                Type::Argparse(schema) => Some(schema.underlying.qname(env)),
                 _ => sub_type.qname(env),
             };
             if let Some(qname) = qname {

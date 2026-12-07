@@ -360,7 +360,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Check whether a type can contain None, including within TypeVar bounds.
-    fn may_be_none(&self, ty: &Type) -> bool {
+    pub(crate) fn may_be_none(&self, ty: &Type) -> bool {
         let mut may_be_none = false;
         self.map_over_union(ty, |ty| {
             may_be_none |= match ty {
@@ -685,7 +685,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Narrow a type by removing values identity-equal to `right` (`is not` semantics).
-    fn narrow_is_not(&self, ty: &Type, right: &Type) -> Type {
+    pub(crate) fn narrow_is_not(&self, ty: &Type, right: &Type) -> Type {
         self.distribute_over_union(ty, |t| match (t, right) {
             (_, right) if Self::is_identity_literal(right) && Self::literal_equal(t, right) => {
                 self.heap.mk_never()
@@ -2180,6 +2180,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.polars_series_constructor(callee)
                 })
             }
+            AtomicNarrowOp::ArgparseMutation(kind) => self.argparse_apply_mutation(ty, kind),
             AtomicNarrowOp::Eq(v) => {
                 let right = self.expr_infer(v, errors);
                 if Self::is_literal(&right) {

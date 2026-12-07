@@ -507,6 +507,7 @@ impl TypeConverter<'_> {
             // --- DataFrame / Series → convert the underlying instance type ---
             PyreflyType::DataFrame(schema) => self.convert(&schema.underlying_type()),
             PyreflyType::Series(schema) => self.convert(&schema.underlying_type()),
+            PyreflyType::Argparse(schema) => self.convert(&schema.underlying_type()),
 
             // --- TypeAlias → unwrap to the aliased type, or typing class for refs ---
             PyreflyType::TypeAlias(ta) | PyreflyType::UntypedAlias(ta) => {

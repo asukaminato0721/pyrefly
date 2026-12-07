@@ -7,6 +7,7 @@
 
 pub mod answers;
 pub mod answers_solver;
+pub mod argparse_specials;
 pub mod attr;
 pub mod call;
 pub mod callable;

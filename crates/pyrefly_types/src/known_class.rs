@@ -100,6 +100,8 @@ known_classes! {
     AbcAbstractClassMethod => ("abc", "abstractclassmethod"),
     AbcAbstractProperty => ("abc", "abstractproperty"),
     AbcAbstractStaticMethod => ("abc", "abstractstaticmethod"),
+    ArgparseArgumentParser => ("argparse", "ArgumentParser"),
+    ArgparseBooleanOptionalAction => ("argparse", "BooleanOptionalAction"),
     ArgparseNamespace => ("argparse", "Namespace"),
     CollectionsChainMap => ("collections", "ChainMap"),
     CollectionsCounter => ("collections", "Counter"),

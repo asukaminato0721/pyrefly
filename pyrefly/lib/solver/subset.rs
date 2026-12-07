@@ -3077,6 +3077,13 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             (_, Type::DataFrame(schema)) => self.is_subset_eq(got, &schema.underlying_type()),
             (Type::Series(schema), _) => self.is_subset_eq(&schema.underlying_type(), want),
             (_, Type::Series(schema)) => self.is_subset_eq(got, &schema.underlying_type()),
+            (Type::Argparse(schema), Type::ClassType(want))
+                if schema.is_namespace() && self.type_order.is_protocol(want.class_object()) =>
+            {
+                self.is_subset_protocol(got.clone(), want.clone())
+            }
+            (Type::Argparse(schema), _) => self.is_subset_eq(&schema.underlying_type(), want),
+            (_, Type::Argparse(schema)) => self.is_subset_eq(got, &schema.underlying_type()),
             // Any Int expression represents an integer dimension value, whether it is a
             // concrete literal (`Int[3]`) or symbolic (`Int[N]`, `Int[N + 1]`).
             (Type::Int(_), Type::ClassType(cls))
