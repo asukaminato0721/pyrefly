@@ -345,6 +345,11 @@ class BaseModel:
     }
 
     #[test]
+    fn test_stubgen_sys_info_conditionals() {
+        assert_stubgen_snapshot("sys_info_conditionals");
+    }
+
+    #[test]
     fn test_stubgen_mixed() {
         assert_stubgen_snapshot("mixed");
     }
@@ -576,6 +581,116 @@ class A:
     z_attr: str
 
     def __init__(self, u: str, v: int, w: float) -> None: ...
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
+
+    #[test]
+    fn test_stubgen_sys_info_class_fields_no_duplicate_synthesis() {
+        let actual = run_stubgen(
+            r#"
+import sys
+from dataclasses import dataclass
+
+class C:
+    if sys.platform == "win32":
+        x: int
+    else:
+        x: str
+
+    def __init__(self) -> None:
+        self.x = "hello"
+
+@dataclass
+class D:
+    a: int
+
+    if sys.version_info >= (3, 11):
+        def __init__(self, a: int) -> None:
+            self.a = a
+    else:
+        def __init__(self, a: int) -> None:
+            self.a = a
+"#,
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+import sys
+from dataclasses import dataclass
+
+
+class C:
+    if sys.platform == "win32":
+        x: int
+    else:
+        x: str
+
+    def __init__(self) -> None: ...
+
+
+@dataclass
+class D:
+    a: int
+
+    if sys.version_info >= (3, 11):
+        def __init__(self, a: int) -> None: ...
+    else:
+        def __init__(self, a: int) -> None: ...
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
+
+    #[test]
+    fn test_stubgen_sys_info_boolean_simplification() {
+        let actual = run_stubgen(
+            r#"
+import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING and (sys.platform == "linux" or sys.platform == "darwin") and sys.version_info >= (3, 11):
+    def f() -> None: ...
+
+if not (TYPE_CHECKING and (sys.platform == "linux" or sys.platform == "darwin")):
+    def g() -> None: ...
+
+if sys.version_info >= (3, 12):
+    def h() -> int: ...
+elif TYPE_CHECKING:
+    def h() -> str: ...
+else:
+    def h() -> bytes: ...
+
+if sys.platform == "win32":
+    class WinOnly:
+        COMPUTED = object()
+"#,
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+from typing import ClassVar
+from _typeshed import Incomplete
+
+import sys
+from typing import TYPE_CHECKING
+
+if (sys.platform == "linux" or sys.platform == "darwin") and sys.version_info >= (3, 11):
+    def f() -> None: ...
+
+if not (sys.platform == "linux" or sys.platform == "darwin"):
+    def g() -> None: ...
+
+if sys.version_info >= (3, 12):
+    def h() -> int: ...
+else:
+    def h() -> str: ...
+
+if sys.platform == "win32":
+    class WinOnly:
+        COMPUTED: ClassVar[Incomplete]
 "#
             .trim(),
             actual.trim(),

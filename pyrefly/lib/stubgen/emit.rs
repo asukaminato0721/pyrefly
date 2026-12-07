@@ -10,6 +10,7 @@
 use crate::stubgen::extract::ModuleStub;
 use crate::stubgen::extract::StubClass;
 use crate::stubgen::extract::StubFunction;
+use crate::stubgen::extract::StubIf;
 use crate::stubgen::extract::StubItem;
 use crate::stubgen::extract::StubParam;
 use crate::stubgen::extract::StubVariable;
@@ -91,6 +92,9 @@ fn emit_items(items: &[StubItem], out: &mut String, indent: &str, mut prev_kind:
                 out.push_str(indent);
                 out.push_str(&ta.text);
                 out.push('\n');
+            }
+            StubItem::If(if_stmt) => {
+                emit_if(if_stmt, out, indent);
             }
         }
 
@@ -227,6 +231,39 @@ fn emit_variable(var: &StubVariable, out: &mut String, indent: &str) {
     out.push('\n');
 }
 
+fn emit_if(if_stmt: &StubIf, out: &mut String, indent: &str) {
+    let body_indent = format!("{indent}    ");
+
+    out.push_str(indent);
+    out.push_str("if ");
+    out.push_str(&if_stmt.test);
+    out.push_str(":\n");
+    emit_if_body(&if_stmt.body, out, &body_indent);
+
+    for (test, body) in &if_stmt.elifs {
+        out.push_str(indent);
+        out.push_str("elif ");
+        out.push_str(test);
+        out.push_str(":\n");
+        emit_if_body(body, out, &body_indent);
+    }
+
+    if let Some(else_body) = &if_stmt.else_body {
+        out.push_str(indent);
+        out.push_str("else:\n");
+        emit_if_body(else_body, out, &body_indent);
+    }
+}
+
+fn emit_if_body(body: &[StubItem], out: &mut String, body_indent: &str) {
+    if body.is_empty() {
+        out.push_str(body_indent);
+        out.push_str("...\n");
+    } else {
+        emit_items(body, out, body_indent, None);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemKind {
     Import,
@@ -234,6 +271,7 @@ enum ItemKind {
     Class,
     Variable,
     TypeAlias,
+    If,
 }
 
 fn item_kind(item: &StubItem) -> ItemKind {
@@ -243,6 +281,7 @@ fn item_kind(item: &StubItem) -> ItemKind {
         StubItem::Class(_) => ItemKind::Class,
         StubItem::Variable(_) => ItemKind::Variable,
         StubItem::TypeAlias(_) => ItemKind::TypeAlias,
+        StubItem::If(_) => ItemKind::If,
     }
 }
 

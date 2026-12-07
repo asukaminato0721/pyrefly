@@ -26,12 +26,19 @@ use pyrefly_types::callable::Required;
 use pyrefly_types::env::TypeEnv;
 use pyrefly_types::types::Type;
 use ruff_python_ast::BoolOp;
+use ruff_python_ast::CmpOp;
 use ruff_python_ast::Expr;
+use ruff_python_ast::ExprBooleanLiteral;
+use ruff_python_ast::ExprList;
 use ruff_python_ast::ExprName;
+use ruff_python_ast::ExprSet;
+use ruff_python_ast::ExprTuple;
 use ruff_python_ast::Operator;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtClassDef;
 use ruff_python_ast::StmtFunctionDef;
+use ruff_python_ast::StmtIf;
+use ruff_python_ast::UnaryOp;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
@@ -67,6 +74,14 @@ pub(crate) enum StubItem {
     Class(StubClass),
     Variable(StubVariable),
     TypeAlias(StubTypeAlias),
+    If(StubIf),
+}
+
+pub struct StubIf {
+    pub test: String,
+    pub body: Vec<StubItem>,
+    pub elifs: Vec<(String, Vec<StubItem>)>,
+    pub else_body: Option<Vec<StubItem>>,
 }
 
 pub(crate) struct StubImport {
@@ -247,8 +262,8 @@ fn extract_stmts(
                 let text = source_text(ctx.module_info, type_alias.range()).to_owned();
                 items.push(StubItem::TypeAlias(StubTypeAlias { text }));
             }
-            Stmt::If(if_stmt) if is_type_checking_guard(&if_stmt.test) => {
-                items.extend(extract_stmts(&if_stmt.body, ctx, in_class, in_enum));
+            Stmt::If(if_stmt) => {
+                items.extend(extract_if(if_stmt, ctx, in_class, in_enum));
             }
             Stmt::Try(try_stmt) => {
                 items.extend(extract_stmts(&try_stmt.body, ctx, in_class, in_enum));
@@ -260,15 +275,338 @@ fn extract_stmts(
     items
 }
 
-fn is_type_checking_guard(expr: &Expr) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CondPrec {
+    Atom,
+    And,
+    Or,
+}
+
+struct SysInfoCond {
+    text: String,
+    prec: CondPrec,
+    simplified: bool,
+}
+
+enum ConditionKind {
+    AlwaysTrue,
+    AlwaysFalse,
+    SysInfo(SysInfoCond),
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureSysInfo {
+    Static,
+    DependsOnSysInfo,
+    NotPure,
+}
+
+impl PureSysInfo {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NotPure, _) | (_, Self::NotPure) => Self::NotPure,
+            (Self::DependsOnSysInfo, _) | (_, Self::DependsOnSysInfo) => Self::DependsOnSysInfo,
+            (Self::Static, Self::Static) => Self::Static,
+        }
+    }
+}
+
+fn is_type_checking_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Name(name) => name.id == "TYPE_CHECKING",
-        Expr::Attribute(attr) => attr.attr.as_str() == "TYPE_CHECKING",
-        Expr::BoolOp(bool_op) if bool_op.op == BoolOp::Or => {
-            bool_op.values.iter().any(is_type_checking_guard)
+        Expr::Name(name) => SysInfo::is_type_checking_constant_name(name.id()),
+        Expr::Attribute(attr) => {
+            attr.value.is_name_expr() && SysInfo::is_type_checking_constant_name(attr.attr.as_str())
         }
         _ => false,
     }
+}
+
+fn check_pure_sys_info(expr: &Expr) -> PureSysInfo {
+    match expr {
+        Expr::Attribute(attr) => {
+            if let Expr::Name(name) = attr.value.as_ref()
+                && ((name.id == "sys" && matches!(attr.attr.as_str(), "version_info" | "platform"))
+                    || (name.id == "os" && attr.attr.as_str() == "name"))
+            {
+                return PureSysInfo::DependsOnSysInfo;
+            }
+            match check_pure_sys_info(&attr.value) {
+                PureSysInfo::DependsOnSysInfo => PureSysInfo::DependsOnSysInfo,
+                _ => PureSysInfo::NotPure,
+            }
+        }
+        Expr::Subscript(sub) => {
+            check_pure_sys_info(&sub.value).combine(check_pure_sys_info(&sub.slice))
+        }
+        Expr::Slice(slice) => [
+            slice.lower.as_deref(),
+            slice.upper.as_deref(),
+            slice.step.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(PureSysInfo::Static, |acc, part| {
+            acc.combine(check_pure_sys_info(part))
+        }),
+        Expr::Call(call) => {
+            if let Expr::Attribute(attr) = call.func.as_ref()
+                && attr.attr.as_str() == "startswith"
+                && call.arguments.keywords.is_empty()
+                && !call.arguments.args.is_empty()
+                && check_pure_sys_info(&attr.value) == PureSysInfo::DependsOnSysInfo
+            {
+                call.arguments
+                    .args
+                    .iter()
+                    .fold(PureSysInfo::DependsOnSysInfo, |acc, arg| {
+                        acc.combine(check_pure_sys_info(arg))
+                    })
+            } else {
+                PureSysInfo::NotPure
+            }
+        }
+        Expr::Compare(cmp) => cmp.operands.iter().fold(PureSysInfo::Static, |acc, e| {
+            acc.combine(check_pure_sys_info(e))
+        }),
+        Expr::Tuple(ExprTuple { elts, .. })
+        | Expr::List(ExprList { elts, .. })
+        | Expr::Set(ExprSet { elts, .. }) => elts.iter().fold(PureSysInfo::Static, |acc, e| {
+            acc.combine(check_pure_sys_info(e))
+        }),
+        Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_) => PureSysInfo::Static,
+        Expr::UnaryOp(u)
+            if matches!(u.op, UnaryOp::USub | UnaryOp::UAdd)
+                && matches!(u.operand.as_ref(), Expr::NumberLiteral(_)) =>
+        {
+            PureSysInfo::Static
+        }
+        _ => PureSysInfo::NotPure,
+    }
+}
+
+/// Classify a conditional test for stub emission, treating `TYPE_CHECKING` as
+/// `True` and preserving pure `sys.version_info` / `sys.platform` / `os.name`
+/// checks.
+fn classify_condition(expr: &Expr, module_info: &Module) -> ConditionKind {
+    if is_type_checking_expr(expr) {
+        return ConditionKind::AlwaysTrue;
+    }
+    if let Expr::Compare(cmp) = expr
+        && cmp.ops.len() == 1
+        && cmp.operands.len() == 2
+    {
+        let bool_val = match (cmp.first_operand(), cmp.second_operand()) {
+            (a, Expr::BooleanLiteral(ExprBooleanLiteral { value, .. }))
+                if is_type_checking_expr(a) =>
+            {
+                Some(*value)
+            }
+            (Expr::BooleanLiteral(ExprBooleanLiteral { value, .. }), b)
+                if is_type_checking_expr(b) =>
+            {
+                Some(*value)
+            }
+            _ => None,
+        };
+        if let Some(val) = bool_val {
+            match cmp.ops[0] {
+                CmpOp::Eq | CmpOp::Is => {
+                    return if val {
+                        ConditionKind::AlwaysTrue
+                    } else {
+                        ConditionKind::AlwaysFalse
+                    };
+                }
+                CmpOp::NotEq | CmpOp::IsNot => {
+                    return if val {
+                        ConditionKind::AlwaysFalse
+                    } else {
+                        ConditionKind::AlwaysTrue
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    match expr {
+        Expr::UnaryOp(u) if u.op == UnaryOp::Not => {
+            match classify_condition(&u.operand, module_info) {
+                ConditionKind::AlwaysTrue => ConditionKind::AlwaysFalse,
+                ConditionKind::AlwaysFalse => ConditionKind::AlwaysTrue,
+                ConditionKind::SysInfo(inner) => {
+                    let text = if !inner.simplified {
+                        expr_source_text(module_info, expr.range())
+                    } else if inner.prec != CondPrec::Atom {
+                        format!("not ({})", inner.text)
+                    } else {
+                        format!("not {}", inner.text)
+                    };
+                    ConditionKind::SysInfo(SysInfoCond {
+                        text,
+                        prec: CondPrec::Atom,
+                        simplified: inner.simplified,
+                    })
+                }
+                ConditionKind::Unknown => ConditionKind::Unknown,
+            }
+        }
+        Expr::BoolOp(bool_op) => {
+            let is_and = bool_op.op == BoolOp::And;
+            let mut remaining = Vec::new();
+            let mut dropped_any = false;
+            let mut any_simplified = false;
+
+            for value in &bool_op.values {
+                match classify_condition(value, module_info) {
+                    ConditionKind::AlwaysFalse if is_and => return ConditionKind::AlwaysFalse,
+                    ConditionKind::AlwaysTrue if !is_and => return ConditionKind::AlwaysTrue,
+                    ConditionKind::AlwaysTrue | ConditionKind::AlwaysFalse => {
+                        dropped_any = true;
+                    }
+                    ConditionKind::SysInfo(cond) => {
+                        any_simplified |= cond.simplified;
+                        remaining.push(Some(cond));
+                    }
+                    ConditionKind::Unknown => {
+                        remaining.push(None);
+                    }
+                }
+            }
+
+            if remaining.is_empty() {
+                return if is_and {
+                    ConditionKind::AlwaysTrue
+                } else {
+                    ConditionKind::AlwaysFalse
+                };
+            }
+
+            let mut sys_conds = Vec::with_capacity(remaining.len());
+            for item in remaining {
+                let Some(cond) = item else {
+                    return ConditionKind::Unknown;
+                };
+                sys_conds.push(cond);
+            }
+
+            let prec = if is_and { CondPrec::And } else { CondPrec::Or };
+            if !dropped_any && !any_simplified {
+                return ConditionKind::SysInfo(SysInfoCond {
+                    text: expr_source_text(module_info, expr.range()),
+                    prec,
+                    simplified: false,
+                });
+            }
+            if sys_conds.len() == 1
+                && let Some(mut only) = sys_conds.pop()
+            {
+                only.simplified = true;
+                return ConditionKind::SysInfo(only);
+            }
+
+            let sep = if is_and { " and " } else { " or " };
+            let joined = sys_conds
+                .into_iter()
+                .map(|c| {
+                    if is_and && c.prec == CondPrec::Or {
+                        format!("({})", c.text)
+                    } else {
+                        c.text
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(sep);
+            let text = if joined.contains('\n') {
+                format!("({joined})")
+            } else {
+                joined
+            };
+            ConditionKind::SysInfo(SysInfoCond {
+                text,
+                prec,
+                simplified: true,
+            })
+        }
+        _ => {
+            if check_pure_sys_info(expr) == PureSysInfo::DependsOnSysInfo {
+                ConditionKind::SysInfo(SysInfoCond {
+                    text: expr_source_text(module_info, expr.range()),
+                    prec: CondPrec::Atom,
+                    simplified: false,
+                })
+            } else {
+                ConditionKind::Unknown
+            }
+        }
+    }
+}
+
+fn extract_if(
+    if_stmt: &StmtIf,
+    ctx: &mut ExtractionContext,
+    in_class: bool,
+    in_enum: bool,
+) -> Vec<StubItem> {
+    let mut kept_branches: Vec<(String, Vec<StubItem>)> = Vec::new();
+    let mut else_body: Option<Vec<StubItem>> = None;
+
+    for (_, test, body) in Ast::if_branches(if_stmt) {
+        match test {
+            Some(test_expr) => match classify_condition(test_expr, ctx.module_info) {
+                ConditionKind::AlwaysTrue => {
+                    let extracted = extract_stmts(body, ctx, in_class, in_enum);
+                    if kept_branches.is_empty() {
+                        return extracted;
+                    }
+                    else_body = Some(extracted);
+                    break;
+                }
+                ConditionKind::AlwaysFalse => continue,
+                ConditionKind::SysInfo(cond) => {
+                    let extracted = extract_stmts(body, ctx, in_class, in_enum);
+                    kept_branches.push((cond.text, extracted));
+                }
+                ConditionKind::Unknown => break,
+            },
+            None => {
+                let extracted = extract_stmts(body, ctx, in_class, in_enum);
+                if kept_branches.is_empty() {
+                    return extracted;
+                }
+                else_body = Some(extracted);
+                break;
+            }
+        }
+    }
+
+    if else_body.as_ref().is_some_and(Vec::is_empty) {
+        else_body = None;
+    }
+    if else_body.is_none() {
+        while kept_branches
+            .last()
+            .is_some_and(|(_, body)| body.is_empty())
+        {
+            kept_branches.pop();
+        }
+    }
+
+    let mut branches = kept_branches.into_iter();
+    let Some((test, body)) = branches.next() else {
+        return Vec::new();
+    };
+    let elifs = branches.collect();
+
+    vec![StubItem::If(StubIf {
+        test,
+        body,
+        elifs,
+        else_body,
+    })]
 }
 
 fn extract_function(
@@ -525,12 +863,40 @@ fn extract_return_type(
 /// Names already represented as variables in the extracted class body.
 fn stub_class_level_variable_names(body: &[StubItem]) -> HashSet<&str> {
     let mut out = HashSet::new();
-    for item in body {
-        if let StubItem::Variable(v) = item {
-            out.insert(v.name.as_str());
+    collect_stub_variable_names(body, &mut out);
+    out
+}
+
+fn collect_stub_variable_names<'a>(items: &'a [StubItem], out: &mut HashSet<&'a str>) {
+    for item in items {
+        match item {
+            StubItem::Variable(v) => {
+                out.insert(v.name.as_str());
+            }
+            StubItem::If(if_stmt) => {
+                collect_stub_variable_names(&if_stmt.body, out);
+                for (_, branch_body) in &if_stmt.elifs {
+                    collect_stub_variable_names(branch_body, out);
+                }
+                if let Some(else_body) = &if_stmt.else_body {
+                    collect_stub_variable_names(else_body, out);
+                }
+            }
+            _ => {}
         }
     }
-    out
+}
+
+fn has_explicit_init(items: &[StubItem]) -> bool {
+    items.iter().any(|item| match item {
+        StubItem::Function(f) => f.name == "__init__",
+        StubItem::If(if_stmt) => {
+            has_explicit_init(&if_stmt.body)
+                || if_stmt.elifs.iter().any(|(_, b)| has_explicit_init(b))
+                || if_stmt.else_body.as_deref().is_some_and(has_explicit_init)
+        }
+        _ => false,
+    })
 }
 
 /// Instance attributes inferred from methods (e.g. `self.name` in `__init__`) that
@@ -819,10 +1185,7 @@ fn extract_class(class_def: &StmtClassDef, ctx: &mut ExtractionContext) -> Optio
 
     let in_enum = is_enum_class(class_def, ctx);
     let mut body = extract_stmts(&class_def.body, ctx, true, in_enum);
-    let has_explicit_init = body
-        .iter()
-        .any(|item| matches!(item, StubItem::Function(f) if f.name == "__init__"));
-    if !has_explicit_init
+    if !has_explicit_init(&body)
         && is_dataclass_or_pydantic_model(class_def, ctx)
         && let Some(init_stub) = extract_synthesized_init_stub(class_def, ctx)
     {
