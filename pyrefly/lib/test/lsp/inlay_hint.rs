@@ -237,6 +237,98 @@ i = h()
 }
 
 #[test]
+fn test_generic_type_alias_hints() {
+    for (code, expected) in [
+        (
+            r#"
+type ls[T] = list[T] | set[T]
+def f[T](x: ls[T]):
+    return x
+"#,
+            " -> ls[T]",
+        ),
+        (
+            r#"
+type ls[T] = list[T] | set[T]
+def f(x: ls[int]):
+    return x
+"#,
+            " -> ls[int]",
+        ),
+        (
+            r#"
+type Pair[A, B] = tuple[A, B] | dict[A, B]
+def f[T, U](x: Pair[U, T]):
+    return x
+"#,
+            " -> Pair[U, T]",
+        ),
+        (
+            r#"
+type ls[T] = list[T] | set[T]
+def f[T](x: ls[T]) -> ls[T]:
+    return x
+result = f([1])
+"#,
+            ": ls[int]",
+        ),
+        (
+            r#"
+from typing import TypeVar
+T = TypeVar("T")
+ls = list[T] | set[T]
+def f(x: ls[T]):
+    return x
+"#,
+            " -> ls[T]",
+        ),
+        (
+            r#"
+type Variadic[*Ts] = tuple[*Ts] | list[tuple[*Ts]]
+def f[*Us](x: Variadic[*Us]):
+    return x
+"#,
+            " -> Variadic[*Us]",
+        ),
+        (
+            r#"
+from typing import Callable
+type Callback[**P, R] = Callable[P, R] | None
+def f[**P, R](x: Callback[P, R]):
+    return x
+"#,
+            " -> Callback[P, R]",
+        ),
+        (
+            r#"
+type Number = int | str
+def f(x: Number):
+    return x
+"#,
+            " -> Number",
+        ),
+    ] {
+        let files = [("main", code)];
+        let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+        let hints = state
+            .transaction()
+            .inlay_hints(&handles["main"], Default::default(), Default::default())
+            .unwrap();
+        assert_eq!(hints.len(), 1, "hints for {code}");
+        let hint = &hints[0];
+        let label: String = hint
+            .label_parts
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect();
+        assert_eq!(label, expected, "label for {code}");
+        let edits = hint.edits.as_ref().expect("the hint is insertable");
+        assert_eq!(edits.annotation, expected, "annotation for {code}");
+        assert!(edits.imports.is_empty(), "imports for {code}");
+    }
+}
+
+#[test]
 fn test_constructor_inlay_hint() {
     let code = r#"
 x = int()
