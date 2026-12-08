@@ -785,6 +785,76 @@ def f(value: type[int] | str):
 );
 
 testcase!(
+    test_ternary_isinstance_with_redundant_condition,
+    r#"
+from typing import assert_type, Literal
+
+def always_true() -> Literal[True]:
+    return True
+
+def always_false() -> Literal[False]:
+    return False
+
+def always_true_for_type(x: type[int]) -> Literal[True]:
+    return True
+
+def fn(
+    value: type[int] | str,
+    true: Literal[True],
+    false: Literal[False],
+    flag: bool,
+    other_int: int,
+    other_cls: type[int],
+    other_none: None,
+):
+    assert_type(None if isinstance(value, type) else value, str | None)
+    assert_type(None if isinstance(value, type) and True else value, str | None)
+    assert_type(None if isinstance(value, type) and true else value, str | None)
+    assert_type(None if true and isinstance(value, type) else value, str | None)
+    assert_type(None if isinstance(value, type) and not false else value, str | None)
+    assert_type(None if isinstance(value, type) and 1 else value, str | None)
+    assert_type(None if isinstance(value, type) and always_true() else value, str | None)
+    assert_type(None if isinstance(value, type) and always_true_for_type(value) else value, str | None)
+    assert_type(None if isinstance(value, type) and issubclass(value, int) else value, str | None)
+    assert_type(None if isinstance(value, type) and isinstance(other_int, int) else value, str | None)
+    assert_type(None if isinstance(value, type) and issubclass(other_cls, int) else value, str | None)
+    assert_type(None if isinstance(value, type) and other_none is None else value, str | None)
+    assert_type(None if isinstance(value, type) and other_int is not None else value, str | None)
+    assert_type(None if isinstance(value, type) and true and always_true() else value, str | None)
+
+    assert_type(None if isinstance(value, type) or false else value, str | None)
+    assert_type(None if false or isinstance(value, type) else value, str | None)
+    assert_type(None if isinstance(value, type) or not true else value, str | None)
+    assert_type(None if isinstance(value, type) or 0 else value, str | None)
+    assert_type(None if isinstance(value, type) or None else value, str | None)
+    assert_type(None if isinstance(value, type) or always_false() else value, str | None)
+    assert_type(None if isinstance(value, type) or isinstance(other_int, str) else value, str | None)
+    assert_type(value if isinstance(value, type) or false else None, type[int] | None)
+
+    # Non-redundant conditions must still preserve the unnarrowed type.
+    assert_type(None if isinstance(value, type) and flag else value, str | type[int] | None)
+    assert_type(value if isinstance(value, type) or flag else None, str | type[int] | None)
+
+    # Works in if/else statements and stored conditions as well.
+    if isinstance(value, type) and true:
+        assert_type(value, type[int])
+    else:
+        assert_type(value, str)
+
+    if isinstance(value, type) or false:
+        assert_type(value, type[int])
+    else:
+        assert_type(value, str)
+
+    if (isinstance(value, type) and false) or isinstance(value, str):
+        assert_type(value, str)
+
+    cond = isinstance(value, type) and true
+    assert_type(None if cond else value, str | None)
+    "#,
+);
+
+testcase!(
     test_is_supertype,
     r#"
 from typing import Literal, assert_type
