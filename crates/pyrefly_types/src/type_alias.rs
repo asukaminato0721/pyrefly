@@ -31,6 +31,7 @@ use crate::def_path::DefPath;
 use crate::def_path::cmp_defs;
 use crate::display::TypeDisplayContext;
 use crate::env::TypeEnv;
+use crate::identity::IdentityIgnored;
 use crate::stdlib::Stdlib;
 use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
@@ -60,6 +61,8 @@ pub struct TypeAlias {
     /// The expression type retains runtime alias information for value access.
     ty: Box<Type>,
     pub style: TypeAliasStyle,
+    /// The specialized arguments affect display but do not affect the alias's identity.
+    pub args: IdentityIgnored<TArgs>,
 }
 
 impl TypeAlias {
@@ -68,6 +71,7 @@ impl TypeAlias {
             name: Box::new(name),
             ty: Box::new(ty),
             style,
+            args: IdentityIgnored(TArgs::default()),
         }
     }
 
