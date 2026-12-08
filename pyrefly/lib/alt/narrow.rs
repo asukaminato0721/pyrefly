@@ -28,8 +28,12 @@ use pyrefly_util::prelude::SliceExt;
 use pyrefly_util::visit::Visit;
 use ruff_python_ast::Arguments;
 use ruff_python_ast::AtomicNodeIndex;
+use ruff_python_ast::BoolOp;
+use ruff_python_ast::CmpOp;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprBinOp;
+use ruff_python_ast::ExprBoolOp;
+use ruff_python_ast::ExprCompare;
 use ruff_python_ast::ExprNumberLiteral;
 use ruff_python_ast::ExprUnaryOp;
 use ruff_python_ast::Int;
@@ -730,6 +734,154 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(AtomicNarrowOp::TypeIs(func_ty.clone(), args.clone()))
         } else if func_ty.is_typeguard() {
             Some(AtomicNarrowOp::TypeGuard(func_ty.clone(), args.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// Whether calling `func` with `arguments` is statically known to always return a
+    /// truthy (`Some(true)`) or falsy (`Some(false)`) value.
+    fn call_truthiness(
+        &self,
+        func: &Expr,
+        arguments: &Arguments,
+        call_expr: Option<&Expr>,
+        range: TextRange,
+        swallow: &ErrorCollector,
+    ) -> Option<bool> {
+        let callee_ty = self.expr_infer(func, swallow);
+        // Fast path: if every callable signature has a concrete return type whose
+        // truthiness is unknown (e.g. `-> bool`), skip re-inferring the call arguments.
+        {
+            let mut signatures = callee_ty.toplevel_callable_signatures().peekable();
+            if signatures.peek().is_some()
+                && signatures.all(|(sig, _)| {
+                    !sig.ret.contains_type_variable()
+                        && self.as_bool(&sig.ret, range, swallow).is_none()
+                })
+            {
+                return None;
+            }
+        }
+        let ret_ty = match call_expr {
+            Some(expr) => self.expr_infer(expr, swallow),
+            None => {
+                let CallTargetLookup::Ok(call_target) = self.as_call_target(callee_ty) else {
+                    return None;
+                };
+                let args = arguments.args.map(CallArg::expr_maybe_starred);
+                let kws = arguments.keywords.map(CallKeyword::new);
+                self.call_infer(*call_target, &args, &kws, range, swallow, None, None, None)
+                    .ty
+            }
+        };
+        self.as_bool(&ret_ty, range, swallow)
+    }
+
+    /// Determine whether `expr` is statically known to always evaluate to truthy (`Some(true)`)
+    /// or falsy (`Some(false)`), or `None` if its truthiness cannot be determined statically.
+    /// Runs silently without recording traces so it can be called safely during narrowing.
+    fn condition_truthiness(&self, expr: &Expr) -> Option<bool> {
+        let swallow = self.error_swallower();
+        self.without_tracing(|| self.condition_truthiness_inner(expr, &swallow))
+    }
+
+    fn condition_truthiness_inner(&self, expr: &Expr, swallow: &ErrorCollector) -> Option<bool> {
+        match expr {
+            Expr::BooleanLiteral(b) => Some(b.value),
+            Expr::NoneLiteral(_) => Some(false),
+            Expr::UnaryOp(ExprUnaryOp {
+                op: UnaryOp::Not,
+                operand,
+                ..
+            }) => self
+                .condition_truthiness_inner(operand, swallow)
+                .map(|b| !b),
+            Expr::Named(named) => self.condition_truthiness_inner(&named.value, swallow),
+            Expr::BoolOp(ExprBoolOp { op, values, .. }) => {
+                let decisive = matches!(op, BoolOp::Or);
+                let mut all_settled = true;
+                for val in values {
+                    match self.condition_truthiness_inner(val, swallow) {
+                        Some(b) if b == decisive => return Some(decisive),
+                        Some(_) => {}
+                        None => all_settled = false,
+                    }
+                }
+                all_settled.then_some(!decisive)
+            }
+            Expr::Call(call) => {
+                if !call.arguments.args.is_empty()
+                    && let Some(resolved_op) =
+                        self.resolve_narrowing_call(&call.func, &call.arguments, swallow)
+                {
+                    return self.narrowing_op_truthiness(
+                        &call.arguments.args[0],
+                        &resolved_op,
+                        call.range(),
+                        swallow,
+                    );
+                }
+                self.call_truthiness(
+                    &call.func,
+                    &call.arguments,
+                    Some(expr),
+                    call.range(),
+                    swallow,
+                )
+            }
+            Expr::Compare(ExprCompare {
+                ops,
+                operands,
+                range,
+                ..
+            }) if ops.len() == 1 && operands.len() == 2 => {
+                let atomic_op = match ops[0] {
+                    CmpOp::Is => Some(AtomicNarrowOp::Is(operands[1].clone())),
+                    CmpOp::IsNot => Some(AtomicNarrowOp::IsNot(operands[1].clone())),
+                    CmpOp::Eq => Some(AtomicNarrowOp::Eq(operands[1].clone())),
+                    CmpOp::NotEq => Some(AtomicNarrowOp::NotEq(operands[1].clone())),
+                    _ => None,
+                };
+                if let Some(op) = atomic_op {
+                    let narrowed_truthiness =
+                        self.narrowing_op_truthiness(&operands[0], &op, *range, swallow);
+                    if narrowed_truthiness.is_some() || matches!(ops[0], CmpOp::Is | CmpOp::IsNot) {
+                        return narrowed_truthiness;
+                    }
+                }
+                let ty = self.expr_infer(expr, swallow);
+                self.as_bool(&ty, *range, swallow)
+            }
+            _ => {
+                let ty = self.expr_infer(expr, swallow);
+                self.as_bool(&ty, expr.range(), swallow)
+            }
+        }
+    }
+
+    fn narrowing_op_truthiness(
+        &self,
+        subject: &Expr,
+        op: &AtomicNarrowOp,
+        range: TextRange,
+        swallow: &ErrorCollector,
+    ) -> Option<bool> {
+        let subject_ty =
+            self.force_for_narrowing(&self.expr_infer(subject, swallow), range, swallow);
+        if subject_ty.is_never() || subject_ty.is_any() {
+            return None;
+        }
+        if self
+            .atomic_narrow(&subject_ty, op, range, swallow)
+            .is_never()
+        {
+            Some(false)
+        } else if self
+            .atomic_narrow(&subject_ty, &op.negate(), range, swallow)
+            .is_never()
+        {
+            Some(true)
         } else {
             None
         }
@@ -1668,6 +1820,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Type {
         match op {
             AtomicNarrowOp::Placeholder => ty.clone(),
+            AtomicNarrowOp::ConditionTruthy(expr) | AtomicNarrowOp::ConditionFalsy(expr) => {
+                let expect_truthy = matches!(op, AtomicNarrowOp::ConditionTruthy(_));
+                if self.condition_truthiness(expr) == Some(!expect_truthy) {
+                    self.heap.mk_never()
+                } else {
+                    ty.clone()
+                }
+            }
             AtomicNarrowOp::MatchSubjectElement(subject, index) => {
                 let element = self.get_facet_chain_type(
                     self.get_idx(*subject),
@@ -2215,14 +2375,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             AtomicNarrowOp::Call(func, args) | AtomicNarrowOp::NotCall(func, args) => {
+                let expect_truthy = matches!(op, AtomicNarrowOp::Call(..));
                 if let Some(resolved_op) = self.resolve_narrowing_call(func, args, errors) {
-                    if matches!(op, AtomicNarrowOp::Call(..)) {
+                    if expect_truthy {
                         self.atomic_narrow(ty, &resolved_op, range, errors)
                     } else {
                         self.atomic_narrow(ty, &resolved_op.negate(), range, errors)
                     }
                 } else {
-                    ty.clone()
+                    let swallow = self.error_swallower();
+                    if self
+                        .without_tracing(|| self.call_truthiness(func, args, None, range, &swallow))
+                        == Some(!expect_truthy)
+                    {
+                        self.heap.mk_never()
+                    } else {
+                        ty.clone()
+                    }
                 }
             }
         }
@@ -2544,6 +2713,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .map(|resolved_op| resolved_op.negate()),
                     _ => Some(op.clone()),
                 }) else {
+                    if let AtomicNarrowOp::Call(func, args) | AtomicNarrowOp::NotCall(func, args) =
+                        op
+                    {
+                        let expect_truthy = matches!(op, AtomicNarrowOp::Call(..));
+                        let swallow = self.error_swallower();
+                        if self.without_tracing(|| {
+                            self.call_truthiness(func, args, None, range, &swallow)
+                        }) == Some(!expect_truthy)
+                        {
+                            return TypeInfo::of_ty(self.heap.mk_never());
+                        }
+                    }
                     return type_info.clone();
                 };
                 match (facet_subject.origin, resolved_chain.facets().as_slice()) {
@@ -2658,9 +2839,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             NarrowOp::Or(ops) => {
-                let mut branches = ops.map(|op| self.narrow(type_info, op, range, errors));
-                // Unreachable branches would otherwise erase facet narrows in the join.
-                branches.retain(|branch| !branch.ty().is_never());
+                // Check condition-only branches first: if any sibling condition is
+                // satisfiable, this `Or` imposes no narrowing constraint on the subject,
+                // matching the fast path for `Placeholder`.
+                fn condition_op(op: &NarrowOp) -> Option<(&Expr, bool)> {
+                    match op {
+                        NarrowOp::Atomic(None, AtomicNarrowOp::ConditionTruthy(expr)) => {
+                            Some((expr.as_ref(), true))
+                        }
+                        NarrowOp::Atomic(None, AtomicNarrowOp::ConditionFalsy(expr)) => {
+                            Some((expr.as_ref(), false))
+                        }
+                        _ => None,
+                    }
+                }
+                for op in ops {
+                    if let Some((expr, expect_truthy)) = condition_op(op)
+                        && self.condition_truthiness(expr) != Some(!expect_truthy)
+                    {
+                        return type_info.clone();
+                    }
+                }
+                let mut branches = Vec::with_capacity(ops.len());
+                for op in ops {
+                    if condition_op(op).is_some() {
+                        // Already verified impossible above, so this branch is `Never`.
+                        continue;
+                    }
+                    let branch = self.narrow(type_info, op, range, errors);
+                    // Unreachable branches would otherwise erase facet narrows in the join.
+                    if !branch.ty().is_never() {
+                        branches.push(branch);
+                    }
+                }
                 TypeInfo::join(
                     branches,
                     &|tys| self.unions(tys),

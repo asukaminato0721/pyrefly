@@ -150,6 +150,12 @@ pub enum AtomicNarrowOp {
     /// narrowing for name `x` from `x is None or y is None`). We need to
     /// preserve its existence in order to handle control flow and negation
     Placeholder,
+    /// A sibling condition in a boolean operation (`and`/`or`) that does not
+    /// directly narrow the current subject. Retaining the expression lets the
+    /// solver recognize statically impossible branches (such as `not true` when
+    /// `true: Literal[True]`) instead of widening the subject unconditionally.
+    ConditionTruthy(Box<Expr>),
+    ConditionFalsy(Box<Expr>),
     /// `ClassCoverageGate` is a no-op. Its negation `ClassCoverageGateNeg` narrows the class away only
     /// when *every* referenced slot-coverage `Key::Exhaustive` solves to `Never` -- i.e. each
     /// positional sub-pattern exhausts its matched slot. This lets a refutable but exhaustive
@@ -197,6 +203,8 @@ impl NarrowOp {
                     | AtomicNarrowOp::MatchSubjectElement(_, _)
                     | AtomicNarrowOp::WalrusValue(_)
                     | AtomicNarrowOp::Placeholder
+                    | AtomicNarrowOp::ConditionTruthy(_)
+                    | AtomicNarrowOp::ConditionFalsy(_)
             ),
             Self::And(ops) | Self::Or(ops) => ops.iter().all(Self::is_plain_root),
             _ => false,
@@ -312,6 +320,12 @@ impl DisplayWith<ModuleInfo> for AtomicNarrowOp {
                 write!(f, "PolarsColumnMutation({kind:?})")
             }
             AtomicNarrowOp::Placeholder => write!(f, "Placeholder"),
+            AtomicNarrowOp::ConditionTruthy(expr) => {
+                write!(f, "ConditionTruthy({})", expr.display_with(ctx))
+            }
+            AtomicNarrowOp::ConditionFalsy(expr) => {
+                write!(f, "ConditionFalsy({})", expr.display_with(ctx))
+            }
             AtomicNarrowOp::ClassCoverageGate(ks) => write!(f, "ClassCoverageGate({ks:?})"),
             AtomicNarrowOp::ClassCoverageGateNeg(ks) => write!(f, "ClassCoverageGateNeg({ks:?})"),
         }
@@ -445,7 +459,7 @@ impl AtomicNarrowOp {
                 "not TypeIs{}",
                 snippet(arguments.range()).unwrap_or_default()
             )),
-            Self::Placeholder => None,
+            Self::Placeholder | Self::ConditionTruthy(_) | Self::ConditionFalsy(_) => None,
             Self::MatchSubjectElement(_, _) => None,
             Self::WalrusValue(_) => None,
             Self::ClassCoverageGate(_) | Self::ClassCoverageGateNeg(_) => None,
@@ -502,6 +516,8 @@ impl AtomicNarrowOp {
             Self::IsFalsy => Self::IsTruthy,
             Self::PolarsColumnMutation(kind) => Self::PolarsColumnMutation(kind.clone()),
             Self::Placeholder => Self::Placeholder,
+            Self::ConditionTruthy(expr) => Self::ConditionFalsy(expr.clone()),
+            Self::ConditionFalsy(expr) => Self::ConditionTruthy(expr.clone()),
             // Element projections apply only within the current case.
             Self::MatchSubjectElement(_, _) => Self::Placeholder,
             // Whether the test passed or failed, an evaluated walrus has assigned its value.
@@ -1130,6 +1146,42 @@ impl NarrowOps {
         }
     }
 
+    fn combine_bool_op(
+        &mut self,
+        bool_op: BoolOp,
+        other: Self,
+        prev_conditions: &[NarrowOp],
+        other_condition: &NarrowOp,
+    ) {
+        let combine = match bool_op {
+            BoolOp::And => NarrowOp::and,
+            BoolOp::Or => NarrowOp::or,
+        };
+        let mut seen = SmallSet::new();
+        for (name, (op, range)) in other.0 {
+            seen.insert(name.clone());
+            match self.0.entry(name) {
+                Entry::Occupied(mut entry) => {
+                    combine(&mut entry.get_mut().0, op);
+                }
+                Entry::Vacant(entry) => {
+                    let mut combined = prev_conditions.to_vec();
+                    combined.push(op);
+                    let wrapped = match bool_op {
+                        BoolOp::And => NarrowOp::And(combined),
+                        BoolOp::Or => NarrowOp::Or(combined),
+                    };
+                    entry.insert((wrapped, range));
+                }
+            }
+        }
+        for (name, (existing_op, _)) in self.0.iter_mut() {
+            if !seen.contains(name) {
+                combine(existing_op, other_condition.clone());
+            }
+        }
+    }
+
     pub fn from_single_narrow_op(left: &Expr, op: AtomicNarrowOp, range: TextRange) -> Self {
         let mut narrow_ops = Self::new();
         for subject in expr_to_subjects(left) {
@@ -1344,10 +1396,6 @@ impl NarrowOps {
                 op,
                 values,
             }) => {
-                let extend = match op {
-                    BoolOp::And => NarrowOps::and_all,
-                    BoolOp::Or => NarrowOps::or_all,
-                };
                 let mut exprs = values.iter().filter(|expr| {
                     !matches!(
                         (op, expr),
@@ -1360,12 +1408,25 @@ impl NarrowOps {
                         )
                     )
                 });
-                let mut narrow_ops = Self::from_expr_helper(builder, exprs.next(), seen.clone());
+                let Some(first_val) = exprs.next() else {
+                    return Self::new();
+                };
+                let mut narrow_ops = Self::from_expr_helper(builder, Some(first_val), seen.clone());
+                let mut prev_conditions = Vec::new();
                 for next_val in exprs {
-                    extend(
-                        &mut narrow_ops,
-                        Self::from_expr_helper(builder, Some(next_val), seen.clone()),
-                    )
+                    if prev_conditions.is_empty() {
+                        prev_conditions.push(NarrowOp::Atomic(
+                            None,
+                            AtomicNarrowOp::ConditionTruthy(Box::new(first_val.clone())),
+                        ));
+                    }
+                    let next_ops = Self::from_expr_helper(builder, Some(next_val), seen.clone());
+                    let next_condition = NarrowOp::Atomic(
+                        None,
+                        AtomicNarrowOp::ConditionTruthy(Box::new(next_val.clone())),
+                    );
+                    narrow_ops.combine_bool_op(*op, next_ops, &prev_conditions, &next_condition);
+                    prev_conditions.push(next_condition);
                 }
                 narrow_ops
             }
@@ -1637,6 +1698,8 @@ impl NarrowOps {
                 | AtomicNarrowOp::IsTruthy
                 | AtomicNarrowOp::IsFalsy
                 | AtomicNarrowOp::Placeholder
+                | AtomicNarrowOp::ConditionTruthy(_)
+                | AtomicNarrowOp::ConditionFalsy(_)
                 | AtomicNarrowOp::ClassCoverageGate(..)
                 | AtomicNarrowOp::ClassCoverageGateNeg(..) => {
                     match builder.scopes.binding_idx_for_name(name) {
