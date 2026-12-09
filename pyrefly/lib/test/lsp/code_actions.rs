@@ -8271,6 +8271,152 @@ def test_one(answer: int, user: str):
 }
 
 #[test]
+fn pytest_yield_fixture_parameter_annotation_code_actions() {
+    let code = r#"
+from typing import Iterator
+from pytest import fixture as reusable
+
+@reusable
+def user_id():
+    yield 42
+
+@reusable
+async def user_name():
+    yield "alice"
+
+@reusable
+def annotated() -> Iterator[str]:
+    yield "value"
+
+@reusable
+def delegated():
+    yield from [42]
+
+@reusable
+def returned_iterator() -> Iterator[int]:
+    def inner():
+        yield 1
+    return inner()
+
+def test_lookup(user_id, user_name, annotated, delegated, returned_iterator):
+    assert user_id > 0
+    assert user_name.upper()
+    assert annotated.upper()
+    assert delegated > 0
+    assert next(returned_iterator) > 0
+"#;
+    let (handles, state) = mk_multi_file_state_assert_no_errors(
+        &[
+            ("main", code),
+            ("pytest", "def fixture[T](f: T) -> T: ...\n"),
+        ],
+        Require::Everything,
+    );
+    let handle = handles.get("main").unwrap();
+    let transaction = state.transaction();
+    let module_info = transaction.get_module_info(handle).unwrap();
+    let cursor = TextSize::try_from(code.find("user_id, user_name").unwrap()).unwrap();
+    let actions = transaction
+        .pytest_fixture_type_annotation_code_actions(
+            handle,
+            TextRange::empty(cursor),
+            ImportFormat::Absolute,
+        )
+        .unwrap_or_default();
+    let single_action = actions
+        .iter()
+        .find(|action| action.title == "Add pytest fixture parameter type annotation")
+        .expect("missing fixture parameter annotation action");
+    let updated = apply_refactor_edits_for_module(&module_info, &single_action.edits);
+    assert_eq!(
+        updated,
+        code.replace("test_lookup(user_id,", "test_lookup(user_id: int,")
+    );
+
+    let all_action = actions
+        .iter()
+        .find(|action| action.title == "Add all pytest fixture parameter type annotations")
+        .expect("missing all fixture parameter annotations action");
+    let updated = apply_refactor_edits_for_module(&module_info, &all_action.edits);
+    assert_eq!(
+        updated,
+        code.replace(
+            "test_lookup(user_id, user_name, annotated, delegated, returned_iterator)",
+            "test_lookup(user_id: int, user_name: str, annotated: str, delegated: int, returned_iterator: Iterator[int])",
+        ),
+    );
+    mk_multi_file_state_assert_no_errors(
+        &[
+            ("main", &updated),
+            ("pytest", "def fixture[T](f: T) -> T: ...\n"),
+        ],
+        Require::Everything,
+    );
+
+    for (function, annotation) in [
+        ("def user_id", "Generator[int, object]"),
+        ("def user_name", "AsyncGenerator[str, object]"),
+    ] {
+        let cursor = TextSize::try_from(code.find(function).unwrap()).unwrap();
+        let actions = transaction
+            .pytest_fixture_type_annotation_code_actions(
+                handle,
+                TextRange::empty(cursor),
+                ImportFormat::Absolute,
+            )
+            .unwrap_or_default();
+        let action = actions
+            .iter()
+            .find(|action| action.title == "Add pytest fixture type annotation")
+            .expect("missing fixture return annotation action");
+        let updated = apply_refactor_edits_for_module(&module_info, &action.edits);
+        assert!(updated.contains(&format!("{function}() -> {annotation}:")));
+        mk_multi_file_state_assert_no_errors(
+            &[
+                ("main", &updated),
+                ("pytest", "def fixture[T](f: T) -> T: ...\n"),
+            ],
+            Require::Everything,
+        );
+    }
+}
+
+#[test]
+fn pytest_yield_fixture_parameter_annotation_from_conftest() {
+    let code = "def test_lookup(user_id):\n    assert user_id > 0\n";
+    for annotation in ["", " -> Iterator[int]"] {
+        let conftest = format!(
+            "from collections.abc import Iterator\nfrom pytest import fixture as reusable\n\n@reusable\ndef user_id(){annotation}:\n    yield 42\n"
+        );
+        let (handles, state) = mk_multi_file_state_assert_no_errors(
+            &[
+                ("main", code),
+                ("conftest", &conftest),
+                ("pytest", "def fixture[T](f: T) -> T: ...\n"),
+            ],
+            Require::Everything,
+        );
+        let handle = handles.get("main").unwrap();
+        let transaction = state.transaction();
+        let module_info = transaction.get_module_info(handle).unwrap();
+        let cursor = TextSize::try_from(code.find("user_id").unwrap()).unwrap();
+        let actions = transaction
+            .pytest_fixture_type_annotation_code_actions(
+                handle,
+                TextRange::empty(cursor),
+                ImportFormat::Absolute,
+            )
+            .unwrap_or_default();
+        let action = actions
+            .iter()
+            .find(|action| action.title == "Add pytest fixture parameter type annotation")
+            .expect("missing conftest fixture parameter annotation action");
+        let updated = apply_refactor_edits_for_module(&module_info, &action.edits);
+        assert_eq!(updated, code.replace("user_id):", "user_id: int):"));
+    }
+}
+
+#[test]
 fn pytest_fixture_dataframe_annotation_uses_plain_class() {
     // The quick fix emits the plain class on both the fixture return and the test parameter.
     let mut env = TestEnv::new();
