@@ -863,10 +863,7 @@ impl<'a> BindingsBuilder<'a> {
         self.bind_name(&name.id, idx, style);
     }
 
-    /// Handle creating a scope and binding the function body.
-    ///
-    /// Note that are some aspects of function analysis (such as implicit return analysis) that also depend on the
-    /// function body but are not handled here.
+    /// Create a scope, bind the function body, and compute its implicit return.
     fn function_body_scope(
         &mut self,
         parameters: &mut Box<Parameters>,
@@ -881,6 +878,7 @@ impl<'a> BindingsBuilder<'a> {
         override_func: Option<Idx<KeyUndecoratedFunction>>,
     ) -> (
         YieldsAndReturns,
+        Idx<Key>,
         Option<SelfAssignments>,
         Vec<UnusedParameter>,
         Vec<UnusedVariable>,
@@ -906,14 +904,34 @@ impl<'a> BindingsBuilder<'a> {
             .def_paths
             .get(func_name.range)
             .expect("a function gets its path before its body is bound");
+        let last_exprs = function_last_expressions(&body, self.sys_info, false).map(|x| {
+            x.clauses
+                .into_map(|clause| {
+                    clause
+                        .into_map(|path| self.last_path(path))
+                        .into_boxed_slice()
+                })
+                .into_boxed_slice()
+        });
         self.stmts(
             body,
             &NestingContext::function(ShortIdentifier::new(func_name), index, parent.dupe()),
+        );
+        // A terminating flow cannot fall through, even if unreachable statements follow it.
+        let last_exprs = if self.scopes.is_definitely_unreachable() {
+            Some(vec![Box::default()].into_boxed_slice())
+        } else {
+            last_exprs
+        };
+        let implicit_return = self.insert_binding(
+            Key::ReturnImplicit(ShortIdentifier::new(func_name)),
+            Binding::ReturnImplicit(ReturnImplicit { last_exprs }),
         );
         let (yields_and_returns, self_assignments, unused_parameters, unused_variables) =
             self.scopes.pop_function_scope();
         (
             yields_and_returns,
+            implicit_return,
             self_assignments,
             unused_parameters,
             unused_variables,
@@ -956,27 +974,6 @@ impl<'a> BindingsBuilder<'a> {
         } else {
             None
         }
-    }
-
-    /// Compute a `Key::ReturnImplicit` / `Binding::ReturnImplicit` for the given function body.
-    ///
-    /// This function must not be called unless the function body statements will be bound;
-    /// it relies on that binding to ensure we don't have a dangling `Idx<Key>` (which could lead
-    /// to a panic).
-    fn implicit_return(&mut self, body: &[Stmt], func_name: &Identifier) -> Idx<Key> {
-        let last_exprs = function_last_expressions(body, self.sys_info, false).map(|x| {
-            x.clauses
-                .into_map(|clause| {
-                    clause
-                        .into_map(|path| self.last_path(path))
-                        .into_boxed_slice()
-                })
-                .into_boxed_slice()
-        });
-        self.insert_binding(
-            Key::ReturnImplicit(ShortIdentifier::new(func_name)),
-            Binding::ReturnImplicit(ReturnImplicit { last_exprs }),
-        )
     }
 
     /// Handles both checking yield / return expressions and binding the return type.
@@ -1309,36 +1306,7 @@ impl<'a> BindingsBuilder<'a> {
             );
             (false, self_assignments)
         } else if is_unannotated {
-            let implicit_return = Some(self.implicit_return(&body, func_name));
-            let (yields_and_returns, self_assignments, _, _) = self.function_body_scope(
-                parameters,
-                body,
-                range,
-                func_name,
-                parent,
-                undecorated_idx,
-                class_key,
-                method_self_kind,
-                has_receiver,
-                override_func,
-            );
-            self.analyze_return_type(
-                func_name,
-                class_key,
-                is_async,
-                yields_and_returns,
-                return_ann_with_range,
-                implicit_return,
-                false,
-                facts.is_stub(),
-                diverges_without_exit,
-            );
-            (false, self_assignments)
-        } else {
-            // Compute implicit_return: in this branch the body is always fully analyzed,
-            // so we can always determine whether there's an implicit return.
-            let implicit_return = Some(self.implicit_return(&body, func_name));
-            let (yields_and_returns, self_assignments, unused_parameters, unused_variables) = self
+            let (yields_and_returns, implicit_return, self_assignments, _, _) = self
                 .function_body_scope(
                     parameters,
                     body,
@@ -1351,6 +1319,37 @@ impl<'a> BindingsBuilder<'a> {
                     has_receiver,
                     override_func,
                 );
+            self.analyze_return_type(
+                func_name,
+                class_key,
+                is_async,
+                yields_and_returns,
+                return_ann_with_range,
+                Some(implicit_return),
+                false,
+                facts.is_stub(),
+                diverges_without_exit,
+            );
+            (false, self_assignments)
+        } else {
+            let (
+                yields_and_returns,
+                implicit_return,
+                self_assignments,
+                unused_parameters,
+                unused_variables,
+            ) = self.function_body_scope(
+                parameters,
+                body,
+                range,
+                func_name,
+                parent,
+                undecorated_idx,
+                class_key,
+                method_self_kind,
+                has_receiver,
+                override_func,
+            );
             if !ignore_unused_parameters {
                 self.record_unused_parameters(unused_parameters);
             }
@@ -1366,7 +1365,7 @@ impl<'a> BindingsBuilder<'a> {
                 is_async,
                 yields_and_returns,
                 return_ann_with_range,
-                implicit_return,
+                Some(implicit_return),
                 should_infer,
                 facts.is_stub(),
                 diverges_without_exit,
