@@ -140,6 +140,7 @@ use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::solver::solver::CallContext;
+use crate::solver::solver::SubsetError;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TypeOrExpr<'a> {
@@ -2232,6 +2233,35 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     fn tuple_infer(&self, x: &ExprTuple, hint: Option<HintRef>, errors: &ErrorCollector) -> Type {
+        // Try each tuple separately to preserve the relationship between its element types.
+        if let Some(hint) = hint.filter(|hint| (2..=MAX_HINT_WIDTH).contains(&hint.types().len())) {
+            for (tuple_hint, vars) in self.solver().partial_sort_by_vars(hint.types()) {
+                if !matches!(tuple_hint, Type::Tuple(_)) {
+                    continue;
+                }
+                let attempt_errors = self.error_collector();
+                let mut inferred = None;
+                let matched = self.solver().with_snapshot(&vars, || {
+                    // Soft hints prevent incompatible elements from being coerced into a match.
+                    let ty = self.tuple_infer(x, Some(HintRef::soft(tuple_hint)), &attempt_errors);
+                    if attempt_errors.has_hard() {
+                        return Err(SubsetError::Other);
+                    }
+                    // Matching can also pin variables from the inferred expression.
+                    let snapshot = self.solver().snapshot_reachable_vars(&[&ty]);
+                    if let Err(error) = self.is_subset_eq_with_reason(&ty, tuple_hint) {
+                        self.solver().restore_vars(snapshot);
+                        return Err(error);
+                    }
+                    inferred = Some(ty);
+                    Ok(())
+                });
+                if matched.is_ok() {
+                    errors.extend(attempt_errors);
+                    return inferred.expect("A successful tuple match has an inferred type");
+                }
+            }
+        }
         let owner = Owner::new();
         let (hint_ts, default_hint) = if let Some(hint) = &hint {
             let (tuples, nontuples) = self.split_tuple_hint(*hint);
