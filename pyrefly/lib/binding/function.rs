@@ -934,7 +934,10 @@ impl<'a> BindingsBuilder<'a> {
         self.bind_name(&name.id, idx, style);
     }
 
-    /// Create a scope, bind the function body, and compute its implicit return.
+    /// Handle creating a scope and binding the function body.
+    ///
+    /// Note that are some aspects of function analysis (such as implicit return analysis) that also depend on the
+    /// function body but are not handled here.
     fn function_body_scope(
         &mut self,
         parameters: &mut Box<Parameters>,
@@ -950,7 +953,6 @@ impl<'a> BindingsBuilder<'a> {
         override_func: Option<Idx<KeyUndecoratedFunction>>,
     ) -> (
         YieldsAndReturns,
-        Idx<Key>,
         Option<SelfAssignments>,
         Vec<UnusedParameter>,
         Vec<UnusedVariable>,
@@ -977,34 +979,14 @@ impl<'a> BindingsBuilder<'a> {
             .def_paths
             .get(func_name.range)
             .expect("a function gets its path before its body is bound");
-        let last_exprs = function_last_expressions(&body, self.sys_info, false).map(|x| {
-            x.clauses
-                .into_map(|clause| {
-                    clause
-                        .into_map(|path| self.last_path(path))
-                        .into_boxed_slice()
-                })
-                .into_boxed_slice()
-        });
         self.stmts(
             body,
             &NestingContext::function(ShortIdentifier::new(func_name), index, parent.dupe()),
-        );
-        // A terminating flow cannot fall through, even if unreachable statements follow it.
-        let last_exprs = if self.scopes.is_definitely_unreachable() {
-            Some(vec![Box::default()].into_boxed_slice())
-        } else {
-            last_exprs
-        };
-        let implicit_return = self.insert_binding(
-            Key::ReturnImplicit(ShortIdentifier::new(func_name)),
-            Binding::ReturnImplicit(ReturnImplicit { last_exprs }),
         );
         let (yields_and_returns, self_assignments, unused_parameters, unused_variables) =
             self.scopes.pop_function_scope();
         (
             yields_and_returns,
-            implicit_return,
             self_assignments,
             unused_parameters,
             unused_variables,
@@ -1049,6 +1031,27 @@ impl<'a> BindingsBuilder<'a> {
         } else {
             None
         }
+    }
+
+    /// Compute a `Key::ReturnImplicit` / `Binding::ReturnImplicit` for the given function body.
+    ///
+    /// This function must not be called unless the function body statements will be bound;
+    /// it relies on that binding to ensure we don't have a dangling `Idx<Key>` (which could lead
+    /// to a panic).
+    fn implicit_return(&mut self, body: &[Stmt], func_name: &Identifier) -> Idx<Key> {
+        let last_exprs = function_last_expressions(body, self.sys_info, false).map(|x| {
+            x.clauses
+                .into_map(|clause| {
+                    clause
+                        .into_map(|path| self.last_path(path))
+                        .into_boxed_slice()
+                })
+                .into_boxed_slice()
+        });
+        self.insert_binding(
+            Key::ReturnImplicit(ShortIdentifier::new(func_name)),
+            Binding::ReturnImplicit(ReturnImplicit { last_exprs }),
+        )
     }
 
     /// Handles both checking yield / return expressions and binding the return type.
@@ -1382,7 +1385,37 @@ impl<'a> BindingsBuilder<'a> {
             );
             (false, self_assignments)
         } else if is_unannotated {
-            let (yields_and_returns, implicit_return, self_assignments, _, _) = self
+            let implicit_return = Some(self.implicit_return(&body, func_name));
+            let (yields_and_returns, self_assignments, _, _) = self.function_body_scope(
+                parameters,
+                body,
+                range,
+                func_name,
+                parent,
+                undecorated_idx,
+                class_key,
+                method_self_kind,
+                has_receiver,
+                is_sync_init,
+                override_func,
+            );
+            self.analyze_return_type(
+                func_name,
+                class_key,
+                is_async,
+                yields_and_returns,
+                return_ann_with_range,
+                implicit_return,
+                false,
+                facts.is_stub(),
+                diverges_without_exit,
+            );
+            (false, self_assignments)
+        } else {
+            // Compute implicit_return: in this branch the body is always fully analyzed,
+            // so we can always determine whether there's an implicit return.
+            let implicit_return = Some(self.implicit_return(&body, func_name));
+            let (yields_and_returns, self_assignments, unused_parameters, unused_variables) = self
                 .function_body_scope(
                     parameters,
                     body,
@@ -1396,38 +1429,6 @@ impl<'a> BindingsBuilder<'a> {
                     is_sync_init,
                     override_func,
                 );
-            self.analyze_return_type(
-                func_name,
-                class_key,
-                is_async,
-                yields_and_returns,
-                return_ann_with_range,
-                Some(implicit_return),
-                false,
-                facts.is_stub(),
-                diverges_without_exit,
-            );
-            (false, self_assignments)
-        } else {
-            let (
-                yields_and_returns,
-                implicit_return,
-                self_assignments,
-                unused_parameters,
-                unused_variables,
-            ) = self.function_body_scope(
-                parameters,
-                body,
-                range,
-                func_name,
-                parent,
-                undecorated_idx,
-                class_key,
-                method_self_kind,
-                has_receiver,
-                is_sync_init,
-                override_func,
-            );
             if !ignore_unused_parameters {
                 self.record_unused_parameters(unused_parameters);
             }
@@ -1443,7 +1444,7 @@ impl<'a> BindingsBuilder<'a> {
                 is_async,
                 yields_and_returns,
                 return_ann_with_range,
-                Some(implicit_return),
+                implicit_return,
                 should_infer,
                 facts.is_stub(),
                 diverges_without_exit,
@@ -1662,6 +1663,8 @@ fn or_dnf<'a>(
     match (a, b) {
         (None, None) => None,
         (Some(x), None) | (None, Some(x)) => Some(x),
+        (Some(x), Some(_)) if x.iter().any(Vec::is_empty) => Some(vec![vec![]]),
+        (Some(_), Some(y)) if y.iter().any(Vec::is_empty) => Some(vec![vec![]]),
         (Some(mut x), Some(y)) => {
             x.extend(y);
             Some(x)
@@ -1703,25 +1706,27 @@ pub(crate) fn function_last_expressions<'a>(
     sys_info: SysInfo,
     exits_fall_through: bool,
 ) -> Option<LastExpressions<'a>> {
-    fn f<'a>(
+    fn loop_body_has_break_statement(statement: &Stmt, has_break: &mut bool) {
+        match statement {
+            Stmt::Break(_) => {
+                *has_break = true;
+            }
+            Stmt::While(_) | Stmt::For(_) => {}
+            _ => statement
+                .recurse(&mut |statement| loop_body_has_break_statement(statement, has_break)),
+        }
+    }
+
+    fn f_stmt<'a>(
         sys_info: SysInfo,
-        x: &'a [Stmt],
+        stmt: &'a Stmt,
         guards: &mut Vec<TextRange>,
         environment: &mut bool,
         exits_fall_through: bool,
+        unconditional_only: bool,
     ) -> Option<Vec<Vec<LastPathExpr<'a>>>> {
-        fn loop_body_has_break_statement(statement: &Stmt, has_break: &mut bool) {
-            match statement {
-                Stmt::Break(_) => {
-                    *has_break = true;
-                }
-                Stmt::While(_) | Stmt::For(_) => {}
-                _ => statement
-                    .recurse(&mut |statement| loop_body_has_break_statement(statement, has_break)),
-            }
-        }
-
-        match x.last()? {
+        match stmt {
+            Stmt::Expr(_) if unconditional_only => None,
             Stmt::Expr(x) => Some(vec![vec![LastPathExpr {
                 last: LastStmt::Expr,
                 expr: &x.value,
@@ -1734,6 +1739,9 @@ pub(crate) fn function_last_expressions<'a>(
                 Some(vec![vec![]])
             }
             Stmt::With(x) => {
+                if unconditional_only && !x.items.is_empty() {
+                    return None;
+                }
                 let kind = IsAsync::new(x.is_async);
                 let mut with_clause = Vec::new();
                 for y in &x.items {
@@ -1743,7 +1751,14 @@ pub(crate) fn function_last_expressions<'a>(
                         guards: guards.as_slice().into(),
                     });
                 }
-                let body = f(sys_info, &x.body, guards, environment, exits_fall_through)?;
+                let body = f(
+                    sys_info,
+                    &x.body,
+                    guards,
+                    environment,
+                    exits_fall_through,
+                    unconditional_only,
+                )?;
                 and_dnf(Some(vec![with_clause]), Some(body))
             }
             Stmt::While(x) => {
@@ -1759,7 +1774,14 @@ pub(crate) fn function_last_expressions<'a>(
                 } else if has_break || x.orelse.is_empty() {
                     None
                 } else {
-                    f(sys_info, &x.orelse, guards, environment, exits_fall_through)
+                    f(
+                        sys_info,
+                        &x.orelse,
+                        guards,
+                        environment,
+                        exits_fall_through,
+                        unconditional_only,
+                    )
                 }
             }
             Stmt::For(x) => {
@@ -1769,7 +1791,14 @@ pub(crate) fn function_last_expressions<'a>(
                 if has_break || x.orelse.is_empty() {
                     None
                 } else {
-                    f(sys_info, &x.orelse, guards, environment, exits_fall_through)
+                    f(
+                        sys_info,
+                        &x.orelse,
+                        guards,
+                        environment,
+                        exits_fall_through,
+                        unconditional_only,
+                    )
                 }
             }
             Stmt::If(x) => {
@@ -1791,11 +1820,25 @@ pub(crate) fn function_last_expressions<'a>(
                     // whenever the statement does, or an `else` after clauses whose tests it
                     // evaluates as false.
                     // Neither can be dead by its test, so it needs no guard.
-                    let branch = if index == 0 && test.is_none() {
-                        f(sys_info, body, guards, environment, exits_fall_through)?
+                    let branch = if (index == 0 && test.is_none()) || unconditional_only {
+                        f(
+                            sys_info,
+                            body,
+                            guards,
+                            environment,
+                            exits_fall_through,
+                            unconditional_only,
+                        )?
                     } else {
                         guards.push(range);
-                        let branch = f(sys_info, body, guards, environment, exits_fall_through);
+                        let branch = f(
+                            sys_info,
+                            body,
+                            guards,
+                            environment,
+                            exits_fall_through,
+                            false,
+                        );
                         guards.pop();
                         branch.unwrap_or_else(|| {
                             vec![vec![LastPathExpr {
@@ -1811,6 +1854,9 @@ pub(crate) fn function_last_expressions<'a>(
                     return None;
                 }
                 if last_test.is_some() {
+                    if unconditional_only {
+                        return None;
+                    }
                     // The chain has no `else`, so control may fall through it. The fall-through's
                     // `BranchEnd` decides whether it is dead, either because its test settles it
                     // or because the chain is type-exhaustive. We use the test expression as a
@@ -1827,9 +1873,32 @@ pub(crate) fn function_last_expressions<'a>(
             Stmt::Try(x) => {
                 // Fall-through after try/finally requires both the try path and the finally
                 // path to fall through, so the try diverges if either side diverges (OR).
+                let mut finally_env = false;
+                let finally_paths = if x.finalbody.is_empty() {
+                    None
+                } else {
+                    f(
+                        sys_info,
+                        &x.finalbody,
+                        guards,
+                        &mut finally_env,
+                        exits_fall_through,
+                        unconditional_only,
+                    )
+                };
+                if finally_paths
+                    .as_ref()
+                    .is_some_and(|clauses| clauses.iter().any(Vec::is_empty))
+                {
+                    *environment |= finally_env;
+                    return Some(vec![vec![]]);
+                }
+                let mut body_env = false;
                 let body_paths = {
                     let mut body_acc: Option<Vec<Vec<LastPathExpr<'a>>>> = Some(vec![vec![]]);
-                    let body_suite = if x.orelse.is_empty() {
+                    let body_suite = if x.orelse.is_empty()
+                        || f(sys_info, &x.body, guards, &mut false, false, true).is_some()
+                    {
                         &x.body
                     } else {
                         &x.orelse
@@ -1838,8 +1907,9 @@ pub(crate) fn function_last_expressions<'a>(
                         sys_info,
                         body_suite,
                         guards,
-                        environment,
+                        &mut body_env,
                         exits_fall_through,
+                        unconditional_only,
                     ) {
                         None => body_acc = None,
                         Some(p) => body_acc = and_dnf(body_acc, Some(p)),
@@ -1852,8 +1922,9 @@ pub(crate) fn function_last_expressions<'a>(
                                         sys_info,
                                         &h.body,
                                         guards,
-                                        environment,
+                                        &mut body_env,
                                         exits_fall_through,
+                                        unconditional_only,
                                     ) {
                                         None => {
                                             body_acc = None;
@@ -1867,18 +1938,13 @@ pub(crate) fn function_last_expressions<'a>(
                     }
                     body_acc
                 };
-                if x.finalbody.is_empty() {
-                    body_paths
-                } else {
-                    let finally_paths = f(
-                        sys_info,
-                        &x.finalbody,
-                        guards,
-                        environment,
-                        exits_fall_through,
-                    );
-                    or_dnf(finally_paths, body_paths)
+                if finally_paths.is_some() {
+                    *environment |= finally_env;
                 }
+                if body_paths.is_some() {
+                    *environment |= body_env;
+                }
+                or_dnf(finally_paths, body_paths)
             }
             Stmt::Match(x) => {
                 let mut syntactically_exhaustive = false;
@@ -1890,6 +1956,7 @@ pub(crate) fn function_last_expressions<'a>(
                         guards,
                         environment,
                         exits_fall_through,
+                        unconditional_only,
                     )?;
                     acc = and_dnf(acc, Some(branch));
                     if match_case_always_matches(&case.pattern, &x.subject, case.guard.as_deref()) {
@@ -1898,6 +1965,9 @@ pub(crate) fn function_last_expressions<'a>(
                     }
                 }
                 if !syntactically_exhaustive {
+                    if unconditional_only {
+                        return None;
+                    }
                     let exhaustive = vec![LastPathExpr {
                         last: LastStmt::Exhaustive(x.range),
                         expr: x.subject.as_ref(),
@@ -1911,6 +1981,45 @@ pub(crate) fn function_last_expressions<'a>(
         }
     }
 
+    fn f<'a>(
+        sys_info: SysInfo,
+        x: &'a [Stmt],
+        guards: &mut Vec<TextRange>,
+        environment: &mut bool,
+        exits_fall_through: bool,
+        unconditional_only: bool,
+    ) -> Option<Vec<Vec<LastPathExpr<'a>>>> {
+        let (last, earlier) = x.split_last()?;
+        for stmt in earlier {
+            // An earlier statement that unconditionally terminates makes the rest of the suite
+            // unreachable (e.g. `return 3; yield` in an empty generator).
+            let mut stmt_env = false;
+            if f_stmt(sys_info, stmt, guards, &mut stmt_env, false, true).is_some() {
+                *environment |= stmt_env;
+                return if exits_fall_through {
+                    f_stmt(
+                        sys_info,
+                        stmt,
+                        guards,
+                        environment,
+                        true,
+                        unconditional_only,
+                    )
+                } else {
+                    Some(vec![vec![]])
+                };
+            }
+        }
+        f_stmt(
+            sys_info,
+            last,
+            guards,
+            environment,
+            exits_fall_through,
+            unconditional_only,
+        )
+    }
+
     let mut environment = false;
     let clauses = f(
         sys_info,
@@ -1918,6 +2027,7 @@ pub(crate) fn function_last_expressions<'a>(
         &mut Vec::new(),
         &mut environment,
         exits_fall_through,
+        false,
     )?;
     Some(LastExpressions {
         clauses,
