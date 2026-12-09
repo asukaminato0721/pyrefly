@@ -67,11 +67,6 @@ ERROR `list[int]` is not assignable to `list[str]` [bad-assignment]
 
 ```scrut
 $ $PYREFLY snippet "def foo(x: str) -> int: return len(x); y: str = foo(42)"
-ERROR Function declared to return `int`, but one or more paths are missing an explicit `return` [bad-return]
- --> snippet:1:20
-  |
-1 | def foo(x: str) -> int: return len(x); y: str = foo(42)
-  |                    ^^^
 ERROR `int` is not assignable to `str` [bad-assignment]
  --> snippet:1:49
   |
