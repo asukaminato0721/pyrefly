@@ -348,6 +348,263 @@ def gradual_narrow(a: bool, z: Any | None):
 );
 
 testcase!(
+    test_guarded_assignment_stable_guards,
+    r#"
+from enum import Enum, IntEnum
+from typing import Literal, assert_type
+
+def integer(a: int):
+    x: int | None = None
+    if a > 0:
+        x = 3
+    if a > 0:
+        assert_type(x, Literal[3])
+
+def byte_string(a: bytes):
+    x: int | None = None
+    if a == b"ready":
+        x = 3
+    if a == b"ready":
+        assert_type(x, Literal[3])
+
+def optional(a: str | None):
+    x: int | None = None
+    if a is None:
+        x = 3
+    if a is None:
+        assert_type(x, Literal[3])
+
+class Choice(Enum):
+    FIRST = 1
+    SECOND = 2
+
+def enumeration(a: Choice | None):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, Literal[3])
+
+class Number(IntEnum):
+    ZERO = 0
+    ONE = 1
+
+def integer_enum(a: Number):
+    x: int | None = None
+    if a == 1:
+        x = 3
+    if a == 1:
+        assert_type(x, Literal[3])
+
+def literal_enum(a: Literal[Number.ZERO, Number.ONE]):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, Literal[3])
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_unstable_guard,
+    r#"
+from enum import Enum
+from typing import Any, assert_type
+
+def mutable_guard(items: list[int]):
+    x: int | None = None
+    if items:
+        x = 3
+    items.append(1)
+    if items:
+        assert_type(x, int | None)
+
+class Predicate:
+    def __bool__(self) -> bool:
+        return bool(input())
+
+    def __eq__(self, other: object) -> bool:
+        return bool(input())
+
+def custom_bool(a: Predicate):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, int | None)
+
+def custom_eq(a: Predicate):
+    x: int | None = None
+    if a == "ready":
+        x = 3
+    if a == "ready":
+        assert_type(x, int | None)
+
+def gradual_guard(a: Any):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, int | None)
+
+def mixed_guard(a: bool | list[int]):
+    x: int | None = None
+    if a:
+        x = 3
+    if isinstance(a, list):
+        a.append(1)
+    if a:
+        assert_type(x, int | None)
+
+class CustomEnum(Enum):
+    VALUE = 1
+
+    def __bool__(self) -> bool:
+        return bool(input())
+
+def custom_enum(a: CustomEnum):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, int | None)
+
+class CustomEqualityEnum(Enum):
+    VALUE = 1
+
+    def __eq__(self, other: object) -> bool:
+        return bool(input())
+
+def custom_enum_eq(a: CustomEqualityEnum):
+    x: int | None = None
+    if a == 1:
+        x = 3
+    if a == 1:
+        assert_type(x, int | None)
+
+class CustomInt(int):
+    def __bool__(self) -> bool:
+        return bool(input())
+
+def custom_integer(a: CustomInt):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, int | None)
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_inner_writes,
+    r#"
+from typing import assert_type
+
+def nonlocal_guard(a: bool):
+    def change():
+        nonlocal a
+        a = True
+    x: int | None = None
+    if a:
+        x = 3
+    change()
+    if a:
+        assert_type(x, int | None)
+
+def later_nonlocal_guard(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    def change():
+        nonlocal a
+        a = True
+    change()
+    if a:
+        assert_type(x, int | None)
+
+def uninitialized_nonlocal_guard(a: bool):
+    def change():
+        nonlocal a
+        a = True
+    if a:
+        x = 3
+    change()
+    if a:
+        print(x)  # E: `x` may be uninitialized
+
+def nonlocal_target(a: bool):
+    x: int | None = None
+    def change():
+        nonlocal x
+        x = None
+    if a:
+        x = 3
+    change()
+    if a:
+        assert_type(x, int | None)
+
+flag: bool = False
+def change_global():
+    global flag
+    flag = True
+
+def global_guard():
+    global flag
+    x: int | None = None
+    if flag:
+        x = 3
+    change_global()
+    if flag:
+        assert_type(x, int | None)
+
+def outer(a: bool):
+    def change():
+        nonlocal a
+        a = True
+    def inner():
+        nonlocal a
+        x: int | None = None
+        if a:
+            x = 3
+        change()
+        if a:
+            assert_type(x, int | None)
+    inner()
+
+x: int | None = None
+if flag:
+    x = 3
+change_global()
+if flag:
+    assert_type(x, int | None)
+"#,
+);
+
+testcase!(
+    bug = "Assignments in implicit else branches are not tracked",
+    test_guarded_assignment_implicit_else,
+    r#"
+from typing import assert_type
+
+def implicit_else(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if not a:
+        assert_type(x, int | None)
+
+def explicit_else(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    else:
+        x = None
+    if not a:
+        assert_type(x, None)
+"#,
+);
+
+testcase!(
     test_guarded_assignment_invalidation,
     r#"
 from typing import Literal, assert_type

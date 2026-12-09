@@ -3699,10 +3699,13 @@ impl<'a> BindingsBuilder<'a> {
         let implied = self.scopes.implied_none_narrows(narrow_ops);
         let guarded = self.scopes.apply_guarded_initializations(narrow_ops);
         let mut combined = Cow::Borrowed(narrow_ops);
-        for (name, (op, range)) in implied.0.into_iter().chain(guarded.0) {
-            combined.to_mut().and(name, op, range);
+        for (name, (op, range)) in guarded.0 {
+            // An implied None narrow already has a separate binding for this name.
+            if !implied.0.contains_key(&name) {
+                combined.to_mut().and(name, op, range);
+            }
         }
-        for (name, (op, op_range)) in combined.0.iter_hashed() {
+        for (name, (op, op_range)) in combined.0.iter_hashed().chain(implied.0.iter_hashed()) {
             // Narrowing operations should not pin partial types, but they also
             // should not permanently block pinning. Leave the first-use state
             // as Undetermined so a subsequent non-narrowing read can still pin.

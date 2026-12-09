@@ -2132,8 +2132,7 @@ impl<'a> BindingsBuilder<'a> {
                     };
                     self.finish_non_exhaustive_fork(&NarrowOps::new(), fall_through_key);
                 }
-                self.scopes
-                    .add_guarded_initializations(guarded_initializations);
+                self.add_guarded_initializations(guarded_initializations);
                 // Preserve the configured-environment termination without treating it as
                 // universally unreachable. This keeps later bindings out of a dead branch
                 // while suppressing diagnostics that only apply to code live in this config.
