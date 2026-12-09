@@ -809,6 +809,63 @@ def f(x: str | int):
     "#,
 );
 
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5826.
+// Reveal numeric unions because numeric assignability can make assert_type accept different members.
+testcase!(
+    test_isinstance_numeric_classes,
+    r#"
+from typing import Literal, Never, assert_type, reveal_type
+
+def explicit_union(cell: float | int | str) -> str:
+    if isinstance(cell, float):
+        reveal_type(cell)  # E: revealed type: float
+        return f"{cell:.2f}"
+    assert_type(cell, int | str)
+    cell.upper()  # E: Object of class `int` has no attribute `upper`
+    return str(cell)
+
+def tuple_target(cell: float | int | str) -> None:
+    if isinstance(cell, (float, str)):
+        reveal_type(cell)  # E: revealed type: float | str
+    else:
+        assert_type(cell, int)
+
+def union_target(cell: complex | float | int | str) -> None:
+    if isinstance(cell, complex | str):
+        reveal_type(cell)  # E: revealed type: complex | str
+    else:
+        reveal_type(cell)  # E: revealed type: float | int
+
+def class_pattern(cell: float | int | str) -> None:
+    match cell:
+        case float():
+            reveal_type(cell)  # E: revealed type: float
+        case _:
+            assert_type(cell, int | str)
+
+def negated(cell: float | int | str) -> None:
+    if not isinstance(cell, float):
+        assert_type(cell, int | str)
+
+def literal(cell: Literal[1, True] | str) -> None:
+    if isinstance(cell, float):
+        assert_type(cell, Never)
+    else:
+        assert_type(cell, Literal[1, True] | str)
+
+class MyInt(int): pass
+class MyFloat(float): pass
+
+def subclasses(cell: complex | MyFloat | MyInt | str) -> None:
+    if isinstance(cell, complex):
+        assert_type(cell, complex)
+    elif isinstance(cell, float):
+        assert_type(cell, MyFloat)
+    else:
+        assert_type(cell, MyInt | str)
+    "#,
+);
+
 testcase!(
     test_isinstance_any_union_consumed,
     r#"
