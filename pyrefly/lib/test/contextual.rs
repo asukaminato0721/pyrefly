@@ -898,6 +898,71 @@ x4: tuple[TD1] | tuple[TD2, ...] = ({"x": 0}, {"y": "a"})  # E: `tuple[TD1, TD2]
 );
 
 testcase!(
+    test_tuple_union_empty_containers,
+    r#"
+from collections.abc import Mapping, Sequence
+from typing import Literal, Never
+
+def single() -> tuple[Sequence[Never], Literal[0]]:
+    return [], 0
+
+def two_zero() -> tuple[Sequence[Never], Literal[0]] | tuple[Sequence[str], Literal[1]]:
+    return [], 0
+
+def two_one() -> tuple[Sequence[Never], Literal[0]] | tuple[Sequence[str], Literal[1]]:
+    return [], 1
+
+def three_one() -> tuple[Sequence[Never], Literal[0]] | tuple[Sequence[str], Literal[1]] | tuple[Sequence[int], Literal[2]]:
+    return [], 1
+
+def mapping_zero() -> tuple[Mapping[str, Never], Literal[0]] | tuple[Mapping[str, str], Literal[1]]:
+    return {}, 0
+
+def mapping_one() -> tuple[Mapping[str, Never], Literal[0]] | tuple[Mapping[str, str], Literal[1]] | tuple[Mapping[str, int], Literal[2]]:
+    return {}, 1
+
+def nonempty() -> tuple[list[int], Literal[0]] | tuple[list[str], Literal[1]]:
+    return ["x"], 1
+
+def invalid() -> tuple[Sequence[Never], Literal[0]] | tuple[Sequence[str], Literal[1]]:
+    return ["x"], 0  # E: Returned type `tuple[list[str], Literal[0]]` is not assignable
+"#,
+);
+
+testcase!(
+    test_tuple_union_lambda_diagnostics,
+    r#"
+from collections.abc import Callable
+from typing import Literal
+
+x: tuple[Callable[[int], int], Literal[0]] | tuple[Callable[[str], str], Literal[1]] = (lambda value: value + 1, 0)
+y: tuple[Callable[[int], int], Literal[0]] | tuple[Callable[[str], str], Literal[1]] = (lambda value: value.upper(), 1)
+z: tuple[Callable[[int], int]] | tuple[Callable[[str], str]] = (lambda value: value.upper(),)
+"#,
+);
+
+testcase!(
+    test_tuple_union_partial_container,
+    r#"
+from typing import Literal, Never, assert_type
+
+def f() -> tuple[list[int], Literal[0]] | tuple[list[str], Literal[1]]:
+    xs = []
+    return xs, 1
+
+def g() -> tuple[list[Never], Literal[0]] | tuple[list[str], Literal[1]]:
+    xs = []
+    return xs, 1
+
+def h() -> None:
+    xs = []
+    x: tuple[list[int], Literal[0]] | tuple[list[str], Literal[1]] = xs, 1
+    xs.append("s")
+    assert_type(xs, list[str])
+"#,
+);
+
+testcase!(
     test_sequence_hint_in_typevar_bound,
     r#"
 from typing import Sequence
