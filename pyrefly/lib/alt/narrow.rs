@@ -974,10 +974,36 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    /// Numeric assignability does not imply membership in a runtime class.
+    fn is_numeric_promotion(&self, left: &Type, right: &Type) -> bool {
+        let Type::ClassType(right) = right else {
+            return false;
+        };
+        if !matches!(
+            right.class_object().known(),
+            Some(KnownClass::Float | KnownClass::Complex)
+        ) {
+            return false;
+        }
+        let left = match left {
+            Type::ClassType(cls) | Type::SelfType(cls) => cls,
+            Type::Literal(lit) => lit.value.general_class_type(self.stdlib),
+            _ => return false,
+        };
+        !self.extends_any(left.class_object())
+            && !self.has_superclass(left.class_object(), right.class_object())
+            && (self.has_superclass(left.class_object(), self.stdlib.int().class_object())
+                || (right.is(KnownClass::Complex)
+                    && self
+                        .has_superclass(left.class_object(), self.stdlib.float().class_object())))
+    }
+
     fn narrow_isinstance_from_definite(&self, left: &Type, right: &Type) -> Type {
         self.distribute_over_union(left, |l| {
             self.with_fresh_class_info_target(l, right, |right| {
-                if right.is_any() {
+                if self.is_numeric_promotion(l, &right) {
+                    self.heap.mk_never()
+                } else if right.is_any() {
                     // NOTE(grievejia): The most precise refinement would be `left`:
                     // `isinstance(x, Any)` provides no concrete evidence about the type
                     // of `x`, so keeping the original type is sound. In practice, that is
@@ -1112,7 +1138,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         self.uniques,
                         self,
                     );
-                    result = self.subtract(&result, &right);
+                    if !self.is_numeric_promotion(&result, &right) {
+                        result = self.subtract(&result, &right);
+                    }
                     // These are safe to ignore, as the only possible specialization errors are handled elsewhere:
                     // * If `left` is an invalid specialization, the error has already been reported at its definition site.
                     // * Unsafe runtime protocol overlaps are separately checked for in special_calls.rs.
