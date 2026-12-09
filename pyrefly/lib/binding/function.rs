@@ -1688,6 +1688,8 @@ fn or_dnf<'a>(
     match (a, b) {
         (None, None) => None,
         (Some(x), None) | (None, Some(x)) => Some(x),
+        (Some(x), Some(_)) if x.iter().any(Vec::is_empty) => Some(vec![vec![]]),
+        (Some(_), Some(y)) if y.iter().any(Vec::is_empty) => Some(vec![vec![]]),
         (Some(mut x), Some(y)) => {
             x.extend(y);
             Some(x)
@@ -1738,25 +1740,27 @@ pub(crate) fn function_last_expressions<'a>(
     sys_info: SysInfo,
     exits_fall_through: bool,
 ) -> Option<LastExpressions<'a>> {
-    fn f<'a>(
+    fn loop_body_has_break_statement(statement: &Stmt, has_break: &mut bool) {
+        match statement {
+            Stmt::Break(_) => {
+                *has_break = true;
+            }
+            Stmt::While(_) | Stmt::For(_) => {}
+            _ => statement
+                .recurse(&mut |statement| loop_body_has_break_statement(statement, has_break)),
+        }
+    }
+
+    fn f_stmt<'a>(
         sys_info: SysInfo,
-        x: &'a [Stmt],
+        stmt: &'a Stmt,
         guards: &mut Vec<TextRange>,
         environment: &mut bool,
         exits_fall_through: bool,
+        unconditional_only: bool,
     ) -> Option<Vec<Vec<LastPathExpr<'a>>>> {
-        fn loop_body_has_break_statement(statement: &Stmt, has_break: &mut bool) {
-            match statement {
-                Stmt::Break(_) => {
-                    *has_break = true;
-                }
-                Stmt::While(_) | Stmt::For(_) => {}
-                _ => statement
-                    .recurse(&mut |statement| loop_body_has_break_statement(statement, has_break)),
-            }
-        }
-
-        match x.last()? {
+        match stmt {
+            Stmt::Expr(_) if unconditional_only => None,
             Stmt::Expr(x) => Some(vec![vec![LastPathExpr {
                 last: LastStmt::Expr,
                 expr: &x.value,
@@ -1769,6 +1773,9 @@ pub(crate) fn function_last_expressions<'a>(
                 Some(vec![vec![]])
             }
             Stmt::With(x) => {
+                if unconditional_only && !x.items.is_empty() {
+                    return None;
+                }
                 let kind = IsAsync::new(x.is_async);
                 let mut with_clause = Vec::new();
                 for y in &x.items {
@@ -1778,7 +1785,14 @@ pub(crate) fn function_last_expressions<'a>(
                         guards: guards.as_slice().into(),
                     });
                 }
-                let body = f(sys_info, &x.body, guards, environment, exits_fall_through)?;
+                let body = f(
+                    sys_info,
+                    &x.body,
+                    guards,
+                    environment,
+                    exits_fall_through,
+                    unconditional_only,
+                )?;
                 and_dnf(Some(vec![with_clause]), Some(body))
             }
             Stmt::While(x) => {
@@ -1794,7 +1808,14 @@ pub(crate) fn function_last_expressions<'a>(
                 } else if has_break || x.orelse.is_empty() {
                     None
                 } else {
-                    f(sys_info, &x.orelse, guards, environment, exits_fall_through)
+                    f(
+                        sys_info,
+                        &x.orelse,
+                        guards,
+                        environment,
+                        exits_fall_through,
+                        unconditional_only,
+                    )
                 }
             }
             Stmt::For(x) => {
@@ -1807,7 +1828,14 @@ pub(crate) fn function_last_expressions<'a>(
                 if has_break {
                     None
                 } else {
-                    f(sys_info, &x.orelse, guards, environment, exits_fall_through)
+                    f(
+                        sys_info,
+                        &x.orelse,
+                        guards,
+                        environment,
+                        exits_fall_through,
+                        unconditional_only,
+                    )
                 }
             }
             Stmt::If(x) => {
@@ -1829,11 +1857,25 @@ pub(crate) fn function_last_expressions<'a>(
                     // whenever the statement does, or an `else` after clauses whose tests it
                     // evaluates as false.
                     // Neither can be dead by its test, so it needs no guard.
-                    let branch = if index == 0 && test.is_none() {
-                        f(sys_info, body, guards, environment, exits_fall_through)?
+                    let branch = if (index == 0 && test.is_none()) || unconditional_only {
+                        f(
+                            sys_info,
+                            body,
+                            guards,
+                            environment,
+                            exits_fall_through,
+                            unconditional_only,
+                        )?
                     } else {
                         guards.push(range);
-                        let branch = f(sys_info, body, guards, environment, exits_fall_through);
+                        let branch = f(
+                            sys_info,
+                            body,
+                            guards,
+                            environment,
+                            exits_fall_through,
+                            false,
+                        );
                         guards.pop();
                         branch.unwrap_or_else(|| {
                             vec![vec![LastPathExpr {
@@ -1849,6 +1891,9 @@ pub(crate) fn function_last_expressions<'a>(
                     return None;
                 }
                 if last_test.is_some() {
+                    if unconditional_only {
+                        return None;
+                    }
                     // The chain has no `else`, so control may fall through it. The fall-through's
                     // `BranchEnd` decides whether it is dead, either because its test settles it
                     // or because the chain is type-exhaustive. We use the test expression as a
@@ -1865,9 +1910,32 @@ pub(crate) fn function_last_expressions<'a>(
             Stmt::Try(x) => {
                 // Fall-through after try/finally requires both the try path and the finally
                 // path to fall through, so the try diverges if either side diverges (OR).
+                let mut finally_env = false;
+                let finally_paths = if x.finalbody.is_empty() {
+                    None
+                } else {
+                    f(
+                        sys_info,
+                        &x.finalbody,
+                        guards,
+                        &mut finally_env,
+                        exits_fall_through,
+                        unconditional_only,
+                    )
+                };
+                if finally_paths
+                    .as_ref()
+                    .is_some_and(|clauses| clauses.iter().any(Vec::is_empty))
+                {
+                    *environment |= finally_env;
+                    return Some(vec![vec![]]);
+                }
+                let mut body_env = false;
                 let body_paths = {
                     let mut body_acc: Option<Vec<Vec<LastPathExpr<'a>>>> = Some(vec![vec![]]);
-                    let body_suite = if x.orelse.is_empty() {
+                    let body_suite = if x.orelse.is_empty()
+                        || f(sys_info, &x.body, guards, &mut false, false, true).is_some()
+                    {
                         &x.body
                     } else {
                         &x.orelse
@@ -1876,8 +1944,9 @@ pub(crate) fn function_last_expressions<'a>(
                         sys_info,
                         body_suite,
                         guards,
-                        environment,
+                        &mut body_env,
                         exits_fall_through,
+                        unconditional_only,
                     ) {
                         None => body_acc = None,
                         Some(p) => body_acc = and_dnf(body_acc, Some(p)),
@@ -1890,8 +1959,9 @@ pub(crate) fn function_last_expressions<'a>(
                                         sys_info,
                                         &h.body,
                                         guards,
-                                        environment,
+                                        &mut body_env,
                                         exits_fall_through,
+                                        unconditional_only,
                                     ) {
                                         None => {
                                             body_acc = None;
@@ -1905,18 +1975,13 @@ pub(crate) fn function_last_expressions<'a>(
                     }
                     body_acc
                 };
-                if x.finalbody.is_empty() {
-                    body_paths
-                } else {
-                    let finally_paths = f(
-                        sys_info,
-                        &x.finalbody,
-                        guards,
-                        environment,
-                        exits_fall_through,
-                    );
-                    or_dnf(finally_paths, body_paths)
+                if finally_paths.is_some() {
+                    *environment |= finally_env;
                 }
+                if body_paths.is_some() {
+                    *environment |= body_env;
+                }
+                or_dnf(finally_paths, body_paths)
             }
             Stmt::Match(x) => {
                 let mut syntactically_exhaustive = false;
@@ -1928,6 +1993,7 @@ pub(crate) fn function_last_expressions<'a>(
                         guards,
                         environment,
                         exits_fall_through,
+                        unconditional_only,
                     )?;
                     acc = and_dnf(acc, Some(branch));
                     if match_case_always_matches(&case.pattern, &x.subject, case.guard.as_deref()) {
@@ -1936,6 +2002,9 @@ pub(crate) fn function_last_expressions<'a>(
                     }
                 }
                 if !syntactically_exhaustive {
+                    if unconditional_only {
+                        return None;
+                    }
                     let exhaustive = vec![LastPathExpr {
                         last: LastStmt::Exhaustive(x.range),
                         expr: x.subject.as_ref(),
@@ -1949,6 +2018,45 @@ pub(crate) fn function_last_expressions<'a>(
         }
     }
 
+    fn f<'a>(
+        sys_info: SysInfo,
+        x: &'a [Stmt],
+        guards: &mut Vec<TextRange>,
+        environment: &mut bool,
+        exits_fall_through: bool,
+        unconditional_only: bool,
+    ) -> Option<Vec<Vec<LastPathExpr<'a>>>> {
+        let (last, earlier) = x.split_last()?;
+        for stmt in earlier {
+            // An earlier statement that unconditionally terminates makes the rest of the suite
+            // unreachable (e.g. `return 3; yield` in an empty generator).
+            let mut stmt_env = false;
+            if f_stmt(sys_info, stmt, guards, &mut stmt_env, false, true).is_some() {
+                *environment |= stmt_env;
+                return if exits_fall_through {
+                    f_stmt(
+                        sys_info,
+                        stmt,
+                        guards,
+                        environment,
+                        true,
+                        unconditional_only,
+                    )
+                } else {
+                    Some(vec![vec![]])
+                };
+            }
+        }
+        f_stmt(
+            sys_info,
+            last,
+            guards,
+            environment,
+            exits_fall_through,
+            unconditional_only,
+        )
+    }
+
     let mut environment = false;
     let clauses = f(
         sys_info,
@@ -1956,6 +2064,7 @@ pub(crate) fn function_last_expressions<'a>(
         &mut Vec::new(),
         &mut environment,
         exits_fall_through,
+        false,
     )?;
     Some(LastExpressions {
         clauses,
