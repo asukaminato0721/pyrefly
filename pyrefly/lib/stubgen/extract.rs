@@ -283,6 +283,24 @@ fn is_unconditional_type_checking_guard(expr: &Expr) -> bool {
     }
 }
 
+/// Whether the condition is always false during type checking.
+fn is_runtime_only_guard(expr: &Expr) -> bool {
+    match expr {
+        Expr::BoolOp(x) => match x.op {
+            BoolOp::And => x.values.iter().any(is_runtime_only_guard),
+            BoolOp::Or => x.values.iter().all(is_runtime_only_guard),
+        },
+        Expr::UnaryOp(x) if x.op == UnaryOp::Not => {
+            is_unconditional_type_checking_guard(&x.operand)
+        }
+        Expr::Compare(x) => {
+            SysInfo::is_not_type_checking_guard(expr)
+                && x.operands.iter().any(is_unconditional_type_checking_guard)
+        }
+        _ => false,
+    }
+}
+
 /// Check each Boolean operand because evaluation can skip unknown runtime flags.
 fn is_static_condition(expr: &Expr, sys_info: SysInfo) -> bool {
     match expr {
@@ -309,20 +327,7 @@ fn extract_if(
         match test {
             None => {}
             Some(test) if is_unconditional_type_checking_guard(test) => {}
-            Some(test)
-                if match test {
-                    Expr::UnaryOp(x) if x.op == UnaryOp::Not => {
-                        is_unconditional_type_checking_guard(&x.operand)
-                    }
-                    Expr::Compare(x) => {
-                        SysInfo::is_not_type_checking_guard(test)
-                            && x.operands.iter().any(is_unconditional_type_checking_guard)
-                    }
-                    _ => false,
-                } =>
-            {
-                continue;
-            }
+            Some(test) if is_runtime_only_guard(test) => continue,
             Some(test) if is_static_condition(test, ctx.sys_info) => {
                 kept_branches.push((
                     expr_source_text(ctx.module_info, test.range()),

@@ -19,9 +19,6 @@ if sys.version_info >= (3, 11) and TYPE_CHECKING:
 if TYPE_CHECKING and sys.platform == "win32":
     from ctypes import WinDLL
 
-if sys.version_info >= (3, 11) and not TYPE_CHECKING:
-    from _runtime_only import RuntimeOnly
-
 from typing import Any
 
 if sys.platform == "win32":
