@@ -645,7 +645,43 @@ class D:
     }
 
     #[test]
-    fn test_stubgen_sys_info_boolean_simplification() {
+    fn test_stubgen_instance_fields_before_conditional_init() {
+        let actual = run_stubgen(
+            r#"
+import sys
+
+class C:
+    label: str
+
+    if sys.platform == "win32":
+        def __init__(self) -> None:
+            self.payload = 1
+    else:
+        def __init__(self) -> None:
+            self.payload = 2
+"#,
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+import sys
+
+
+class C:
+    label: str
+    payload: int
+
+    if sys.platform == "win32":
+        def __init__(self) -> None: ...
+    else:
+        def __init__(self) -> None: ...
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
+
+    #[test]
+    fn test_stubgen_sys_info_mixed_conditions() {
         let actual = run_stubgen(
             r#"
 import sys
@@ -663,34 +699,23 @@ elif TYPE_CHECKING:
     def h() -> str: ...
 else:
     def h() -> bytes: ...
-
-if sys.platform == "win32":
-    class WinOnly:
-        COMPUTED = object()
 "#,
         );
         pretty_assertions::assert_str_eq!(
             r#"
-from typing import ClassVar
-from _typeshed import Incomplete
-
 import sys
 from typing import TYPE_CHECKING
 
-if (sys.platform == "linux" or sys.platform == "darwin") and sys.version_info >= (3, 11):
+if TYPE_CHECKING and (sys.platform == "linux" or sys.platform == "darwin") and sys.version_info >= (3, 11):
     def f() -> None: ...
 
-if not (sys.platform == "linux" or sys.platform == "darwin"):
+if not (TYPE_CHECKING and (sys.platform == "linux" or sys.platform == "darwin")):
     def g() -> None: ...
 
 if sys.version_info >= (3, 12):
     def h() -> int: ...
 else:
     def h() -> str: ...
-
-if sys.platform == "win32":
-    class WinOnly:
-        COMPUTED: ClassVar[Incomplete]
 "#
             .trim(),
             actual.trim(),

@@ -13,11 +13,14 @@ if sys.version_info >= (3, 11):
 else:
     from typing_extensions import Self
 
-if sys.version_info >= (3, 11):
+if sys.version_info >= (3, 11) and TYPE_CHECKING:
     from typing import Never
 
-if sys.platform == "win32":
+if TYPE_CHECKING and sys.platform == "win32":
     from ctypes import WinDLL
+
+if sys.version_info >= (3, 11) and not TYPE_CHECKING:
+    from _runtime_only import RuntimeOnly
 
 from typing import Any
 

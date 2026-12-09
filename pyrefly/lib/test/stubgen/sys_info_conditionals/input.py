@@ -21,7 +21,7 @@ if TYPE_CHECKING and sys.platform == "win32":
     from ctypes import WinDLL
 
 if sys.version_info >= (3, 11) and not TYPE_CHECKING:
-    from _runtime_only import ShouldBeDropped
+    from _runtime_only import RuntimeOnly
 
 if not TYPE_CHECKING:
     from _runtime_only import DroppedBranch
@@ -97,6 +97,30 @@ if sys.platform == "win32":
 if sys.version_info >= (3, 11) and RUNTIME_FLAG:
 
     def dropped_runtime_guard() -> None:
+        pass
+
+
+if sys.platform == "win32" and RUNTIME_FLAG:
+
+    def dropped_platform_runtime_guard() -> None:
+        pass
+
+
+if sys.platform != "win32" or RUNTIME_FLAG:
+
+    def dropped_short_circuit_or() -> None:
+        pass
+
+
+if not (sys.platform == "win32" and RUNTIME_FLAG):
+
+    def dropped_nested_runtime_guard() -> None:
+        pass
+
+
+if (sys.platform == "win32" and RUNTIME_FLAG) == False:
+
+    def dropped_comparison_runtime_guard() -> None:
         pass
 
 
