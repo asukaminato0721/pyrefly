@@ -10,6 +10,7 @@ use std::collections::HashSet;
 
 use dupe::Dupe;
 use pyrefly_build::handle::Handle;
+use pyrefly_python::ast::Ast;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::display::LspDisplayMode;
 use pyrefly_types::types::Type;
@@ -201,9 +202,24 @@ fn fixture_types_for_module(transaction: &Transaction<'_>, handle: &Handle) -> H
         if !is_pytest_fixture_function(func, &aliases) {
             continue;
         }
-        let Some(ty) = fixture_return_type(transaction, handle, func) else {
+        let Some(mut ty) = fixture_return_type(transaction, handle, func) else {
             continue;
         };
+        // Pytest injects the yielded value only when the fixture itself is a generator.
+        if Ast::body_contains_yield(&func.body) {
+            let Some(Some(yield_ty)) =
+                transaction.ad_hoc_solve(handle, "pytest_fixture_yield_type", |solver| {
+                    if func.is_async {
+                        solver.unwrap_async_iterable(&ty)
+                    } else {
+                        solver.unwrap_iterable(&ty)
+                    }
+                })
+            else {
+                continue;
+            };
+            ty = yield_ty;
+        }
         let rendered =
             ty.as_lsp_string(&transaction.type_env(handle), LspDisplayMode::SignatureHelp);
         if should_skip_annotation(&rendered, &ty) {
@@ -316,10 +332,6 @@ pub(crate) fn pytest_fixture_type_annotation_code_actions(
         });
     }
 
-    if candidates.is_empty() {
-        return None;
-    }
-
     let module = module_info.dupe();
     let selection_matches_fixtures = candidates
         .iter()
@@ -375,6 +387,16 @@ pub(crate) fn pytest_fixture_type_annotation_code_actions(
         });
     }
 
+    let mut test_functions = Vec::new();
+    collect_test_functions(&ast.body, None, &mut test_functions);
+    if !test_functions.iter().any(|func| {
+        func.parameters
+            .iter()
+            .any(|param| param.name().range().contains_range(selection))
+    }) {
+        return (!actions.is_empty()).then_some(actions);
+    }
+
     let mut fixture_types = fixture_types_for_module(transaction, handle);
     for conftest_handle in pytest_conftest_handles(transaction, handle, FindPreference::default()) {
         let conftest_types = fixture_types_for_module(transaction, &conftest_handle);
@@ -383,8 +405,6 @@ pub(crate) fn pytest_fixture_type_annotation_code_actions(
         }
     }
 
-    let mut test_functions = Vec::new();
-    collect_test_functions(&ast.body, None, &mut test_functions);
     let mut fixture_param_candidates = Vec::new();
     for func in &test_functions {
         for param in func.parameters.iter() {
