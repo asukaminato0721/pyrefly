@@ -617,6 +617,53 @@ x: list[A] | list[B] = f([B2()])
     "#,
 );
 
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5940.
+testcase!(
+    test_context_nested_generic_optional,
+    r#"
+from typing import assert_type
+
+def opt[T](_: T = None) -> int | T: ...
+def wrap[T](_: T | None) -> tuple[T] | None: ...
+
+x = opt()
+assert_type(wrap(x), tuple[int] | None)
+assert_type(wrap(y := opt()), tuple[int] | None)
+assert_type(wrap(opt()), tuple[int] | None)
+assert_type(wrap(opt("")), tuple[int | str] | None)
+assert_type(wrap(opt(None)), tuple[int] | None)
+"#,
+);
+
+testcase!(
+    test_context_nested_generic_union,
+    r#"
+from typing import assert_type
+
+def optional[T](x: T) -> T | None: ...
+def unwrap[T](x: T | None) -> T: ...
+def exclude[T](x: T | str | None) -> tuple[T]: ...
+
+assert_type(unwrap(optional(1)), int)
+assert_type(unwrap(optional([1])), list[int])
+assert_type(exclude(optional(1)), tuple[int])
+
+def check(x: int | str) -> None:
+    assert_type(exclude(optional(x)), tuple[int])
+"#,
+);
+
+testcase!(
+    test_context_nested_generic_callable_union,
+    r#"
+from typing import Callable, assert_type
+
+def choose[T](fn: Callable[[int], T] | Callable[[str], T]) -> T: ...
+
+assert_type(choose(lambda x: x.upper()), str)
+"#,
+);
+
 testcase!(
     test_context_return_union_literal_hint,
     r#"
