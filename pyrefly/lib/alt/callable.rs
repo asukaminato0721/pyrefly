@@ -2499,14 +2499,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Some(hint) => hint,
         };
-        let mut hints = if hint.types().len() <= MAX_HINT_WIDTH {
+        // A bare inference variable can absorb the other union members. Check these hints as
+        // a union so concrete members can match without constraining the variable.
+        let mut hints = if hint.types().len() <= MAX_HINT_WIDTH
+            && !hint.types().iter().any(|ty| matches!(ty, Type::Var(_)))
+        {
             hint.types().map(Some)
         } else {
             Vec::new()
         };
-        // Push a marker so we know when no individual hint has matched, or the hint was too wide
-        // to try individual hints. We'll try a combined union hint. Constructing the union is
-        // expensive, so we use the marker to avoid unnecessary construction.
+        // The marker requests a combined union hint when no individual hint matches or can be
+        // tried. It delays the expensive union construction until the combined hint is needed.
         hints.push(None);
         let mut ret_with_error = None;
         for mut cur_hint in hints {
