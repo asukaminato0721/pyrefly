@@ -496,6 +496,29 @@ def custom_integer(a: CustomInt):
 );
 
 testcase!(
+    test_guarded_initialization_read_only_captures,
+    r#"
+import os
+
+DEBUG = os.environ.get("X") == "1"
+
+def global_read() -> None:
+    if DEBUG:
+        y = 3
+    if DEBUG:
+        print(y)
+
+def outer(a: bool) -> None:
+    def inner() -> None:
+        if a:
+            y = 3
+        if a:
+            print(y)
+    inner()
+"#,
+);
+
+testcase!(
     test_guarded_assignment_inner_writes,
     r#"
 from typing import assert_type

@@ -1820,6 +1820,24 @@ impl<'a, I: Iterator<Item = (usize, &'a Scope)>> Iterator for ScopeViews<I> {
     }
 }
 
+/// Collect names exposed to writes by global or nonlocal declarations, including nested scopes.
+fn captured_writes(body: &[Stmt]) -> SmallSet<Name> {
+    struct CapturedWrites(SmallSet<Name>);
+    impl<'a> Visitor<'a> for CapturedWrites {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(x) => self.0.extend(x.names.iter().map(|name| name.id.clone())),
+                Stmt::Nonlocal(x) => self.0.extend(x.names.iter().map(|name| name.id.clone())),
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    let mut visitor = CapturedWrites(SmallSet::new());
+    visitor.visit_body(body);
+    visitor.0
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Scope {
     range: TextRange,
@@ -2938,19 +2956,6 @@ impl Scopes {
         sys_info: SysInfo,
         get_annotation_idx: &mut impl FnMut(ShortIdentifier) -> Idx<KeyAnnotation>,
     ) {
-        struct CapturedWrites(SmallSet<Name>);
-        impl<'a> Visitor<'a> for CapturedWrites {
-            fn visit_stmt(&mut self, stmt: &'a Stmt) {
-                match stmt {
-                    Stmt::Global(x) => self.0.extend(x.names.iter().map(|name| name.id.clone())),
-                    Stmt::Nonlocal(x) => self.0.extend(x.names.iter().map(|name| name.id.clone())),
-                    _ => walk_stmt(self, stmt),
-                }
-            }
-            fn visit_expr(&mut self, _: &'a Expr) {}
-        }
-        let mut captured_writes = CapturedWrites(SmallSet::new());
-        captured_writes.visit_body(x);
         let mut initialize = |scope: &mut Scope, myself: Option<&Self>| {
             let (
                 implicit_captures,
@@ -2968,7 +2973,7 @@ impl Scopes {
                 myself,
             );
             scope.implicit_captures = implicit_captures;
-            scope.captured_writes = mem::take(&mut captured_writes.0);
+            scope.captured_writes = captured_writes(x);
             scope.shadowed_implicit_builtins = shadowed_implicit_builtins;
             scope.final_names = final_names;
             scope.final_string_values = final_string_values;
@@ -3804,17 +3809,24 @@ impl Scopes {
                 && op.implies(&fact.test)
             {
                 // Calls can replace captured names without changing their flow bindings.
-                if [&fact.guard, &fact.name].into_iter().any(|name| {
-                    scope.captured_writes.contains(name)
-                        || scope
-                            .stat
-                            .0
-                            .get(name)
-                            .is_none_or(|info| matches!(info.style, StaticStyle::MutableCapture(_)))
-                }) {
+                if [&fact.guard, &fact.name]
+                    .into_iter()
+                    .any(|name| scope.captured_writes.contains(name))
+                {
                     continue;
                 }
                 fact.active = true;
+                // Read-only captures can establish initialization.
+                // Type narrows require local values.
+                if [&fact.guard, &fact.name].into_iter().any(|name| {
+                    scope
+                        .stat
+                        .0
+                        .get(name)
+                        .is_none_or(|info| matches!(info.style, StaticStyle::MutableCapture(_)))
+                }) {
+                    continue;
+                }
                 if let Some(value) = &fact.value
                     && scope
                         .flow_value(Hashed::new(&fact.name))

@@ -1093,7 +1093,7 @@ impl NarrowOps {
             .0
     }
 
-    pub(super) fn and(&mut self, name: Name, op: NarrowOp, range: TextRange) {
+    pub(crate) fn and(&mut self, name: Name, op: NarrowOp, range: TextRange) {
         let existing_op = self.get_or_placeholder(name, range);
         existing_op.and(op)
     }
