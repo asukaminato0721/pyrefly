@@ -3106,6 +3106,46 @@ for article in Article.objects.annotate(extra_title=models.F("title")):
 }
 
 #[test]
+fn completion_django_prefetch_to_attr_includes_extra_attribute() {
+    let code = r#"
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+for author in Author.objects.prefetch_related(
+    models.Prefetch("book_set", queryset=Book.objects.all(), to_attr="books")
+):
+    author.
+#          ^
+"#;
+    let mut test_env = django_env();
+    test_env.add("main", code);
+    let (state, handle) = test_env
+        .with_default_require_level(Require::Exports)
+        .to_state();
+    let completions = state.transaction().completion(
+        &handle("main"),
+        extract_cursors_for_test(code)[0],
+        ImportFormat::Absolute,
+        true,
+        None,
+    );
+
+    assert!(
+        completions.iter().any(|item| item.label == "name"),
+        "model field missing from {completions:?}"
+    );
+    assert!(
+        completions.iter().any(|item| item.label == "books"),
+        "Prefetch(to_attr=...) attribute missing from {completions:?}"
+    );
+}
+
+#[test]
 fn completion_django_queryset_manager_methods() {
     let code = r#"
 from django.db import models
