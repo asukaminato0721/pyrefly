@@ -487,6 +487,55 @@ assert_type(p.get_shirt_size_display(), str)
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5901
+django_testcase!(
+    test_get_foo_display_with_field_name,
+    r#"
+from typing import assert_type
+
+from django.db import models
+
+def get_name() -> str:
+    return "dynamic"
+
+class Book(models.Model):
+    visibility = models.CharField(name="access", max_length=1, choices=[("P", "Public")])
+    level = models.CharField(max_length=1, choices=[("H", "High")], name="priority")
+    empty_name = models.CharField(name="", max_length=1, choices=[("A", "A")])
+    none_name = models.CharField(name=None, max_length=1, choices=[("A", "A")])
+    no_choices = models.CharField(max_length=1, choices=None)
+    dynamic_name = models.CharField(name=get_name(), max_length=1, choices=[("A", "A")])
+
+class SubBook(Book):
+    pass
+
+class CustomDisplayBook(models.Model):
+    visibility = models.CharField(name="access", max_length=1, choices=[("P", "Public")])
+
+    def get_access_display(self) -> int:
+        return 1
+
+def f(book: Book, sub: SubBook, custom: CustomDisplayBook) -> None:
+    book.get_visibility_display()  # E: Object of class `Book` has no attribute `get_visibility_display`
+    assert_type(book.get_access_display(), str)
+
+    book.get_level_display()  # E: Object of class `Book` has no attribute `get_level_display`
+    assert_type(book.get_priority_display(), str)
+
+    assert_type(book.get_empty_name_display(), str)
+    assert_type(book.get_none_name_display(), str)
+
+    book.get_no_choices_display()  # E: Object of class `Book` has no attribute `get_no_choices_display`
+    book.get_dynamic_name_display()  # E: Object of class `Book` has no attribute `get_dynamic_name_display`
+
+    sub.get_visibility_display()  # E: Object of class `SubBook` has no attribute `get_visibility_display`
+    assert_type(sub.get_access_display(), str)
+
+    custom.get_visibility_display()  # E: Object of class `CustomDisplayBook` has no attribute `get_visibility_display`
+    assert_type(custom.get_access_display(), int)
+"#,
+);
+
 django_testcase!(
     test_charfield_choices_inline_tuple,
     r#"
