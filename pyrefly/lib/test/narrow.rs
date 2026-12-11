@@ -867,6 +867,36 @@ def subclasses(cell: complex | MyFloat | MyInt | str) -> None:
 );
 
 testcase!(
+    test_isinstance_numeric_class_values,
+    r#"
+from typing import assert_type
+
+def classify(cls: type[float], x: int) -> str:
+    if isinstance(x, cls):
+        assert_type(x, int)
+        return x + 1  # E: Returned type `int` is not assignable to declared return type `str`
+    return "missed"
+
+def call(cls: type[int]) -> str:
+    return classify(cls, 1)
+
+def complex_target(cls: type[complex], x: float) -> str:
+    if isinstance(x, cls):
+        assert_type(x, float)
+        return x + 1  # E: Returned type `float` is not assignable to declared return type `str`
+    return "missed"
+
+def tuple_target(cls: type[float], x: int | str) -> None:
+    if isinstance(x, (cls, str)):
+        assert_type(x, int | str)
+
+call(int)
+complex_target(float, 1.0)
+tuple_target(int, 1)
+    "#,
+);
+
+testcase!(
     test_isinstance_any_union_consumed,
     r#"
 from typing import Any, assert_type
