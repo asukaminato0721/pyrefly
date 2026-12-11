@@ -208,6 +208,7 @@ known_classes! {
     DjangoRelatedManager => ("django.db.models.fields.related_descriptors", "RelatedManager"),
     DjangoBaseManager => ("django.db.models.manager", "BaseManager"),
     DjangoManager => ("django.db.models.manager", "Manager"),
+    DjangoPrefetch => ("django.db.models.query", "Prefetch"),
     DjangoQuerySet => ("django.db.models.query", "QuerySet"),
     DjangoGetter => ("django.utils.functional", "_Getter"),
     Factory => ("factory.base", "Factory"),

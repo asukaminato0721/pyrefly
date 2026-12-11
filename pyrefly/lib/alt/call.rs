@@ -4152,6 +4152,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(DjangoCall::Expression(rule)) => {
                 self.apply_django_expression_call(result, rule, &args, &kws, errors)
             }
+            Some(DjangoCall::Prefetch) => self.apply_django_prefetch_call(result, &args, &kws),
+            Some(DjangoCall::PrefetchRelated) => {
+                self.apply_django_prefetch_related_call(result, &args)
+            }
             Some(DjangoCall::FromQueryset) => {
                 self.apply_django_from_queryset_call(result, &args, &kws, errors)
             }

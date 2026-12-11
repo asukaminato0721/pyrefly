@@ -658,6 +658,13 @@ pub enum DjangoSpecialization<'a> {
         output_type: &'a Type,
         default: &'a Type,
     },
+    /// Prefetch lookup, optional queryset and optional target attribute. `None` marks an absent
+    /// queryset or target attribute.
+    Prefetch {
+        lookup: &'a Type,
+        queryset: &'a Type,
+        to_attr: &'a Type,
+    },
 }
 
 impl ClassType {
@@ -805,6 +812,17 @@ impl ClassType {
             self.1.with_specialization(
                 SpecializationKind::DjangoExpression,
                 [Type::concrete_tuple(sources), output_type, default],
+            ),
+        )
+    }
+
+    /// Retain `Prefetch` arguments until `prefetch_related` supplies the receiving query.
+    pub fn with_django_prefetch(self, lookup: Type, queryset: Type, to_attr: Type) -> Self {
+        Self(
+            self.0,
+            self.1.with_specialization(
+                SpecializationKind::DjangoPrefetch,
+                [lookup, queryset, to_attr],
             ),
         )
     }

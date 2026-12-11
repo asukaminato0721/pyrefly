@@ -97,6 +97,7 @@ const BLANK: Name = Name::new_static("blank");
 const MODEL: Name = Name::new_static("Model");
 const ANNOTATE: Name = Name::new_static("annotate");
 const AGGREGATE: Name = Name::new_static("aggregate");
+const PREFETCH_RELATED: Name = Name::new_static("prefetch_related");
 const MANYRELATEDMANAGER: Name = Name::new_static("ManyRelatedManager");
 const SYMMETRICAL: Name = Name::new_static("symmetrical");
 const AS_MANAGER: Name = Name::new_static("as_manager");
@@ -155,55 +156,54 @@ pub(crate) enum DjangoCall {
     Annotate,
     Aggregate,
     AsManager,
+    Prefetch,
+    PrefetchRelated,
     FromQueryset,
     GetUserModel,
     Expression(ExpressionTypeRule),
 }
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
+    /// One mapping defines both value types and SQL NULL behavior for Django expressions.
+    fn known_django_expression_rule(cls: &Class) -> Option<(ExpressionTypeRule, SqlNullRule)> {
+        Some(match cls.known()? {
+            KnownClass::DjangoF => (ExpressionTypeRule::Reference, SqlNullRule::Never),
+            KnownClass::DjangoValue => (ExpressionTypeRule::Value, SqlNullRule::AnySource),
+            KnownClass::DjangoWhen => (ExpressionTypeRule::When, SqlNullRule::AnySource),
+            KnownClass::DjangoCase => (ExpressionTypeRule::Case, SqlNullRule::AnySource),
+            KnownClass::DjangoSum => (ExpressionTypeRule::Sum, SqlNullRule::Default),
+            KnownClass::DjangoMin | KnownClass::DjangoMax => {
+                (ExpressionTypeRule::Sources, SqlNullRule::Default)
+            }
+            KnownClass::DjangoAvg | KnownClass::DjangoStdDev | KnownClass::DjangoVariance => {
+                (ExpressionTypeRule::Numeric, SqlNullRule::Default)
+            }
+            KnownClass::DjangoCount
+            | KnownClass::DjangoConcat
+            | KnownClass::DjangoBaseExpression => {
+                (ExpressionTypeRule::OutputField, SqlNullRule::Never)
+            }
+            KnownClass::DjangoAggregate => (ExpressionTypeRule::OutputField, SqlNullRule::Default),
+            KnownClass::DjangoCoalesce => (ExpressionTypeRule::Sources, SqlNullRule::AllSources),
+            KnownClass::DjangoFunc
+            | KnownClass::DjangoCast
+            | KnownClass::DjangoExpressionWrapper => {
+                (ExpressionTypeRule::OutputField, SqlNullRule::AnySource)
+            }
+            _ => return None,
+        })
+    }
+
     /// Identify expressions and select their value and SQL NULL rules in MRO order.
     fn django_expression_rule(&self, cls: &Class) -> Option<(ExpressionTypeRule, SqlNullRule)> {
         // This hook also runs for ordinary constructors, including builtins.
         if cls.module_name() == ModuleName::builtins() {
             return None;
         }
-        // One mapping defines both value types and SQL NULL behavior.
-        let rule = |cls: &Class| {
-            Some(match cls.known()? {
-                KnownClass::DjangoF => (ExpressionTypeRule::Reference, SqlNullRule::Never),
-                KnownClass::DjangoValue => (ExpressionTypeRule::Value, SqlNullRule::AnySource),
-                KnownClass::DjangoWhen => (ExpressionTypeRule::When, SqlNullRule::AnySource),
-                KnownClass::DjangoCase => (ExpressionTypeRule::Case, SqlNullRule::AnySource),
-                KnownClass::DjangoSum => (ExpressionTypeRule::Sum, SqlNullRule::Default),
-                KnownClass::DjangoMin | KnownClass::DjangoMax => {
-                    (ExpressionTypeRule::Sources, SqlNullRule::Default)
-                }
-                KnownClass::DjangoAvg | KnownClass::DjangoStdDev | KnownClass::DjangoVariance => {
-                    (ExpressionTypeRule::Numeric, SqlNullRule::Default)
-                }
-                KnownClass::DjangoCount
-                | KnownClass::DjangoConcat
-                | KnownClass::DjangoBaseExpression => {
-                    (ExpressionTypeRule::OutputField, SqlNullRule::Never)
-                }
-                KnownClass::DjangoAggregate => {
-                    (ExpressionTypeRule::OutputField, SqlNullRule::Default)
-                }
-                KnownClass::DjangoCoalesce => {
-                    (ExpressionTypeRule::Sources, SqlNullRule::AllSources)
-                }
-                KnownClass::DjangoFunc
-                | KnownClass::DjangoCast
-                | KnownClass::DjangoExpressionWrapper => {
-                    (ExpressionTypeRule::OutputField, SqlNullRule::AnySource)
-                }
-                _ => return None,
-            })
-        };
-        rule(cls).or_else(|| {
+        Self::known_django_expression_rule(cls).or_else(|| {
             self.get_mro_for_class(cls)
                 .ancestors(self.stdlib)
-                .find_map(|base| rule(base.class_object()))
+                .find_map(|base| Self::known_django_expression_rule(base.class_object()))
         })
     }
 
@@ -223,6 +223,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some(DjangoCall::Aggregate)
             } else if symbol.name == AS_MANAGER && cls.is(KnownClass::DjangoQuerySet) {
                 Some(DjangoCall::AsManager)
+            } else if symbol.name == PREFETCH_RELATED {
+                Some(DjangoCall::PrefetchRelated)
             } else {
                 None
             }
@@ -244,8 +246,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let (_, Type::ClassType(cls)) = self.unwrap_class_object_silently(callee)? else {
             return None;
         };
-        let (rule, _) = self.django_expression_rule(cls.class_object())?;
-        Some(DjangoCall::Expression(rule))
+        if cls.class_object().module_name() == ModuleName::builtins() {
+            return None;
+        }
+        let class_call = |cls: &Class| {
+            if cls.is(KnownClass::DjangoPrefetch) {
+                Some(DjangoCall::Prefetch)
+            } else {
+                Self::known_django_expression_rule(cls)
+                    .map(|(rule, _)| DjangoCall::Expression(rule))
+            }
+        };
+        class_call(cls.class_object()).or_else(|| {
+            self.get_mro_for_class(cls.class_object())
+                .ancestors(self.stdlib)
+                .find_map(|base| class_call(base.class_object()))
+        })
     }
 
     /// Resolve a literal AUTH_USER_MODEL without importing Django at runtime.
@@ -383,14 +399,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub(crate) fn apply_django_annotate_call(
+    fn insert_django_instance_field(fields: &mut AnonymousTypedDictInner, name: Name, ty: Type) {
+        let field = TypedDictField {
+            ty,
+            required: true,
+            read_only_reason: None,
+        };
+        match fields
+            .fields
+            .iter_mut()
+            .find(|(existing, _)| existing == &name)
+        {
+            Some((_, existing)) => *existing = field,
+            None => fields.fields.push((name, field)),
+        }
+    }
+
+    fn update_django_queryset_row_fields(
         &self,
         result: Type,
-        attributes: Option<SmallMap<Name, Type>>,
+        add_fields: impl FnOnce(&ClassType, &mut AnonymousTypedDictInner) -> bool,
     ) -> Type {
-        let Some(attributes) = attributes else {
-            return result;
-        };
         let queryset = match result {
             Type::ClassType(queryset) => queryset,
             result => return result,
@@ -412,30 +441,237 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         // The added fields live on the row's class type, so they survive every operation that
         // passes the row along as a type, including solving the type variables of generic
-        // `QuerySet` methods. A later `annotate` overrides a field of the same name.
+        // `QuerySet` methods.
         let mut fields = row.instance_fields().cloned().unwrap_or_default();
-        // Later annotations can reference the fields introduced by earlier keywords.
-        for (name, expression) in attributes {
-            let context = self
-                .heap
-                .mk_class_type(row.clone().with_instance_fields(fields.clone()));
-            let field = TypedDictField {
-                ty: self.django_expression_type(&expression, &context),
-                required: true,
-                read_only_reason: None,
-            };
-            match fields
-                .fields
-                .iter_mut()
-                .find(|(existing, _)| existing == &name)
-            {
-                Some((_, existing)) => *existing = field,
-                None => fields.fields.push((name, field)),
-            }
+        if !add_fields(row, &mut fields) {
+            return self.heap.mk_class_type(queryset);
         }
         let row = row.clone().with_instance_fields(fields);
         base.targs_mut().as_mut()[1] = self.heap.mk_class_type(row);
         self.heap.mk_class_type(queryset.with_django_base(base))
+    }
+
+    pub(crate) fn apply_django_annotate_call(
+        &self,
+        result: Type,
+        attributes: Option<SmallMap<Name, Type>>,
+    ) -> Type {
+        let Some(attributes) = attributes else {
+            return result;
+        };
+        self.update_django_queryset_row_fields(result, |row, fields| {
+            // Later annotations can reference the fields introduced by earlier keywords.
+            // A later `annotate` overrides a field of the same name.
+            for (name, expression) in attributes {
+                let context = self
+                    .heap
+                    .mk_class_type(row.clone().with_instance_fields(fields.clone()));
+                let ty = self.django_expression_type(&expression, &context);
+                Self::insert_django_instance_field(fields, name, ty);
+            }
+            true
+        })
+    }
+
+    /// Preserve `Prefetch` constructor arguments until `prefetch_related` applies them to a query.
+    pub(crate) fn apply_django_prefetch_call(
+        &self,
+        result: Type,
+        args: &[CallArg],
+        keywords: &[CallKeyword],
+    ) -> Type {
+        let Type::ClassType(prefetch) = &result else {
+            return result;
+        };
+        let swallower = self.error_swallower();
+        let argument = |name: &str, position: usize| {
+            keywords
+                .iter()
+                .find(|kw| kw.arg.is_some_and(|arg| arg.id == name))
+                .map(|kw| kw.value)
+                .or_else(|| {
+                    args.iter()
+                        .map_while(|arg| match arg {
+                            CallArg::Arg(value) => Some(*value),
+                            CallArg::Star(..) => None,
+                        })
+                        .nth(position)
+                })
+                .map(|value| value.infer(self, &swallower))
+        };
+        let lookup = argument("lookup", 0).unwrap_or_else(|| self.heap.mk_any_implicit());
+        let queryset = argument("queryset", 1).unwrap_or_else(|| self.heap.mk_none());
+        let to_attr = argument("to_attr", 2).unwrap_or_else(|| self.heap.mk_none());
+        self.heap.mk_class_type(
+            prefetch
+                .clone()
+                .with_django_prefetch(lookup, queryset, to_attr),
+        )
+    }
+
+    /// Add `Prefetch(..., to_attr="...")` attributes to the returned queryset's row type.
+    pub(crate) fn apply_django_prefetch_related_call(
+        &self,
+        result: Type,
+        args: &[CallArg],
+    ) -> Type {
+        let swallower = self.error_swallower();
+        let prefetches: Vec<_> = args
+            .iter()
+            .filter_map(|arg| match arg {
+                CallArg::Arg(value) => Some(value.infer(self, &swallower)),
+                CallArg::Star(..) => None,
+            })
+            .collect();
+        if prefetches.is_empty() {
+            return result;
+        }
+        self.update_django_queryset_row_fields(result, |row, fields| {
+            let mut changed = false;
+            for prefetch in &prefetches {
+                if let Some((name, ty)) = self.django_prefetch_field(prefetch, row) {
+                    Self::insert_django_instance_field(fields, name, ty);
+                    changed = true;
+                }
+            }
+            changed
+        })
+    }
+
+    /// Resolve a `Prefetch(..., to_attr="...")` argument to the attribute it adds to `row`.
+    fn django_prefetch_field(&self, prefetch: &Type, row: &ClassType) -> Option<(Name, Type)> {
+        let prefetch = self.solver().force(prefetch.clone(), self);
+        let Type::ClassType(cls) = &prefetch else {
+            return None;
+        };
+        let (lookup, queryset, to_attr) = match cls.django_specialization() {
+            Some(DjangoSpecialization::Prefetch {
+                lookup,
+                queryset,
+                to_attr,
+            }) => (lookup.clone(), queryset.clone(), to_attr.clone()),
+            _ => {
+                let base = self.django_known_base(cls, KnownClass::DjangoPrefetch)?;
+                let [lookup, queryset, to_attr] = base.targs().as_slice() else {
+                    return None;
+                };
+                (lookup.clone(), queryset.clone(), to_attr.clone())
+            }
+        };
+        let to_attr = self.solver().force(to_attr, self);
+        let Type::Literal(lit) = &to_attr else {
+            return None;
+        };
+        let Lit::Str(to_attr_name) = &lit.value else {
+            return None;
+        };
+        if !is_python_identifier(to_attr_name) {
+            return None;
+        }
+        let attr_name = Name::new(to_attr_name);
+
+        let lookup = self.solver().force(lookup, self);
+        // A lookup containing `__` attaches `to_attr` to an intermediate related object, not to
+        // the root queryset's row model.
+        let mut has_nested_lookup = false;
+        self.map_over_union(&lookup, |member| {
+            if let Type::Literal(lit) = member
+                && let Lit::Str(path) = &lit.value
+                && path.contains("__")
+            {
+                has_nested_lookup = true;
+            }
+        });
+        if has_nested_lookup {
+            return None;
+        }
+
+        let queryset = self.solver().force(queryset, self);
+        let mut queryset_rows = Vec::new();
+        let mut queryset_may_be_none = false;
+        self.map_over_union(&queryset, |member| {
+            if member.is_none() {
+                queryset_may_be_none = true;
+            } else if let Type::ClassType(qs_cls) = member
+                && let Some(base) = self.django_queryset_base(qs_cls)
+                && let [_, qs_row] = base.targs().as_slice()
+            {
+                let qs_row = self.solver().force(qs_row.clone(), self);
+                if !qs_row.is_any() {
+                    queryset_rows.push(qs_row);
+                }
+            }
+        });
+        let queryset_row = (!queryset_rows.is_empty()).then(|| self.unions(queryset_rows));
+
+        let relation_ty = if let Type::Literal(lit) = &lookup
+            && let Lit::Str(path) = &lit.value
+        {
+            let row_ty = self.heap.mk_class_type(row.clone());
+            let lookup_name = Name::new(path);
+            self.has_attr(&row_ty, &lookup_name).then(|| {
+                self.solver().force(
+                    self.attr_infer_for_type(
+                        &row_ty,
+                        &lookup_name,
+                        TextRange::default(),
+                        &self.error_swallower(),
+                        None,
+                    ),
+                    self,
+                )
+            })
+        } else {
+            None
+        };
+
+        if let Some(Type::ClassType(attr_cls)) = &relation_ty
+            && let Some(manager) = self.django_known_base(attr_cls, KnownClass::DjangoBaseManager)
+        {
+            let target = manager.targs().as_slice().first().cloned();
+            let element_ty = match (queryset_row, target) {
+                (Some(qs_row), Some(target)) if queryset_may_be_none => self.union(qs_row, target),
+                (Some(qs_row), _) => qs_row,
+                (None, Some(target)) => target,
+                (None, None) => self.heap.mk_any_implicit(),
+            };
+            return Some((
+                attr_name,
+                self.heap.mk_class_type(self.stdlib.list(element_ty)),
+            ));
+        }
+        if let Some(attr_ty) = relation_ty {
+            let mut is_single_model = false;
+            let mut all_models_or_none = true;
+            let mut nullable = false;
+            self.map_over_union(&attr_ty, |member| {
+                if member.is_none() {
+                    nullable = true;
+                } else if let Type::ClassType(cls) = member
+                    && self
+                        .get_metadata_for_class(cls.class_object())
+                        .is_django_model()
+                {
+                    is_single_model = true;
+                } else {
+                    all_models_or_none = false;
+                }
+            });
+            if is_single_model && all_models_or_none {
+                let field_ty = match queryset_row {
+                    Some(qs_row) if queryset_may_be_none => self.union(qs_row, attr_ty),
+                    Some(qs_row) if nullable => self.union(qs_row, self.heap.mk_none()),
+                    Some(qs_row) => qs_row,
+                    None => attr_ty,
+                };
+                return Some((attr_name, field_ty));
+            }
+        }
+        let field_ty = match queryset_row {
+            Some(qs_row) => self.heap.mk_class_type(self.stdlib.list(qs_row)),
+            None => self.heap.mk_any_implicit(),
+        };
+        Some((attr_name, field_ty))
     }
 
     /// Preserve constructor arguments whose meaning depends on the receiving query.
@@ -1327,7 +1563,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(
                 DjangoSpecialization::TargetPkType(_)
                 | DjangoSpecialization::Field { .. }
-                | DjangoSpecialization::Expression { .. },
+                | DjangoSpecialization::Expression { .. }
+                | DjangoSpecialization::Prefetch { .. },
             ) => None,
             None => self
                 .django_known_base(cls, KnownClass::DjangoManager)?
@@ -1381,7 +1618,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         }
         match cls.django_specialization()? {
-            DjangoSpecialization::Expression { .. } => None,
+            DjangoSpecialization::Expression { .. } | DjangoSpecialization::Prefetch { .. } => None,
             DjangoSpecialization::Field {
                 get_type,
                 set_type,
