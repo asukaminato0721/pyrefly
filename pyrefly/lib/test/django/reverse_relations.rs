@@ -795,3 +795,380 @@ person = Person()
 assert_type(person.followers, ManyRelatedManager[Person, models.Model])
 "#,
 );
+
+django_testcase!(
+    test_meta_default_related_name_foreign_key,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import assert_type
+
+class Author(models.Model):
+    pass
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = "books"
+
+author = Author()
+assert_type(author.books, RelatedManager[Book])
+author.book_set  # E: `Author` has no attribute `book_set`
+"#,
+);
+
+django_testcase!(
+    test_meta_default_related_name_field_override,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import assert_type
+
+class Author(models.Model):
+    pass
+
+class Editor(models.Model):
+    pass
+
+class Reviewer(models.Model):
+    pass
+
+class Translator(models.Model):
+    pass
+
+class Publisher(models.Model):
+    pass
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    editor = models.ForeignKey(Editor, on_delete=models.CASCADE, related_name="edited_books")
+    reviewer = models.ForeignKey(Reviewer, on_delete=models.CASCADE, related_name="+")
+    translator = models.ForeignKey(Translator, on_delete=models.CASCADE, related_name=None)
+    publisher = models.ForeignKey(Publisher, on_delete=models.CASCADE, related_name="")
+
+    class Meta:
+        default_related_name = "books"
+
+assert_type(Author().books, RelatedManager[Book])
+assert_type(Editor().edited_books, RelatedManager[Book])
+Editor().books  # E: `Editor` has no attribute `books`
+Reviewer().books  # E: `Reviewer` has no attribute `books`
+Reviewer().book_set  # E: `Reviewer` has no attribute `book_set`
+assert_type(Translator().books, RelatedManager[Book])
+assert_type(Publisher().books, RelatedManager[Book])
+"#,
+);
+
+django_testcase!(
+    test_meta_default_related_name_one_to_one_and_m2m,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import ManyRelatedManager
+from typing import assert_type
+
+class Place(models.Model):
+    pass
+
+class Tag(models.Model):
+    pass
+
+class Restaurant(models.Model):
+    place = models.OneToOneField(Place, on_delete=models.CASCADE)
+    tags = models.ManyToManyField(Tag)
+
+    class Meta:
+        default_related_name = "restaurants"
+
+assert_type(Place().restaurants, Restaurant)
+Place().restaurant  # E: `Place` has no attribute `restaurant`
+assert_type(Tag().restaurants, ManyRelatedManager[Restaurant, models.Model])
+Tag().restaurant_set  # E: `Tag` has no attribute `restaurant_set`
+"#,
+);
+
+django_testcase!(
+    test_meta_default_related_name_self_m2m,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import ManyRelatedManager
+from typing import assert_type
+
+class SymPerson(models.Model):
+    friends = models.ManyToManyField("self")
+
+    class Meta:
+        default_related_name = "friend_links"
+
+class AsymPerson(models.Model):
+    following = models.ManyToManyField("self", symmetrical=False)
+
+    class Meta:
+        default_related_name = "followers"
+
+SymPerson().friend_links  # E: `SymPerson` has no attribute `friend_links`
+SymPerson().symperson_set  # E: `SymPerson` has no attribute `symperson_set`
+assert_type(AsymPerson().followers, ManyRelatedManager[AsymPerson, models.Model])
+AsymPerson().asymperson_set  # E: `AsymPerson` has no attribute `asymperson_set`
+"#,
+);
+
+django_testcase!(
+    test_meta_default_related_name_disabled,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import assert_type
+
+class Author(models.Model):
+    pass
+
+class Editor(models.Model):
+    pass
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    editor = models.ForeignKey(Editor, on_delete=models.CASCADE, related_name="edited_books")
+
+    class Meta:
+        default_related_name = "+"
+
+Author().book_set  # E: `Author` has no attribute `book_set`
+assert_type(Editor().edited_books, RelatedManager[Book])
+"#,
+);
+
+django_testcase!(
+    test_meta_default_related_name_unset_or_invalid,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import Final, assert_type
+
+class Author(models.Model):
+    pass
+
+class NoneBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = None
+
+class EmptyBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = ""
+
+class InvalidBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = "123books"
+
+dynamic_name: str = "dynamic_books"
+
+class DynamicBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = dynamic_name
+
+FINAL_NAME: Final = "final_books"
+
+class FinalBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name: Final = FINAL_NAME
+
+author = Author()
+assert_type(author.nonebook_set, RelatedManager[NoneBook])
+assert_type(author.emptybook_set, RelatedManager[EmptyBook])
+author.invalidbook_set  # E: `Author` has no attribute `invalidbook_set`
+author.dynamicbook_set  # E: `Author` has no attribute `dynamicbook_set`
+assert_type(author.final_books, RelatedManager[FinalBook])
+"#,
+);
+
+testcase!(
+    test_meta_default_related_name_placeholders,
+    django_env_with_module(
+        "myapp.models",
+        r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import assert_type
+
+class Author(models.Model):
+    pass
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = "%(app_label)s_%(model_name)s_related"
+
+class Article(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = "%(class)s_items"
+
+author = Author()
+assert_type(author.myapp_book_related, RelatedManager[Book])
+author.book_set  # E: `Author` has no attribute `book_set`
+assert_type(author.article_items, RelatedManager[Article])
+author.article_set  # E: `Author` has no attribute `article_set`
+"#,
+    ),
+    "",
+);
+
+django_testcase!(
+    test_meta_default_related_name_inheritance,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import assert_type
+
+class Author(models.Model):
+    pass
+
+class AbstractBase(models.Model):
+    class Meta:
+        abstract = True
+        default_related_name = "%(model_name)s_items"
+
+# Concrete child without Meta inherits abstract parent's Meta.
+class InheritedBook(AbstractBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+# Concrete child with its own Meta (not subclassing parent Meta) does not inherit it.
+class OwnMetaBook(AbstractBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        ordering = ["id"]
+
+# Concrete child whose Meta explicitly subclasses parent Meta inherits default_related_name.
+class SubclassMetaBook(AbstractBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta(AbstractBase.Meta):
+        ordering = ["id"]
+
+# Explicitly setting default_related_name = None overrides an inherited Meta option.
+class NullableBaseMeta:
+    default_related_name: str | None = "%(model_name)s_items"
+
+class ResetMetaBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta(NullableBaseMeta):
+        default_related_name = None
+
+# Concrete parent Meta is popped by Django and not inherited by concrete subclasses.
+class ConcreteParent(models.Model):
+    class Meta:
+        default_related_name = "parent_books"
+
+class ConcreteChild(ConcreteParent):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+author = Author()
+assert_type(author.inheritedbook_items, RelatedManager[InheritedBook])
+author.inheritedbook_set  # E: `Author` has no attribute `inheritedbook_set`
+assert_type(author.ownmetabook_set, RelatedManager[OwnMetaBook])
+author.ownmetabook_items  # E: `Author` has no attribute `ownmetabook_items`
+assert_type(author.subclassmetabook_items, RelatedManager[SubclassMetaBook])
+author.subclassmetabook_set  # E: `Author` has no attribute `subclassmetabook_set`
+assert_type(author.resetmetabook_set, RelatedManager[ResetMetaBook])
+author.resetmetabook_items  # E: `Author` has no attribute `resetmetabook_items`
+assert_type(author.concretechild_set, RelatedManager[ConcreteChild])
+author.parent_books  # E: `Author` has no attribute `parent_books`
+"#,
+);
+
+#[test]
+fn test_meta_default_related_name_cross_module_and_incremental() {
+    let mut env = django_env().with_django_model_modules(&["books"]);
+    env.add(
+        "author",
+        "from django.db.models import Model\nclass Author(Model): pass",
+    );
+    env.add(
+        "base",
+        r#"
+from django.db import models
+
+class AbstractBase(models.Model):
+    class Meta:
+        abstract = True
+        default_related_name = "books"
+"#,
+    );
+    env.add(
+        "books",
+        r#"
+from django.db import models
+from author import Author
+from base import AbstractBase
+
+class Book(AbstractBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+"#,
+    );
+    env.add(
+        "main",
+        r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from author import Author
+from books import Book
+
+assert_type(Author().books, RelatedManager[Book])
+"#,
+    );
+    let main = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::memory(PathBuf::from("main.py")),
+        env.sys_info(),
+    );
+    let state = State::new(env.config_finder(), ThreadCount::Inline);
+    for (iteration, default_name) in ["\"books\"", "\"works\"", "\"+\"", "None", "\"books\""]
+        .into_iter()
+        .enumerate()
+    {
+        let mut transaction = state.new_committable_transaction(Require::Exports, None);
+        if iteration == 0 {
+            transaction.as_mut().set_memory(env.get_memory());
+        }
+        transaction.as_mut().set_memory(vec![(
+            PathBuf::from("base.py"),
+            Some(Arc::new(FileContents::from_source(format!(
+                r#"
+from django.db import models
+
+class AbstractBase(models.Model):
+    class Meta:
+        abstract = True
+        default_related_name = {default_name}
+"#
+            )))),
+        )]);
+        transaction
+            .as_mut()
+            .run(&[main.dupe()], Require::Everything, None);
+        let errors = transaction
+            .as_ref()
+            .get_errors([&main])
+            .collect_display_errors();
+        assert_eq!(
+            errors.len(),
+            if default_name == "\"books\"" { 0 } else { 2 },
+            "{errors:?}"
+        );
+        state.commit_transaction(transaction, None);
+    }
+}
