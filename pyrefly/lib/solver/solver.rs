@@ -4581,10 +4581,20 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                         _ => Vec::new(),
                     };
                     if !lower_bounds.is_empty() {
+                        let vars = Solver::reachable_vars(&variables, vec![*v1, *v2])
+                            .into_iter()
+                            .collect::<Vec<_>>();
                         drop(variables);
                         // Since v1 <: v2, v1's lower bounds must satisfy v2's restriction.
-                        for bound in lower_bounds {
-                            self.is_subset_eq(&bound, want)?;
+                        // Failed checks must restore specialization errors during overload probing.
+                        if let SubsetWithSnapshotResult::Err(error) =
+                            self.with_snapshot(&vars, |me| {
+                                lower_bounds
+                                    .iter()
+                                    .try_for_each(|bound| me.is_subset_eq(bound, want))
+                            })
+                        {
+                            return Err(error);
                         }
                         variables = self.solver.variables.lock();
                         if variables.get_root(*v1) == variables.get_root(*v2) {
