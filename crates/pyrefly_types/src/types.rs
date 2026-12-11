@@ -690,26 +690,29 @@ impl TArgs {
     }
 
     fn substitute_into_mut_impl(&self, ty: &mut Type, receiver: Option<&Type>) {
-        let substitute = |ty: &mut Type| match receiver {
-            Some(receiver) if self.as_slice().is_empty() => ty.subst_self_type_mut(receiver),
-            Some(receiver) => {
-                let mp = self.substitution_map();
-                ty.subst_mut_fn_with_receiver(&mut |q| mp.get(q).map(|t| (*t).clone()), receiver);
-            }
-            None => self.substitution().substitute_into_mut(ty),
-        };
         match ty {
-            Type::TypeAlias(ta) | Type::UntypedAlias(ta) => match &mut **ta {
-                TypeAliasData::Ref(r) => {
-                    // Store targs so they can be applied when the value is looked up.
+            Type::TypeAlias(ta) | Type::UntypedAlias(ta)
+                if matches!(**ta, TypeAliasData::Ref(_)) =>
+            {
+                // An alias reference's only type payload is its stored arguments; replace them
+                // with this access's arguments for deferred substitution.
+                if let TypeAliasData::Ref(r) = &mut **ta {
                     r.args = Some(self.clone().without_specialization());
+                } else {
+                    unreachable!("guarded by matches! above");
                 }
-                TypeAliasData::Value(ta) => {
-                    substitute(ta.as_type_mut());
-                    ta.args = IdentityIgnored(self.clone().without_specialization());
+            }
+            _ => match receiver {
+                Some(receiver) if self.as_slice().is_empty() => ty.subst_self_type_mut(receiver),
+                Some(receiver) => {
+                    let mp = self.substitution_map();
+                    ty.subst_mut_fn_with_receiver(
+                        &mut |q| mp.get(q).map(|t| (*t).clone()),
+                        receiver,
+                    );
                 }
+                None => self.substitution().substitute_into_mut(ty),
             },
-            _ => substitute(ty),
         }
     }
 
@@ -1059,8 +1062,12 @@ pub enum Forallable {
 
 impl Forallable {
     pub fn forall(mut self, tparams: Arc<TParams>) -> Type {
-        if let Self::Function(func) = &mut self {
-            func.initialize_unresolved_imports(Some(tparams.as_ref()));
+        match &mut self {
+            Self::Function(func) => func.initialize_unresolved_imports(Some(tparams.as_ref())),
+            Self::TypeAlias(TypeAliasData::Value(alias)) => {
+                alias.is_generic.0 |= !tparams.is_empty();
+            }
+            Self::Callable(_) | Self::TypeAlias(TypeAliasData::Ref(_)) => {}
         }
         if tparams.is_empty() {
             self.as_type()
@@ -1162,7 +1169,7 @@ pub enum SuperObj {
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub struct Union {
     pub members: Vec<Type>,
-    pub display_name: IdentityIgnored<Option<(ModuleName, Name, TArgs)>>,
+    pub display_name: IdentityIgnored<Option<(ModuleName, Name)>>,
 }
 
 // Note: The fact that Literal and LiteralString are at the front is important for
@@ -3347,11 +3354,7 @@ mod tests {
         let members = vec![Type::None, Type::LiteralString(LitStyle::Implicit)];
         let named = Union {
             members: members.clone(),
-            display_name: IdentityIgnored(Some((
-                ModuleName::builtins(),
-                Name::new_static("TA"),
-                TArgs::default(),
-            ))),
+            display_name: IdentityIgnored(Some((ModuleName::builtins(), Name::new_static("TA")))),
         };
         let anonymous = Union {
             members,

@@ -61,8 +61,8 @@ pub struct TypeAlias {
     /// The expression type retains runtime alias information for value access.
     ty: Box<Type>,
     pub style: TypeAliasStyle,
-    /// The specialized arguments affect display but do not affect the alias's identity.
-    pub args: IdentityIgnored<TArgs>,
+    /// Generic aliases display their expanded union members to preserve type arguments.
+    pub is_generic: IdentityIgnored<bool>,
 }
 
 impl TypeAlias {
@@ -71,7 +71,7 @@ impl TypeAlias {
             name: Box::new(name),
             ty: Box::new(ty),
             style,
-            args: IdentityIgnored(TArgs::default()),
+            is_generic: IdentityIgnored(false),
         }
     }
 

@@ -73,6 +73,26 @@ def f(x: X[int]):
 );
 
 testcase!(
+    test_specialized_union_alias_has_no_free_type_variables,
+    r#"
+from collections.abc import Sequence
+from typing import TypeAlias, TypeVar, assert_type
+
+T = TypeVar("T")
+Inner: TypeAlias = T | int
+Outer = Sequence[Inner[T]]
+
+def f(x: Outer[str]) -> None:
+    assert_type(x, Sequence[str | int])
+
+def equivalent(x: Outer[str], expanded: Sequence[str | int]) -> None:
+    f(expanded)
+    expanded = x
+    x = expanded
+"#,
+);
+
+testcase!(
     test_type_alias_missing_quantifieds,
     r#"
 from typing import TypeVar

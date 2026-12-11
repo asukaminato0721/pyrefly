@@ -850,7 +850,6 @@ mod tests {
                     display_name: IdentityIgnored(Some((
                         ModuleName::unknown(),
                         Name::new_static("Alias"),
-                        TArgs::default(),
                     ))),
                 }))
             } else {

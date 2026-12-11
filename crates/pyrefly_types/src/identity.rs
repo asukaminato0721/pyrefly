@@ -23,7 +23,7 @@ use crate::types::Type;
 /// in equality, hashing, ordering, and type-equality comparisons.
 /// `IdentityIgnored<T>` always compares as equal, hashes as a no-op, and
 /// orders as `Equal` — making it transparent to all identity checks.
-/// Visitors still traverse contained types so substitutions preserve the auxiliary data.
+/// Type visitors do not traverse this data.
 ///
 /// This is useful for attaching auxiliary data (e.g. closure caches) to
 /// types that derive `PartialEq`, `Hash`, `Ord`, etc. without affecting
@@ -55,18 +55,14 @@ impl<T> Ord for IdentityIgnored<T> {
     }
 }
 
-impl<T: Visit<Type>> Visit<Type> for IdentityIgnored<T> {
-    const RECURSE_CONTAINS: bool = T::RECURSE_CONTAINS;
-    fn recurse<'a>(&'a self, f: &mut dyn FnMut(&'a Type)) {
-        self.0.visit(f);
-    }
+impl<T> Visit<Type> for IdentityIgnored<T> {
+    const RECURSE_CONTAINS: bool = false;
+    fn recurse<'a>(&'a self, _: &mut dyn FnMut(&'a Type)) {}
 }
 
-impl<T: VisitMut<Type>> VisitMut<Type> for IdentityIgnored<T> {
-    const RECURSE_CONTAINS: bool = T::RECURSE_CONTAINS;
-    fn recurse_mut(&mut self, f: &mut dyn FnMut(&mut Type)) {
-        self.0.visit_mut(f);
-    }
+impl<T> VisitMut<Type> for IdentityIgnored<T> {
+    const RECURSE_CONTAINS: bool = false;
+    fn recurse_mut(&mut self, _: &mut dyn FnMut(&mut Type)) {}
 }
 
 impl<T> TypeEq for IdentityIgnored<T> {

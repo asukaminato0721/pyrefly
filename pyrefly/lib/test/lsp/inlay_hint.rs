@@ -238,14 +238,15 @@ i = h()
 
 #[test]
 fn test_generic_type_alias_hints() {
-    for (code, expected) in [
+    for (code, expected_label, expected_annotation) in [
         (
             r#"
 type ls[T] = list[T] | set[T]
 def f[T](x: ls[T]):
     return x
 "#,
-            " -> ls[T]",
+            " -> list[T] | set[T]",
+            " -> list[T] | set[T]",
         ),
         (
             r#"
@@ -253,7 +254,8 @@ type ls[T] = list[T] | set[T]
 def f(x: ls[int]):
     return x
 "#,
-            " -> ls[int]",
+            " -> list[int] | set[int]",
+            " -> list[int] | set[int]",
         ),
         (
             r#"
@@ -261,7 +263,8 @@ type Pair[A, B] = tuple[A, B] | dict[A, B]
 def f[T, U](x: Pair[U, T]):
     return x
 "#,
-            " -> Pair[U, T]",
+            " -> dict[U, T] | tuple[U, T]",
+            " -> dict[U, T] | tuple[U, T]",
         ),
         (
             r#"
@@ -270,7 +273,8 @@ def f[T](x: ls[T]) -> ls[T]:
     return x
 result = f([1])
 "#,
-            ": ls[int]",
+            ": list[int] | set[int]",
+            ": list[int] | set[int]",
         ),
         (
             r#"
@@ -280,7 +284,8 @@ ls = list[T] | set[T]
 def f(x: ls[T]):
     return x
 "#,
-            " -> ls[T]",
+            " -> list[T] | set[T]",
+            " -> list[T] | set[T]",
         ),
         (
             r#"
@@ -288,7 +293,8 @@ type Variadic[*Ts] = tuple[*Ts] | list[tuple[*Ts]]
 def f[*Us](x: Variadic[*Us]):
     return x
 "#,
-            " -> Variadic[*Us]",
+            " -> list[tuple[*Us]] | tuple[*Us]",
+            " -> list[tuple[*Us]] | tuple[*Us]",
         ),
         (
             r#"
@@ -297,7 +303,8 @@ type Callback[**P, R] = Callable[P, R] | None
 def f[**P, R](x: Callback[P, R]):
     return x
 "#,
-            " -> Callback[P, R]",
+            " -> ((ParamSpec(P)) -> R) | None",
+            " -> (Callable[P, R]) | None",
         ),
         (
             r#"
@@ -305,6 +312,7 @@ type Number = int | str
 def f(x: Number):
     return x
 "#,
+            " -> Number",
             " -> Number",
         ),
     ] {
@@ -321,11 +329,67 @@ def f(x: Number):
             .iter()
             .map(|(text, _)| text.as_str())
             .collect();
-        assert_eq!(label, expected, "label for {code}");
+        assert_eq!(label, expected_label, "label for {code}");
         let edits = hint.edits.as_ref().expect("the hint is insertable");
-        assert_eq!(edits.annotation, expected, "annotation for {code}");
+        assert_eq!(
+            edits.annotation, expected_annotation,
+            "annotation for {code}"
+        );
         assert!(edits.imports.is_empty(), "imports for {code}");
+        let mut annotated = code.to_owned();
+        annotated.insert_str(usize::from(hint.position), &edits.annotation);
+        mk_multi_file_state_assert_no_errors(&[("main", &annotated)], Require::Exports);
     }
+}
+
+#[test]
+fn test_generic_union_hint_with_function_local_argument() {
+    let code = r#"
+type Choice[T] = int | str
+
+def wrapper() -> int | str:
+    class Local: ...
+    def f(value: Choice[Local]):
+        return value
+    return f(42)
+"#;
+    let files = [("main", code)];
+    let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+    let hints = state
+        .transaction()
+        .inlay_hints(&handles["main"], Default::default(), Default::default())
+        .unwrap();
+    assert_eq!(hints.len(), 1);
+    let hint = &hints[0];
+    let edits = hint
+        .edits
+        .as_ref()
+        .expect("the expanded union is insertable");
+    assert_eq!(edits.annotation, " -> int | str");
+    assert!(edits.imports.is_empty());
+    let mut annotated = code.to_owned();
+    annotated.insert_str(usize::from(hint.position), &edits.annotation);
+    mk_multi_file_state_assert_no_errors(&[("main", &annotated)], Require::Exports);
+}
+
+#[test]
+fn test_generic_union_hint_with_unspellable_expansion() {
+    let code = r#"
+type Choice[T] = list[T] | int
+
+def wrapper() -> None:
+    class Local: ...
+    def f(value: Choice[Local]):
+        return value
+"#;
+    let files = [("main", code)];
+    let (handles, state) = mk_multi_file_state_assert_no_errors(&files, Require::Exports);
+    let hints = state
+        .transaction()
+        .inlay_hints(&handles["main"], Default::default(), Default::default())
+        .unwrap();
+    assert_eq!(hints.len(), 1);
+    assert!(hints[0].edits.is_none());
 }
 
 #[test]

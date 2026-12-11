@@ -14,7 +14,6 @@ use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::tuple::Tuple;
-use pyrefly_types::types::TArgs;
 use pyrefly_types::types::Type;
 use ruff_python_ast::name::Name;
 use starlark_map::ordered_map::OrderedMap;
@@ -51,11 +50,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .collect();
         let mut union_type = self.unions(expanded_types);
         if let Type::Union(ref mut boxed_union) = union_type {
-            boxed_union.display_name = IdentityIgnored(Some((
-                ModuleName::unknown(),
-                display_name,
-                TArgs::default(),
-            )));
+            boxed_union.display_name = IdentityIgnored(Some((ModuleName::unknown(), display_name)));
         }
         union_type
     }
