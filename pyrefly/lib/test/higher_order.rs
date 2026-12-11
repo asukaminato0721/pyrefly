@@ -1417,7 +1417,24 @@ def normalize[N: int](value: N) -> N: ...
 @overload
 def normalize(value: bytes) -> bytes: ...
 def normalize(value: int | bytes) -> int | bytes: ...
-transform_all(["hello"], normalize)  # E: While checking parameter `transform`: Overload type was not compatible with solved type variables: T = str
+transform_all(["hello"], normalize)  # E: is not assignable to parameter `transform` with type `(str) -> str`
+assert_type(transform_all([1], normalize), list[int])
+    "#,
+);
+
+testcase!(
+    test_overloaded_argument_rejected_bound_does_not_report_error,
+    r#"
+from typing import Callable, assert_type, overload
+
+def transform_all[T](items: list[T], transform: Callable[[T], T]) -> list[T]: ...
+@overload
+def normalize[N: int](value: N) -> N: ...
+@overload
+def normalize(value: str) -> str: ...
+def normalize(value: int | str) -> int | str: ...
+
+assert_type(transform_all(["hello"], normalize), list[str])
 assert_type(transform_all([1], normalize), list[int])
     "#,
 );
