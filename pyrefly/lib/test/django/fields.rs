@@ -1044,3 +1044,87 @@ grandchild = GrandChild()
 grandchild.objects = GrandChild.objects  # E: Cannot set field `objects`
 "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/5907
+django_testcase!(
+    test_file_field_nullable,
+    r#"
+from typing import Any, Protocol, Self, assert_type, overload
+from django.db import models
+from django.db.models.fields.files import (
+    FieldFile,
+    FileDescriptor,
+    ImageFieldFile,
+    ImageFileDescriptor,
+)
+
+class TypedFileField(models.FileField):
+    @overload
+    def __get__(self, instance: None, owner: Any) -> FileDescriptor: ...
+    @overload
+    def __get__(self, instance: models.Model, owner: Any) -> FieldFile: ...
+    @overload
+    def __get__(self, instance: Any, owner: Any) -> Self: ...
+    def __get__(self, instance: Any, owner: Any) -> Any: ...
+
+class TypedImageField(models.ImageField):
+    @overload
+    def __get__(self, instance: None, owner: Any) -> ImageFileDescriptor: ...
+    @overload
+    def __get__(self, instance: models.Model, owner: Any) -> ImageFieldFile: ...
+    @overload
+    def __get__(self, instance: Any, owner: Any) -> Self: ...
+    def __get__(self, instance: Any, owner: Any) -> Any: ...
+
+class HasPdf(Protocol):
+    pdf: FieldFile
+
+def flag() -> bool: ...
+
+class Doc(models.Model):
+    raw_pdf = models.FileField(null=True)
+    raw_photo = models.ImageField(null=True)
+    pdf = TypedFileField(null=True)
+    annotated_pdf: TypedFileField = TypedFileField(null=True)
+    required_pdf = TypedFileField()
+    photo = TypedImageField(null=True)
+    mixed = TypedFileField(null=True) if flag() else models.CharField(max_length=10)
+    mixed_files = TypedFileField(null=True) if flag() else TypedImageField(null=True)
+
+doc = Doc()
+assert_type(doc.raw_pdf, Any)
+assert_type(doc.raw_photo, Any)
+doc.raw_pdf.path
+doc.raw_photo.path
+assert_type(Doc.raw_pdf, FileDescriptor)
+assert_type(Doc.raw_photo, ImageFileDescriptor)
+
+assert_type(doc.pdf, FieldFile)
+assert_type(doc.annotated_pdf, FieldFile)
+assert_type(doc.pdf.path, str)
+assert_type(doc.required_pdf, FieldFile)
+assert_type(doc.photo, ImageFieldFile)
+assert_type(doc.photo.width, int)
+assert_type(doc.mixed, FieldFile | str)
+assert_type(doc.mixed_files, FieldFile)
+assert_type(Doc.pdf, FileDescriptor)
+assert_type(Doc.photo, ImageFileDescriptor)
+
+doc.pdf = None
+assert_type(doc.pdf, FieldFile)
+doc.pdf = "a.pdf"
+assert_type(doc.pdf, FieldFile)
+has_pdf: HasPdf = doc
+
+class BaseDoc(models.Model):
+    attachment = TypedFileField(null=True)
+
+    class Meta:
+        abstract = True
+
+class ImageDoc(BaseDoc):
+    attachment = TypedImageField(null=True)
+
+assert_type(ImageDoc().attachment, ImageFieldFile)
+"#,
+);
