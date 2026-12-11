@@ -19,6 +19,7 @@ mod foreign_key;
 mod many_to_many;
 mod model;
 mod model_serializer;
+mod prefetch;
 mod reverse_relations;
 pub(crate) mod util;
 mod view;
