@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_derive::TypeEq;
 use ruff_python_ast::Expr;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::name::Name;
@@ -21,6 +22,8 @@ const FOREIGN_KEY: Name = Name::new_static("ForeignKey");
 const ONE_TO_ONE_FIELD: Name = Name::new_static("OneToOneField");
 const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
 const CHOICES: Name = Name::new_static("choices");
+const ABSTRACT: Name = Name::new_static("abstract");
+const DEFAULT_RELATED_NAME: Name = Name::new_static("default_related_name");
 
 /// Read explicit method-copy flags once, before class statements are consumed.
 pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
@@ -42,6 +45,26 @@ pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool
     flags
 }
 
+/// Value of `Meta.default_related_name` extracted from a class body.
+#[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
+pub(crate) enum DjangoDefaultRelatedName {
+    /// Explicitly unset (`None` or `""`), falling back to `<model>_set` / `<model>`.
+    None,
+    /// Explicitly set to a non-empty string literal.
+    Literal(String),
+    /// Non-literal expression or annotation; resolve from the `Meta` class member type.
+    Dynamic,
+}
+
+/// Django `Meta` options directly defined on a class.
+#[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
+pub(crate) struct DjangoMetaOptions {
+    /// Whether this class directly defines `abstract = True`.
+    pub(crate) is_abstract: bool,
+    /// The `default_related_name` option directly defined on this class, if any.
+    pub(crate) default_related_name: Option<DjangoDefaultRelatedName>,
+}
+
 /// Django-specific field information detected during binding phase.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DjangoFieldInfo {
@@ -53,12 +76,14 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) relation_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
+    /// Django `Meta` options (`abstract`, `default_related_name`) defined directly on this class.
+    pub(crate) meta_options: Option<Box<DjangoMetaOptions>>,
 }
 
 impl<'a> BindingsBuilder<'a> {
     /// Extract Django field information from class body field definitions.
     /// Scans all fields assigned in the class body for Django-specific patterns
-    /// (primary_key, ForeignKey, choices).
+    /// (primary_key, ForeignKey, choices, and `Meta` options).
     pub(crate) fn extract_django_fields_from_class_body(
         &self,
         field_definitions: &SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
@@ -67,7 +92,39 @@ impl<'a> BindingsBuilder<'a> {
         let mut foreign_key_like_fields = Vec::new();
         let mut relation_fields = Vec::new();
         let mut fields_with_choices = Vec::new();
+        let mut meta_is_abstract = false;
+        let mut meta_default_related_name = None;
         for (name, (definition, _range, _initialized)) in field_definitions.iter() {
+            if *name == ABSTRACT
+                && let ClassFieldDefinition::AssignedInBody { value, .. } = definition
+                && let ExprOrBinding::Expr(Expr::BooleanLiteral(bl)) = value.as_ref()
+            {
+                meta_is_abstract = bl.value;
+            }
+            if *name == DEFAULT_RELATED_NAME {
+                meta_default_related_name = match definition {
+                    ClassFieldDefinition::AssignedInBody { value, .. } => {
+                        Some(match value.as_ref() {
+                            ExprOrBinding::Expr(Expr::StringLiteral(lit)) => {
+                                if lit.value.is_empty() {
+                                    DjangoDefaultRelatedName::None
+                                } else {
+                                    DjangoDefaultRelatedName::Literal(lit.value.to_str().to_owned())
+                                }
+                            }
+                            ExprOrBinding::Expr(Expr::NoneLiteral(_)) => {
+                                DjangoDefaultRelatedName::None
+                            }
+                            _ => DjangoDefaultRelatedName::Dynamic,
+                        })
+                    }
+                    ClassFieldDefinition::DeclaredByAnnotation { .. }
+                    | ClassFieldDefinition::DefinedWithoutAssign { .. } => {
+                        Some(DjangoDefaultRelatedName::Dynamic)
+                    }
+                    _ => None,
+                };
+            }
             if let ClassFieldDefinition::AssignedInBody { value, .. } = definition
                 && let ExprOrBinding::Expr(e) = value.as_ref()
                 && let Some(call) = e.as_call_expr()
@@ -103,11 +160,18 @@ impl<'a> BindingsBuilder<'a> {
                 }
             }
         }
+        let meta_options = (meta_is_abstract || meta_default_related_name.is_some()).then(|| {
+            Box::new(DjangoMetaOptions {
+                is_abstract: meta_is_abstract,
+                default_related_name: meta_default_related_name,
+            })
+        });
         DjangoFieldInfo {
             primary_key_field,
             foreign_key_like_fields,
             relation_fields,
             fields_with_choices,
+            meta_options,
         }
     }
 }

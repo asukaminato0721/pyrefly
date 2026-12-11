@@ -41,6 +41,7 @@ use vec1::Vec1;
 use crate::alt::class::class_field::ClassField;
 use crate::alt::types::pydantic::PydanticModelKind;
 use crate::alt::types::pydantic::PydanticValidationFlags;
+use crate::binding::django::DjangoMetaOptions;
 use crate::binding::pydantic::PydanticAliasGenerator;
 use crate::error::collector::ErrorCollector;
 
@@ -132,6 +133,7 @@ pub(crate) struct ClassMetadata {
     pydantic_model_kind: Option<PydanticModelKind>,
     is_attrs_class: bool,
     django_model_metadata: Option<DjangoModelMetadata>,
+    django_meta_options: Option<Box<DjangoMetaOptions>>,
     django_rest_framework_serializer_kind: Option<DjangoRestFrameworkSerializerKind>,
     is_marshmallow_schema: bool,
     is_factory_boy_factory: bool,
@@ -220,6 +222,7 @@ static RECURSIVE_CLASS_METADATA: ClassMetadata = ClassMetadata {
     pydantic_model_kind: None,
     is_attrs_class: false,
     django_model_metadata: None,
+    django_meta_options: None,
     is_marshmallow_schema: false,
     is_factory_boy_factory: false,
     django_rest_framework_serializer_kind: None,
@@ -252,6 +255,7 @@ impl ClassMetadata {
         pydantic_model_kind: Option<PydanticModelKind>,
         is_attrs_class: bool,
         django_model_metadata: Option<DjangoModelMetadata>,
+        django_meta_options: Option<Box<DjangoMetaOptions>>,
         django_rest_framework_serializer_kind: Option<DjangoRestFrameworkSerializerKind>,
         is_marshmallow_schema: bool,
         is_factory_boy_factory: bool,
@@ -282,6 +286,7 @@ impl ClassMetadata {
             pydantic_model_kind,
             is_attrs_class,
             django_model_metadata,
+            django_meta_options,
             django_rest_framework_serializer_kind,
             is_marshmallow_schema,
             is_factory_boy_factory,
@@ -478,6 +483,10 @@ impl ClassMetadata {
 
     pub(crate) fn django_model_metadata(&self) -> Option<&DjangoModelMetadata> {
         self.django_model_metadata.as_ref()
+    }
+
+    pub(crate) fn django_meta_options(&self) -> Option<&DjangoMetaOptions> {
+        self.django_meta_options.as_deref()
     }
 }
 
