@@ -658,6 +658,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             pydantic_model_kind,
             is_attrs_class,
             django_model_metadata,
+            django_field_info.meta_options.clone(),
             django_rest_framework_serializer_kind,
             is_marshmallow_schema,
             is_factory_boy_factory,
