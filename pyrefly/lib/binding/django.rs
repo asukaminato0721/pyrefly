@@ -21,6 +21,7 @@ const FOREIGN_KEY: Name = Name::new_static("ForeignKey");
 const ONE_TO_ONE_FIELD: Name = Name::new_static("OneToOneField");
 const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
 const CHOICES: Name = Name::new_static("choices");
+const NAME: Name = Name::new_static("name");
 
 /// Read explicit method-copy flags once, before class statements are consumed.
 pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
@@ -51,7 +52,8 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) foreign_key_like_fields: Vec<Name>,
     /// Names of fields that may create reverse relationships.
     pub(crate) relation_fields: Vec<Name>,
-    /// Names of fields with choices=...
+    /// Django field names (from `name=` when set, otherwise the attribute name)
+    /// for fields with `choices=...`, used to synthesize `get_<name>_display()`.
     pub(crate) fields_with_choices: Vec<Name>,
 }
 
@@ -85,6 +87,8 @@ impl<'a> BindingsBuilder<'a> {
                     }
                 }
 
+                let mut has_choices = false;
+                let mut explicit_name = None;
                 for keyword in &call.arguments.keywords {
                     let Some(arg_name) = &keyword.arg else {
                         continue;
@@ -98,7 +102,33 @@ impl<'a> BindingsBuilder<'a> {
                             primary_key_field = Some(name.clone());
                         }
                     } else if *arg_name == CHOICES {
-                        fields_with_choices.push(name.clone());
+                        if !matches!(keyword.value, Expr::NoneLiteral(_)) {
+                            has_choices = true;
+                        }
+                    } else if *arg_name == NAME {
+                        explicit_name = Some(&keyword.value);
+                    }
+                }
+
+                if has_choices {
+                    // Django's Field.set_attributes_from_name sets `self.name = self.name or name`,
+                    // and contribute_to_class names the display method `get_<self.name>_display`.
+                    let display_field_name = match explicit_name {
+                        None | Some(Expr::NoneLiteral(_)) => Some(name.clone()),
+                        Some(Expr::StringLiteral(s)) => {
+                            let s = s.value.to_str();
+                            if s.is_empty() {
+                                Some(name.clone())
+                            } else {
+                                Some(Name::new(s))
+                            }
+                        }
+                        // Dynamic `name=` cannot be resolved statically; avoid synthesizing
+                        // under the attribute name, which would not match Django.
+                        Some(_) => None,
+                    };
+                    if let Some(display_field_name) = display_field_name {
+                        fields_with_choices.push(display_field_name);
                     }
                 }
             }

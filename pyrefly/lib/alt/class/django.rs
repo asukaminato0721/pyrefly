@@ -1966,10 +1966,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Same caching strategy as FK fields above.
         for field_name in &django_metadata.fields_with_choices {
             let method_name = Name::new(format!("get_{}_display", field_name));
-            fields.insert(
-                method_name.clone(),
-                self.get_display_method(cls, &method_name),
-            );
+            if is_python_identifier(method_name.as_str()) {
+                fields.insert(
+                    method_name.clone(),
+                    self.get_display_method(cls, &method_name),
+                );
+            }
         }
 
         if let Some(reverse_fields) = self.django_reverse_relations(cls) {
