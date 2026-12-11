@@ -893,7 +893,7 @@ class TD2(TypedDict):
 x1: tuple[TD1] | tuple[TD2, ...] = ({"x": 0},)
 x2: tuple[TD1] | tuple[TD2, ...] = ({"y": "a"}, {"y": "b"})
 x3: tuple[TD1] | tuple[TD2] = ({"y": "a"},)
-x4: tuple[TD1] | tuple[TD2, ...] = ({"x": 0}, {"y": "a"})  # E: `tuple[TD1, TD2]` is not assignable to `tuple[TD1] | tuple[TD2, ...]`
+x4: tuple[TD1] | tuple[TD2, ...] = ({"x": 0}, {"y": "a"})  # E: Missing required key `y` for TypedDict `TD2`  # E: Key `x` is not defined in TypedDict `TD2`
     "#,
 );
 
@@ -959,6 +959,22 @@ def h() -> None:
     x: tuple[list[int], Literal[0]] | tuple[list[str], Literal[1]] = xs, 1
     xs.append("s")
     assert_type(xs, list[str])
+"#,
+);
+
+testcase!(
+    test_container_union_lambda_diagnostics,
+    r#"
+from collections.abc import Callable, Iterator
+
+l: list[Callable[[int], int]] | list[Callable[[str], str]] = [lambda v: v.upper()]
+s: set[Callable[[int], int]] | set[Callable[[str], str]] = {lambda v: v.upper()}
+d: dict[str, Callable[[int], int]] | dict[str, Callable[[str], str]] = {"x": lambda v: v.upper()}
+lc: list[Callable[[int], int]] | list[Callable[[str], str]] = [lambda v: v.upper() for _ in range(1)]
+sc: set[Callable[[int], int]] | set[Callable[[str], str]] = {lambda v: v.upper() for _ in range(1)}
+dc: dict[str, Callable[[int], int]] | dict[str, Callable[[str], str]] = {"x": lambda v: v.upper() for _ in range(1)}
+g: Iterator[Callable[[int], int]] | Iterator[Callable[[str], str]] = (lambda v: v.upper() for _ in range(1))
+bad: list[Callable[[int], int]] | list[Callable[[str], str]] = [lambda v: v.missing()]  # E: has no attribute `missing`
 "#,
 );
 

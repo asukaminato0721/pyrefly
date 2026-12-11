@@ -41,26 +41,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
 
         let successful_projections = RefCell::new(Vec::new());
-        let projected = self.infer_with_decomposed_hint(Some(hint), decompose, |marker, _| {
-            let Some(marker) = marker else {
-                return self.stdlib.object().clone().to_type();
-            };
-            let branch_errors = self.error_collector();
-            match project(&marker, &branch_errors) {
-                Some((ty, traces)) if !branch_errors.has_hard() => {
-                    successful_projections
-                        .borrow_mut()
-                        .push((ty.clone(), branch_errors, traces));
-                    ty
+        let projected =
+            self.infer_with_decomposed_hint(Some(hint), errors, decompose, |marker, _, errors| {
+                let Some(marker) = marker else {
+                    return self.stdlib.object().clone().to_type();
+                };
+                match project(&marker, errors) {
+                    Some((ty, traces)) if !errors.has_hard() => {
+                        successful_projections
+                            .borrow_mut()
+                            .push((ty.clone(), traces));
+                        ty
+                    }
+                    Some(_) | None => self.stdlib.object().clone().to_type(),
                 }
-                Some(_) | None => self.stdlib.object().clone().to_type(),
-            }
-        });
-        let (_, branch_errors, traces) = successful_projections
+            });
+        let (_, traces) = successful_projections
             .into_inner()
             .into_iter()
-            .find(|(ty, _, _)| ty == &projected)?;
-        errors.extend(branch_errors);
+            .find(|(ty, _)| ty == &projected)?;
         for (range, ty) in traces {
             self.record_type_trace(range, &ty);
         }

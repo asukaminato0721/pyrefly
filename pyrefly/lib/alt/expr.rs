@@ -140,7 +140,6 @@ use crate::error::context::ErrorContext;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::solver::solver::CallContext;
-use crate::solver::solver::SubsetError;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TypeOrExpr<'a> {
@@ -1487,15 +1486,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     |callable| callable,
                 )
             }
-            Expr::Tuple(x) => self.tuple_infer(x, hint, errors),
+            Expr::Tuple(x) => self.infer_with_decomposed_hint(
+                hint,
+                errors,
+                |hint| matches!(hint, Type::Tuple(_)).then(|| hint.clone()),
+                |tuple_hint, hint, errors| {
+                    let hint = HintRef::with_ty_opt(hint, tuple_hint.as_ref()).or(hint);
+                    self.tuple_infer(x, hint, errors)
+                },
+            ),
             Expr::List(x) => {
                 if let Some(projected) = self.project_shape_list_literal(x, hint, errors) {
                     projected
                 } else {
                     self.infer_with_decomposed_hint(
                         hint,
+                        errors,
                         |hint| self.decompose_list(hint),
-                        |elt_hint, hint| {
+                        |elt_hint, hint, errors| {
                             self.list_literal_infer(x, elt_hint, hint, errors, iteration_element)
                         },
                     )
@@ -1506,8 +1514,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Expr::Set(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_set(hint),
-                |elem_hint, hint| {
+                |elem_hint, hint, errors| {
                     if x.is_empty() {
                         let elem_ty = elem_hint.unwrap_or_else(|| {
                             self.solver()
@@ -1530,8 +1539,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             Expr::ListComp(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_list(hint),
-                |elem_hint, hint| {
+                |elem_hint, hint, errors| {
                     self.ifs_infer(&x.generators, errors);
                     let elem_tys = self.elts_infer(
                         slice::from_ref(&x.elt),
@@ -1546,8 +1556,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             Expr::SetComp(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_set(hint),
-                |elem_hint, hint| {
+                |elem_hint, hint, errors| {
                     self.ifs_infer(&x.generators, errors);
                     let elem_tys = self.elts_infer(
                         slice::from_ref(&x.elt),
@@ -1562,8 +1573,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             Expr::DictComp(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_dict(hint),
-                |decomposed_hints, hint| {
+                |decomposed_hints, hint, errors| {
                     let (key_hint_ty, value_hint_ty) = decomposed_hints.unwrap_or_default();
                     let key_hint = key_hint_ty.as_ref().and_then(|key_hint| {
                         hint.as_ref()
@@ -1619,8 +1631,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ),
             Expr::Generator(x) => self.infer_with_decomposed_hint(
                 hint,
+                errors,
                 |hint| self.decompose_generator(hint).map(|(y, _, _)| y),
-                |yield_hint, hint| {
+                |yield_hint, hint, errors| {
                     self.ifs_infer(&x.generators, errors);
                     let yield_hint = HintRef::with_ty_opt(hint, yield_hint.as_ref());
                     let yield_ty = if x.elt.is_starred_expr() {
@@ -2233,35 +2246,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     fn tuple_infer(&self, x: &ExprTuple, hint: Option<HintRef>, errors: &ErrorCollector) -> Type {
-        // Try each tuple separately to preserve the relationship between its element types.
-        if let Some(hint) = hint.filter(|hint| (2..=MAX_HINT_WIDTH).contains(&hint.types().len())) {
-            for (tuple_hint, vars) in self.solver().partial_sort_by_vars(hint.types()) {
-                if !matches!(tuple_hint, Type::Tuple(_)) {
-                    continue;
-                }
-                let attempt_errors = self.error_collector();
-                let mut inferred = None;
-                let matched = self.solver().with_snapshot(&vars, || {
-                    // Soft hints prevent incompatible elements from being coerced into a match.
-                    let ty = self.tuple_infer(x, Some(HintRef::soft(tuple_hint)), &attempt_errors);
-                    if attempt_errors.has_hard() {
-                        return Err(SubsetError::Other);
-                    }
-                    // Matching can also pin variables from the inferred expression.
-                    let snapshot = self.solver().snapshot_reachable_vars(&[&ty]);
-                    if let Err(error) = self.is_subset_eq_with_reason(&ty, tuple_hint) {
-                        self.solver().restore_vars(snapshot);
-                        return Err(error);
-                    }
-                    inferred = Some(ty);
-                    Ok(())
-                });
-                if matched.is_ok() {
-                    errors.extend(attempt_errors);
-                    return inferred.expect("A successful tuple match has an inferred type");
-                }
-            }
-        }
         let owner = Owner::new();
         let (hint_ts, default_hint) = if let Some(hint) = &hint {
             let (tuples, nontuples) = self.split_tuple_hint(*hint);
@@ -2647,6 +2631,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Type {
         self.infer_with_decomposed_hint(
             hint,
+            errors,
             |hint| {
                 // A partial union member carries no structural information for dict decomposition.
                 // The lone-bare-partial case is handled later when deciding whether to form an
@@ -2656,7 +2641,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 self.decompose_dict(hint)
             },
-            |decomposed_hints, hint| {
+            |decomposed_hints, hint, errors| {
                 let (key_hint, value_hint) = decomposed_hints.unwrap_or_default();
                 self.dict_items_infer_inner(
                     range,

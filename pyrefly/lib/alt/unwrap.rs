@@ -564,10 +564,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn infer_with_decomposed_hint<D>(
         &self,
         hint: Option<HintRef<'_, '_>>,
+        errors: &ErrorCollector,
         decompose: impl Fn(&Type) -> Option<D>,
-        // The inputs to `infer` are the result of decomposing the hint, plus the original hint.
-        // The latter is passed in because we swap in a fresh error collector.
-        infer: impl Fn(Option<D>, Option<HintRef>) -> Type,
+        // Each attempt receives its decomposed hint and separate hint and expression errors.
+        infer: impl Fn(Option<D>, Option<HintRef>, &ErrorCollector) -> Type,
     ) -> Type {
         if let Some(hint) = hint {
             let raw_hints = hint.types();
@@ -580,69 +580,65 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     if branch_hint.is_scalar() {
                         continue;
                     }
-                    if vs.is_empty() {
-                        // No placeholder vars to pin, so inference has no solver state to
-                        // roll back. Infer directly and collect this hint's errors against
-                        // a fresh collector; they are speculative until we commit to it.
-                        let Some(d) = decompose(branch_hint) else {
-                            continue;
-                        };
-                        let error_collectors = hint.errors().map(|e| (e, self.error_collector()));
-                        let ret = infer(
-                            Some(d),
-                            Some(HintRef(
-                                hint.types(),
-                                error_collectors
-                                    .as_ref()
-                                    .map(|(_, branch_errors)| branch_errors),
-                            )),
-                        );
-                        if !self.is_subset_eq(&ret, branch_hint) {
-                            continue;
-                        }
-                        match error_collectors {
-                            // This hint matches but produces hard errors. Remember the first
-                            // such hint as a fallback and keep looking for a clean match.
-                            Some((errors, branch_errors)) if branch_errors.has_hard() => {
-                                if ret_with_errors.is_none() {
-                                    ret_with_errors = Some((ret, errors, branch_errors));
-                                }
-                            }
-                            // Matched with at most soft errors: commit, propagating them.
-                            Some((errors, branch_errors)) => {
-                                errors.extend(branch_errors);
-                                return ret;
-                            }
-                            None => return ret,
-                        }
+                    let decomposed = if vs.is_empty() {
+                        decompose(branch_hint)
                     } else {
-                        let Some(d) = self.decompose_one_hint(branch_hint, &decompose) else {
-                            continue;
-                        };
-                        // Pinning vars mutates solver state, so infer under a snapshot that
-                        // rolls back when the inferred type doesn't match the hint. Emitting
-                        // errors from possibly-partial var answers is unsafe, so pass none.
-                        let mut ret = None;
-                        let matched = self.solver().with_snapshot(&vs, || {
-                            let ty = infer(Some(d), Some(HintRef(hint.types(), None)));
-                            let result = self.is_subset_eq_with_reason(&ty, branch_hint);
-                            ret = Some(ty);
-                            result
-                        });
-                        if matched.is_ok() {
-                            return ret.unwrap();
+                        self.decompose_one_hint(branch_hint, &decompose)
+                    };
+                    let Some(decomposed) = decomposed else {
+                        continue;
+                    };
+                    let expression_errors = self.error_collector();
+                    // Hint errors from possibly-partial variable answers are unsafe to emit.
+                    let hint_errors = hint
+                        .errors()
+                        .filter(|_| vs.is_empty())
+                        .map(|_| self.error_collector());
+                    let mut ret = None;
+                    let matched = self.solver().with_snapshot(&vs, || {
+                        let ty = infer(
+                            Some(decomposed),
+                            Some(HintRef(hint.types(), hint_errors.as_ref())),
+                            &expression_errors,
+                        );
+                        // Matching can pin variables from the inferred expression as well as the hint.
+                        let snapshot = self.solver().snapshot_reachable_vars(&[&ty]);
+                        let result = self.is_subset_eq_with_reason(&ty, branch_hint);
+                        if result.is_err() {
+                            self.solver().restore_vars(snapshot);
                         }
+                        ret = Some(ty);
+                        result
+                    });
+                    if !matched.is_ok() {
+                        continue;
                     }
+                    let ret = ret.expect("A successful hint match has an inferred type");
+                    if expression_errors.has_hard()
+                        || hint_errors.as_ref().is_some_and(|errors| errors.has_hard())
+                    {
+                        // Keep the first matching branch with hard errors while seeking a clean match.
+                        if ret_with_errors.is_none() {
+                            ret_with_errors = Some((ret, expression_errors, hint_errors));
+                        }
+                        continue;
+                    }
+                    errors.extend(expression_errors);
+                    if let (Some(errors), Some(hint_errors)) = (hint.errors(), hint_errors) {
+                        errors.extend(hint_errors);
+                    }
+                    return ret;
                 }
-                // If we didn't find a completely successful result, take the first hint that
-                // matched but produced hard errors.
-                if let Some((ret, errors, branch_errors)) = ret_with_errors {
-                    errors.extend(branch_errors);
+                if let Some((ret, expression_errors, hint_errors)) = ret_with_errors {
+                    errors.extend(expression_errors);
+                    if let (Some(errors), Some(hint_errors)) = (hint.errors(), hint_errors) {
+                        errors.extend(hint_errors);
+                    }
                     return ret;
                 }
             }
         }
-        infer(None, hint)
+        infer(None, hint, errors)
     }
 
     /// Flatten the hint candidates produced by `HintRef::split`, additionally looking through type
