@@ -183,6 +183,7 @@ known_classes! {
     DjangoAutoField => ("django.db.models.fields", "AutoField"),
     DjangoCharField => ("django.db.models.fields", "CharField"),
     DjangoField => ("django.db.models.fields", "Field"),
+    DjangoFileField => ("django.db.models.fields.files", "FileField"),
     DjangoBaseExpression => ("django.db.models.expressions", "BaseExpression"),
     DjangoFunc => ("django.db.models.expressions", "Func"),
     DjangoCase => ("django.db.models.expressions", "Case"),

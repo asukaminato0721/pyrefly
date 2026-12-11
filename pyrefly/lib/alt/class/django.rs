@@ -952,6 +952,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 _ => None,
             },
             Type::Union(union) => {
+                // Leave unions containing other descriptors (such as `FileField`) to
+                // `DescriptorRead`, which applies `__get__` to every descriptor member.
+                if union.members.iter().any(|member| {
+                    matches!(member, Type::ClassType(cls)
+                        if !matches!(
+                            cls.django_specialization(),
+                            Some(DjangoSpecialization::Field { .. })
+                        ) && self.get_instance_special_method(cls, &dunder::GET).is_some())
+                }) {
+                    return None;
+                }
                 let (index, (get_type, set_type)) =
                     union
                         .members
@@ -1054,6 +1065,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Option<(Type, Type)> {
         if !(self.get_metadata_for_class(class).is_django_model()
             && self.inherits_from_django_field(field))
+        {
+            return None;
+        }
+        // `FileField` descriptors always wrap stored values (including `NULL`) in
+        // `FieldFile` (or a subclass like `ImageFieldFile`), so `null=True` never yields
+        // `None` on read and `Field._pyi_private_get_type` must not override `__get__`.
+        if field.is(KnownClass::DjangoFileField)
+            || self
+                .get_mro_for_class(field)
+                .ancestors_no_object()
+                .iter()
+                .any(|ancestor| ancestor.is(KnownClass::DjangoFileField))
         {
             return None;
         }
