@@ -4155,6 +4155,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(DjangoCall::FromQueryset) => {
                 self.apply_django_from_queryset_call(result, &args, &kws, errors)
             }
+            Some(
+                call @ (DjangoCall::ModelInit
+                | DjangoCall::ModelCreate { .. }
+                | DjangoCall::ModelUpdate
+                | DjangoCall::ModelGetOrCreate
+                | DjangoCall::ModelUpdateOrCreate),
+            ) => {
+                self.check_django_model_keyword_call(
+                    call,
+                    &callee.ty,
+                    &callee.expr.arguments,
+                    &kws,
+                    errors,
+                );
+                result
+            }
             Some(DjangoCall::Annotate | DjangoCall::Aggregate | DjangoCall::AsManager) | None => {
                 result
             }

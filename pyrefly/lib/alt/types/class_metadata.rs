@@ -757,6 +757,10 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) foreign_key_like_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
+    /// Whether `class Meta` sets `abstract = True`.
+    pub(crate) is_abstract: bool,
+    /// Whether `class Meta` sets `proxy = True`.
+    pub(crate) is_proxy: bool,
 }
 
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq, Default)]

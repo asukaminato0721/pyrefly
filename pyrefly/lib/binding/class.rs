@@ -85,6 +85,7 @@ use crate::binding::binding::MethodSelfKind;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::CurrentIdx;
 use crate::binding::bindings::InitializedInClass;
+use crate::binding::django::collect_django_meta_flags;
 use crate::binding::django::collect_django_queryset_only;
 use crate::binding::expr::Evaluation;
 use crate::binding::expr::StaticUsage;
@@ -504,6 +505,7 @@ impl<'a> BindingsBuilder<'a> {
             legacy_tparams,
         );
         let django_queryset_only = collect_django_queryset_only(&body);
+        let (django_is_abstract, django_is_proxy) = collect_django_meta_flags(&body);
         self.init_static_scope(&body, false);
         self.stmts(
             body,
@@ -554,7 +556,11 @@ impl<'a> BindingsBuilder<'a> {
             },
         );
 
-        let django_field_info = self.extract_django_fields_from_class_body(&field_definitions);
+        let django_field_info = self.extract_django_fields_from_class_body(
+            &field_definitions,
+            django_is_abstract,
+            django_is_proxy,
+        );
         let mut fields = SmallMap::with_capacity(field_definitions.len());
         let mut django_relation_fields = Vec::new();
 

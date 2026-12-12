@@ -7,6 +7,7 @@
 
 use std::iter;
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::is_python_identifier;
@@ -32,13 +33,19 @@ use pyrefly_types::types::AnyStyle;
 use pyrefly_types::types::Overload;
 use pyrefly_types::types::OverloadType;
 use pyrefly_types::types::Type;
+use pyrefly_util::suggest::Candidate;
+use pyrefly_util::suggest::best_suggestion;
 use pyrefly_util::visit::VisitMut;
+use ruff_python_ast::Arguments;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprCall;
+use ruff_python_ast::ExprDict;
 use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::name::Name;
+use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use starlark_map::small_map::SmallMap;
+use starlark_map::small_set::SmallSet;
 use vec1::vec1;
 
 use crate::alt::answers::LookupAnswer;
@@ -53,10 +60,13 @@ use crate::alt::types::class_metadata::ClassSynthesizedField;
 use crate::alt::types::class_metadata::ClassSynthesizedFields;
 use crate::alt::types::class_metadata::DjangoReverseRelationIndex;
 use crate::alt::types::instance::Instance;
+use crate::alt::unwrap::HintRef;
 use crate::binding::binding::BindingDjangoRelations;
 use crate::binding::binding::ClassFieldDefinition;
 use crate::binding::binding::ExprOrBinding;
 use crate::error::collector::ErrorCollector;
+use crate::error::context::TypeCheckContext;
+use crate::error::context::TypeCheckKind;
 
 /// Django stubs use this attribute to specify the Python type that a field should infer to
 const DJANGO_PRIVATE_GET_TYPE: Name = Name::new_static("_pyi_private_get_type");
@@ -92,15 +102,35 @@ const VALUES: Name = Name::new_static("values");
 const ID: Name = Name::new_static("id");
 const PK: Name = Name::new_static("pk");
 const AUTO_FIELD: Name = Name::new_static("AutoField");
+const AUTO_FIELD_MIXIN: Name = Name::new_static("AutoFieldMixin");
 const NULL: Name = Name::new_static("null");
 const BLANK: Name = Name::new_static("blank");
 const MODEL: Name = Name::new_static("Model");
-const ANNOTATE: Name = Name::new_static("annotate");
-const AGGREGATE: Name = Name::new_static("aggregate");
 const MANYRELATEDMANAGER: Name = Name::new_static("ManyRelatedManager");
 const SYMMETRICAL: Name = Name::new_static("symmetrical");
-const AS_MANAGER: Name = Name::new_static("as_manager");
 const FROM_QUERYSET: Name = Name::new_static("from_queryset");
+const THROUGH_DEFAULTS: Name = Name::new_static("through_defaults");
+const GENERIC_FOREIGN_KEY: Name = Name::new_static("GenericForeignKey");
+const GENERIC_RELATION: Name = Name::new_static("GenericRelation");
+
+/// Find an argument expression by keyword name or positional index (unless preceded by `*args`).
+fn find_expr_arg<'a>(arguments: &'a Arguments, position: usize, name: &str) -> Option<&'a Expr> {
+    if let Some(kw) = arguments
+        .keywords
+        .iter()
+        .find(|kw| kw.arg.as_ref().is_some_and(|arg| arg.as_str() == name))
+    {
+        return Some(&kw.value);
+    }
+    let arg = arguments.args.get(position)?;
+    if arguments.args[..=position]
+        .iter()
+        .any(Expr::is_starred_expr)
+    {
+        return None;
+    }
+    Some(arg)
+}
 
 /// Find a keyword argument by name and return its value expression.
 fn find_keyword<'a>(call_expr: &'a ExprCall, name: &Name) -> Option<&'a Expr> {
@@ -149,7 +179,7 @@ enum SqlNullRule {
     Default,
 }
 
-/// A call whose result type the Django hooks specialize.
+/// A call whose result type or arguments the Django hooks specialize or validate.
 #[derive(Clone, Copy)]
 pub(crate) enum DjangoCall {
     Annotate,
@@ -158,6 +188,19 @@ pub(crate) enum DjangoCall {
     FromQueryset,
     GetUserModel,
     Expression(ExpressionTypeRule),
+    ModelInit,
+    ModelCreate { allow_through_defaults: bool },
+    ModelUpdate,
+    ModelGetOrCreate,
+    ModelUpdateOrCreate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DjangoFieldWriteKind {
+    /// `Model(...)`, `create()`, `acreate()`, `defaults=`, `create_defaults=`
+    Init,
+    /// `update()`, `aupdate()`
+    Update,
 }
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
@@ -217,14 +260,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         let cls = symbol.cls.as_ref()?;
         if cls.is(KnownClass::DjangoQuerySet) || cls.is(KnownClass::DjangoManager) {
-            if symbol.name == ANNOTATE {
-                Some(DjangoCall::Annotate)
-            } else if symbol.name == AGGREGATE {
-                Some(DjangoCall::Aggregate)
-            } else if symbol.name == AS_MANAGER && cls.is(KnownClass::DjangoQuerySet) {
-                Some(DjangoCall::AsManager)
-            } else {
-                None
+            match symbol.name.as_str() {
+                "annotate" => Some(DjangoCall::Annotate),
+                "aggregate" => Some(DjangoCall::Aggregate),
+                "as_manager" if cls.is(KnownClass::DjangoQuerySet) => Some(DjangoCall::AsManager),
+                "create" | "acreate" => Some(DjangoCall::ModelCreate {
+                    allow_through_defaults: false,
+                }),
+                "update" | "aupdate" => Some(DjangoCall::ModelUpdate),
+                "get_or_create" | "aget_or_create" => Some(DjangoCall::ModelGetOrCreate),
+                "update_or_create" | "aupdate_or_create" => Some(DjangoCall::ModelUpdateOrCreate),
+                _ => None,
+            }
+        } else if cls.is(KnownClass::DjangoManyRelatedManager) {
+            match symbol.name.as_str() {
+                "create" | "acreate" => Some(DjangoCall::ModelCreate {
+                    allow_through_defaults: true,
+                }),
+                "get_or_create" | "aget_or_create" => Some(DjangoCall::ModelGetOrCreate),
+                "update_or_create" | "aupdate_or_create" => Some(DjangoCall::ModelUpdateOrCreate),
+                _ => None,
             }
         } else if cls.is(KnownClass::DjangoBaseManager) && symbol.name == FROM_QUERYSET {
             Some(DjangoCall::FromQueryset)
@@ -241,11 +296,591 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         {
             return Some(call);
         }
-        let (_, Type::ClassType(cls)) = self.unwrap_class_object_silently(callee)? else {
+        let (_, inner) = self.unwrap_class_object_silently(callee)?;
+        let (Type::ClassType(cls) | Type::SelfType(cls)) = inner else {
             return None;
         };
-        let (rule, _) = self.django_expression_rule(cls.class_object())?;
-        Some(DjangoCall::Expression(rule))
+        if let Some((rule, _)) = self.django_expression_rule(cls.class_object()) {
+            return Some(DjangoCall::Expression(rule));
+        }
+        if self.is_django_model_default_init(cls.class_object()) {
+            return Some(DjangoCall::ModelInit);
+        }
+        None
+    }
+
+    /// Whether `cls` is a `Model` subclass that inherits `Model.__init__` and `object.__new__`
+    /// rather than defining a custom constructor.
+    fn is_django_model_default_init(&self, cls: &Class) -> bool {
+        if cls.module_name() == ModuleName::builtins() || cls.is(KnownClass::DjangoModel) {
+            return false;
+        }
+        if !self.get_metadata_for_class(cls).is_django_model() {
+            return false;
+        }
+        self.get_class_member_with_defining_class(cls, &dunder::INIT)
+            .is_some_and(|m| m.defining_class.is(KnownClass::DjangoModel))
+            && self
+                .get_class_member_with_defining_class(cls, &dunder::NEW)
+                .is_none_or(|m| {
+                    m.defining_class.is(KnownClass::Object)
+                        || m.defining_class.is(KnownClass::DjangoModel)
+                })
+    }
+
+    /// Extract the target concrete `Model` class from a manager or queryset receiver.
+    fn django_model_from_receiver(&self, callee: &Type) -> Option<Class> {
+        let Type::BoundMethod(method) = callee else {
+            return None;
+        };
+        let (Type::ClassType(receiver) | Type::SelfType(receiver)) = &method.obj else {
+            return None;
+        };
+        let base = match receiver.effective_base() {
+            Some(base)
+                if base.is(KnownClass::DjangoQuerySet)
+                    || base.is(KnownClass::DjangoManager)
+                    || base.is(KnownClass::DjangoBaseManager) =>
+            {
+                base.clone()
+            }
+            _ => self
+                .django_known_base(receiver, KnownClass::DjangoQuerySet)
+                .or_else(|| self.django_known_base(receiver, KnownClass::DjangoBaseManager))?,
+        };
+        let model_ty = base.targs().as_slice().first()?;
+        let (Type::ClassType(model) | Type::SelfType(model)) = model_ty else {
+            return None;
+        };
+        let model = model.class_object();
+        if model.is(KnownClass::DjangoModel)
+            || !self.get_metadata_for_class(model).is_django_model()
+        {
+            return None;
+        }
+        Some(*model)
+    }
+
+    /// Validate keyword arguments and literal `defaults` dicts against a Django model's fields.
+    pub(crate) fn check_django_model_keyword_call(
+        &self,
+        call: DjangoCall,
+        callee: &Type,
+        arguments: &Arguments,
+        kws: &[CallKeyword],
+        errors: &ErrorCollector,
+    ) {
+        let model = match call {
+            DjangoCall::ModelInit => {
+                let Some((_, Type::ClassType(cls) | Type::SelfType(cls))) =
+                    self.unwrap_class_object_silently(callee)
+                else {
+                    return;
+                };
+                *cls.class_object()
+            }
+            DjangoCall::ModelCreate { .. }
+            | DjangoCall::ModelUpdate
+            | DjangoCall::ModelGetOrCreate
+            | DjangoCall::ModelUpdateOrCreate => {
+                let Some(model) = self.django_model_from_receiver(callee) else {
+                    return;
+                };
+                model
+            }
+            _ => return,
+        };
+
+        // Calls that instantiate the model delegate to `Model.__init__`, so skip validation when
+        // the model defines a custom constructor that may accept extra keywords.
+        let uses_model_init = !matches!(call, DjangoCall::ModelUpdate);
+        if uses_model_init && !self.is_django_model_default_init(&model) {
+            return;
+        }
+
+        match call {
+            DjangoCall::ModelInit | DjangoCall::ModelCreate { .. } | DjangoCall::ModelUpdate => {
+                let kind = if matches!(call, DjangoCall::ModelUpdate) {
+                    DjangoFieldWriteKind::Update
+                } else {
+                    DjangoFieldWriteKind::Init
+                };
+                let allow_through_defaults = matches!(
+                    call,
+                    DjangoCall::ModelCreate {
+                        allow_through_defaults: true
+                    }
+                );
+                self.check_django_model_keywords(
+                    &model,
+                    arguments,
+                    kws,
+                    kind,
+                    allow_through_defaults,
+                    errors,
+                );
+            }
+            DjangoCall::ModelGetOrCreate | DjangoCall::ModelUpdateOrCreate => {
+                if let Some(Expr::Dict(dict_expr)) = find_expr_arg(arguments, 0, "defaults") {
+                    self.check_django_defaults_dict(&model, dict_expr, errors);
+                }
+                if matches!(call, DjangoCall::ModelUpdateOrCreate)
+                    && let Some(Expr::Dict(dict_expr)) =
+                        find_expr_arg(arguments, 1, "create_defaults")
+                {
+                    self.check_django_defaults_dict(&model, dict_expr, errors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_django_model_keywords(
+        &self,
+        model: &Class,
+        arguments: &Arguments,
+        kws: &[CallKeyword],
+        kind: DjangoFieldWriteKind,
+        allow_through_defaults: bool,
+        errors: &ErrorCollector,
+    ) {
+        let has_base_any = self.get_metadata_for_class(model).has_base_any();
+        for (ast_kw, typed_kw) in arguments.keywords.iter().zip(kws) {
+            let Some(field_identifier) = ast_kw.arg.as_ref() else {
+                // Arguments unpacked through `**kwargs` of unknown keys stay unchecked.
+                continue;
+            };
+            let field_name = &field_identifier.id;
+            if allow_through_defaults && *field_name == THROUGH_DEFAULTS {
+                continue;
+            }
+            match self.django_model_field_setter_type(model, field_name, kind) {
+                Some(expected_ty) => {
+                    let got_ty = typed_kw.value.infer(self, errors);
+                    self.check_django_field_value(
+                        field_name,
+                        &got_ty,
+                        &ast_kw.value,
+                        &expected_ty,
+                        kind,
+                        false,
+                        errors,
+                    );
+                }
+                None if !has_base_any => {
+                    self.emit_unexpected_django_field(
+                        model,
+                        field_name,
+                        field_identifier.range(),
+                        kind,
+                        false,
+                        errors,
+                    );
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn check_django_defaults_dict(
+        &self,
+        model: &Class,
+        dict_expr: &ExprDict,
+        errors: &ErrorCollector,
+    ) {
+        let has_base_any = self.get_metadata_for_class(model).has_base_any();
+        // `CallWithTypes` already inferred the dict literal with `errors`, so infer item values
+        // with a swallower to avoid duplicating diagnostics inside value expressions.
+        let swallower = self.error_swallower();
+        for item in &dict_expr.items {
+            let Some(key_expr) = &item.key else {
+                continue;
+            };
+            let Some(key_lit) = key_expr.as_string_literal_expr() else {
+                continue;
+            };
+            let field_name = Name::new(key_lit.value.to_str());
+            match self.django_model_field_setter_type(
+                model,
+                &field_name,
+                DjangoFieldWriteKind::Init,
+            ) {
+                Some(expected_ty) => {
+                    let got_ty = self.expr_infer(&item.value, &swallower);
+                    self.check_django_field_value(
+                        &field_name,
+                        &got_ty,
+                        &item.value,
+                        &expected_ty,
+                        DjangoFieldWriteKind::Init,
+                        true,
+                        errors,
+                    );
+                }
+                None if !has_base_any => {
+                    self.emit_unexpected_django_field(
+                        model,
+                        &field_name,
+                        key_expr.range(),
+                        DjangoFieldWriteKind::Init,
+                        true,
+                        errors,
+                    );
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn check_django_field_value(
+        &self,
+        field_name: &Name,
+        got_ty: &Type,
+        value_expr: &Expr,
+        expected_ty: &Type,
+        kind: DjangoFieldWriteKind,
+        allow_callable: bool,
+        errors: &ErrorCollector,
+    ) {
+        let callable_ty = allow_callable.then(|| {
+            self.heap.mk_callable_from(Callable::list(
+                ParamList::new(Vec::new()),
+                expected_ty.clone(),
+            ))
+        });
+        let mut accepted_members = vec![expected_ty.clone()];
+        if kind == DjangoFieldWriteKind::Update {
+            self.extend_with_django_sql_expression_types(&mut accepted_members);
+        }
+        if let Some(callable_ty) = &callable_ty {
+            accepted_members.push(callable_ty.clone());
+        }
+        let accepted_ty = self.unions(accepted_members);
+        if self.is_subset_eq(got_ty, &accepted_ty) {
+            return;
+        }
+        // Re-check under contextual typing so literals like TypedDict dicts or empty containers
+        // are accepted when they match the field's assignment type.
+        let swallower = self.error_swallower();
+        let hint_errors = self.error_collector();
+        let hinted = self.expr_infer_with_hint(
+            value_expr,
+            Some(HintRef::new(&accepted_ty, Some(&hint_errors))),
+            &swallower,
+        );
+        if hint_errors.is_empty() && self.is_subset_eq(&hinted, &accepted_ty) {
+            return;
+        }
+        let check_expected = match callable_ty {
+            Some(callable_ty) if got_ty.toplevel_callable_signatures().next().is_some() => {
+                self.union(expected_ty.clone(), callable_ty)
+            }
+            _ => expected_ty.clone(),
+        };
+        self.check_type(got_ty, &check_expected, value_expr.range(), errors, &|| {
+            TypeCheckContext::of_kind(TypeCheckKind::CallArgument(Some(field_name.clone()), None))
+        });
+    }
+
+    fn extend_with_django_sql_expression_types(&self, out: &mut Vec<Type>) {
+        if let Some(combinable) =
+            self.try_get_from_export(ModuleName::django_models_expressions(), COMBINABLE)
+        {
+            out.push(self.class_def_to_instance_type(combinable));
+        }
+        if let Some(base_expr) = self.try_get_from_export(
+            ModuleName::django_models_expressions(),
+            Name::new_static("BaseExpression"),
+        ) {
+            out.push(self.class_def_to_instance_type(base_expr));
+        }
+    }
+
+    fn emit_unexpected_django_field(
+        &self,
+        model: &Class,
+        field_name: &Name,
+        range: TextRange,
+        kind: DjangoFieldWriteKind,
+        is_dict_key: bool,
+        errors: &ErrorCollector,
+    ) {
+        let message = if is_dict_key {
+            format!(
+                "Unexpected field `{field_name}` for model `{}`",
+                model.name(self)
+            )
+        } else {
+            format!(
+                "Unexpected keyword argument `{field_name}` for model `{}`",
+                model.name(self)
+            )
+        };
+        let mut builder = errors.error_builder(range, ErrorKind::UnexpectedKeyword, message);
+        let candidates = self.django_model_valid_field_names(model, kind);
+        if let Some(suggestion) = best_suggestion(
+            field_name,
+            candidates
+                .iter()
+                .map(|candidate| Candidate::measured(candidate, 0)),
+        ) {
+            builder = builder.with_detail(format!("Did you mean `{suggestion}`?"));
+        }
+        builder.emit();
+    }
+
+    /// Collect valid keyword names for `model` on the error path for typo suggestions.
+    fn django_model_valid_field_names(
+        &self,
+        model: &Class,
+        kind: DjangoFieldWriteKind,
+    ) -> SmallSet<Name> {
+        let mut names = SmallSet::new();
+        names.insert(PK);
+        let has_custom_pk = self
+            .get_metadata_for_class(model)
+            .django_model_metadata()
+            .is_some_and(|dm| dm.custom_primary_key_field.is_some());
+        if !has_custom_pk {
+            names.insert(ID);
+        }
+        let mro = self.get_mro_for_class(model);
+        for cls in iter::once(model).chain(
+            mro.ancestors_no_object()
+                .iter()
+                .map(|ancestor| ancestor.class_object()),
+        ) {
+            if cls.is(KnownClass::DjangoModel) {
+                break;
+            }
+            for (name, field) in self.get_class_field_map(cls) {
+                if self
+                    .django_model_field_setter_type(model, &name, kind)
+                    .is_some()
+                {
+                    if self.is_django_foreign_key_like_type(&field.ty()) {
+                        names.insert(Name::new(format!("{name}_id")));
+                    }
+                    names.insert(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Return the accepted assignment type for `name` on `model`, or `None` if `name` is not
+    /// a writable field for `kind`.
+    fn django_model_field_setter_type(
+        &self,
+        model: &Class,
+        name: &Name,
+        kind: DjangoFieldWriteKind,
+    ) -> Option<Type> {
+        let metadata = self.get_metadata_for_class(model);
+        let custom_pk = metadata
+            .django_model_metadata()
+            .and_then(|dm| dm.custom_primary_key_field.as_ref());
+
+        if *name == PK {
+            if let Some(pk_field_name) = custom_pk {
+                if self
+                    .get_non_synthesized_class_member(model, pk_field_name)
+                    .is_some_and(|field| self.is_django_foreign_key_like_type(&field.ty()))
+                {
+                    return self.get_pk_field_type(model).map(|(ty, _)| ty);
+                }
+                if *pk_field_name != PK {
+                    return self.django_model_field_setter_type(model, pk_field_name, kind);
+                }
+            }
+            return Some(self.default_django_auto_field_set_type(model, kind));
+        }
+
+        if let Some(member) = self.get_non_synthesized_class_member_and_defining_class(model, name)
+            && !member.defining_class.is(KnownClass::DjangoModel)
+            && !member.defining_class.is(KnownClass::Object)
+            && !member.value.is_class_var()
+        {
+            let ty = member.value.ty();
+            if self.is_django_non_assignable_field_type(&ty) {
+                return None;
+            }
+            if let Some((_, set_type)) = self
+                .django_field_instance_types(&ty)
+                .or_else(|| self.get_django_field_types(&ty, model, Some(name), None))
+            {
+                return Some(
+                    if kind == DjangoFieldWriteKind::Init && self.is_django_auto_field_type(&ty) {
+                        self.union(set_type, self.heap.mk_none())
+                    } else {
+                        set_type
+                    },
+                );
+            }
+            if self.is_django_generic_foreign_key_type(&ty) {
+                return (kind == DjangoFieldWriteKind::Init).then(|| self.heap.mk_any_explicit());
+            }
+            if member.value.is_property() {
+                if kind == DjangoFieldWriteKind::Init {
+                    let model_cls = self.as_class_type_unchecked(model);
+                    let instance = Instance::of_class(&model_cls);
+                    if let ClassAttribute::Property(_, Some(setter), _) =
+                        self.as_instance_attribute(name, &member.value, &instance)
+                    {
+                        let setter_ty = setter
+                            .toplevel_callable_signatures()
+                            .next()
+                            .and_then(|(sig, _)| sig.strip_first_param())
+                            .and_then(|rest| rest.get_first_param().cloned())
+                            .unwrap_or_else(|| self.heap.mk_any_implicit());
+                        return Some(setter_ty);
+                    }
+                }
+                return None;
+            }
+            if *name == ID && custom_pk.is_none() {
+                return Some(ty);
+            }
+            // Third-party untyped fields resolve to `Any` or inherit from an `Any` base.
+            if !name.as_str().starts_with('_')
+                && !member.value.is_ordinary_instance_method()
+                && !member.value.is_staticmethod()
+                && !member.value.is_classmethod()
+                && !matches!(ty, Type::ClassDef(_))
+                && !self.is_django_manager_type(&ty)
+                && (ty.is_any()
+                    || matches!(&ty, Type::ClassType(cls) if self.get_metadata_for_class(cls.class_object()).has_base_any()))
+            {
+                return Some(self.heap.mk_any_implicit());
+            }
+        }
+
+        if *name == ID && custom_pk.is_none() {
+            return Some(self.default_django_auto_field_set_type(model, kind));
+        }
+
+        if let Some(fk_name) = name.as_str().strip_suffix("_id")
+            && !fk_name.is_empty()
+            && let Some(fk_field) =
+                self.get_non_synthesized_class_member(model, &Name::new(fk_name))
+            && self.is_django_foreign_key_like_type(&fk_field.ty())
+        {
+            if let Some(id_field) = self.get_class_member(model, name) {
+                return Some(id_field.ty());
+            }
+            return Some(
+                self.get_foreign_key_id_type(model, &fk_field)
+                    .unwrap_or_else(|| self.heap.mk_any_implicit()),
+            );
+        }
+
+        if let Some(ptr_ty) = self.django_parent_pointer_field_type(model, name) {
+            return Some(ptr_ty);
+        }
+
+        None
+    }
+
+    fn default_django_auto_field_set_type(
+        &self,
+        model: &Class,
+        kind: DjangoFieldWriteKind,
+    ) -> Type {
+        let set_type = self
+            .try_get_from_export(ModuleName::django_models_fields(), AUTO_FIELD)
+            .and_then(|auto_field| self.get_django_field_types(auto_field, model, None, None))
+            .map(|(_, set_type)| set_type)
+            .unwrap_or_else(|| self.heap.mk_any_implicit());
+        if kind == DjangoFieldWriteKind::Init {
+            self.union(set_type, self.heap.mk_none())
+        } else {
+            set_type
+        }
+    }
+
+    fn django_type_matches_mro(&self, ty: &Type, matches: impl Fn(&Class) -> bool) -> bool {
+        let mut found = false;
+        self.map_over_union(ty, |member| {
+            if !found && let Type::ClassType(cls) = member {
+                let cls = cls.class_object();
+                if matches(cls)
+                    || self
+                        .get_mro_for_class(cls)
+                        .ancestors_no_object()
+                        .iter()
+                        .any(|ancestor| matches(ancestor.class_object()))
+                {
+                    found = true;
+                }
+            }
+        });
+        found
+    }
+
+    fn is_django_auto_field_type(&self, ty: &Type) -> bool {
+        self.django_type_matches_mro(ty, |c| {
+            c.is(KnownClass::DjangoAutoField)
+                || (c.module_name() == ModuleName::django_models_fields()
+                    && *c.name(self) == AUTO_FIELD_MIXIN)
+        })
+    }
+
+    fn is_django_non_assignable_field_type(&self, ty: &Type) -> bool {
+        self.django_type_matches_mro(ty, |c| {
+            c.is(KnownClass::DjangoManyToManyField)
+                || (c.module_name().as_str() == "django.contrib.contenttypes.fields"
+                    && *c.name(self) == GENERIC_RELATION)
+        })
+    }
+
+    fn is_django_generic_foreign_key_type(&self, ty: &Type) -> bool {
+        self.django_type_matches_mro(ty, |c| {
+            c.module_name().as_str() == "django.contrib.contenttypes.fields"
+                && *c.name(self) == GENERIC_FOREIGN_KEY
+        })
+    }
+
+    fn is_django_foreign_key_like_type(&self, ty: &Type) -> bool {
+        self.django_type_matches_mro(ty, |c| self.is_foreign_key_like_field(c))
+    }
+
+    /// Resolve `<parent>_ptr` and `<parent>_ptr_id` links created by multi-table inheritance.
+    fn django_parent_pointer_field_type(&self, model: &Class, name: &Name) -> Option<Type> {
+        let (prefix, is_id) = if let Some(prefix) = name.as_str().strip_suffix("_ptr_id") {
+            (prefix, true)
+        } else {
+            (name.as_str().strip_suffix("_ptr")?, false)
+        };
+        if prefix.is_empty()
+            || self
+                .get_metadata_for_class(model)
+                .django_model_metadata()
+                .is_some_and(|dm| dm.is_proxy)
+        {
+            return None;
+        }
+        let mro = self.get_mro_for_class(model);
+        let parent = mro
+            .ancestors_no_object()
+            .iter()
+            .map(|ancestor| ancestor.class_object())
+            .find(|ancestor| {
+                !ancestor.is(KnownClass::DjangoModel)
+                    && self
+                        .get_metadata_for_class(ancestor)
+                        .django_model_metadata()
+                        .is_some_and(|dm| !dm.is_abstract)
+                    && ancestor.name(self).as_str().to_lowercase() == prefix
+            })?;
+        if is_id {
+            Some(
+                self.get_pk_field_type(parent)
+                    .map(|(ty, _)| ty)
+                    .unwrap_or_else(|| self.heap.mk_any_implicit()),
+            )
+        } else {
+            Some(self.instantiate(parent))
+        }
     }
 
     /// Resolve a literal AUTH_USER_MODEL without importing Django at runtime.
@@ -1119,11 +1754,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Check if a class inherits from Django's Field class
+    /// Check if a class is or inherits from Django's Field class
     fn inherits_from_django_field(&self, cls: &Class) -> bool {
-        self.get_mro_for_class(cls)
-            .ancestors(self.stdlib)
-            .any(|ancestor| ancestor.is(KnownClass::DjangoField))
+        cls.is(KnownClass::DjangoField)
+            || self
+                .get_mro_for_class(cls)
+                .ancestors(self.stdlib)
+                .any(|ancestor| ancestor.is(KnownClass::DjangoField))
     }
 
     /// Bind a constructor or `as_manager()` assignment to its receiving model.

@@ -396,6 +396,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ),
                 foreign_key_like_fields: django_field_info.foreign_key_like_fields.clone(),
                 fields_with_choices: django_field_info.fields_with_choices.clone(),
+                is_abstract: django_field_info.is_abstract,
+                is_proxy: django_field_info.is_proxy,
             })
         } else {
             None

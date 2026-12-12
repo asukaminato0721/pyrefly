@@ -42,6 +42,34 @@ pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool
     flags
 }
 
+/// Read `class Meta: abstract = True` and `proxy = True` flags before class statements are consumed.
+pub(crate) fn collect_django_meta_flags(body: &[Stmt]) -> (bool, bool) {
+    let mut is_abstract = false;
+    let mut is_proxy = false;
+    for stmt in body {
+        if let Stmt::ClassDef(meta) = stmt
+            && meta.name.as_str() == "Meta"
+        {
+            for meta_stmt in &meta.body {
+                if let Stmt::Assign(assign) = meta_stmt
+                    && let Expr::BooleanLiteral(value) = assign.value.as_ref()
+                {
+                    for target in &assign.targets {
+                        if let Expr::Name(name) = target {
+                            match name.id.as_str() {
+                                "abstract" => is_abstract = value.value,
+                                "proxy" => is_proxy = value.value,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (is_abstract, is_proxy)
+}
+
 /// Django-specific field information detected during binding phase.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DjangoFieldInfo {
@@ -53,6 +81,10 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) relation_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
+    /// Whether `class Meta` sets `abstract = True`.
+    pub(crate) is_abstract: bool,
+    /// Whether `class Meta` sets `proxy = True`.
+    pub(crate) is_proxy: bool,
 }
 
 impl<'a> BindingsBuilder<'a> {
@@ -62,6 +94,8 @@ impl<'a> BindingsBuilder<'a> {
     pub(crate) fn extract_django_fields_from_class_body(
         &self,
         field_definitions: &SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
+        is_abstract: bool,
+        is_proxy: bool,
     ) -> DjangoFieldInfo {
         let mut primary_key_field = None;
         let mut foreign_key_like_fields = Vec::new();
@@ -108,6 +142,8 @@ impl<'a> BindingsBuilder<'a> {
             foreign_key_like_fields,
             relation_fields,
             fields_with_choices,
+            is_abstract,
+            is_proxy,
         }
     }
 }
