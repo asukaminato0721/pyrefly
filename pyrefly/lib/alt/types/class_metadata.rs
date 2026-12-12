@@ -763,6 +763,10 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) fields_with_choices: Vec<Name>,
     /// The model's own `Meta` declaration, before Django applies inheritance.
     pub(crate) manager_meta: Option<DjangoManagerMeta>,
+    /// Whether `class Meta` sets `abstract = True`.
+    pub(crate) is_abstract: bool,
+    /// Whether `class Meta` sets `proxy = True`.
+    pub(crate) is_proxy: bool,
 }
 
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq, Default)]
