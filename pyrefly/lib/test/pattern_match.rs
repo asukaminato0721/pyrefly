@@ -2797,3 +2797,35 @@ def g(arg: Foo | None) -> None:
         assert_type(arg, Never)
 "#,
 );
+
+// A class pattern covers its class only if its sub-patterns cover their attributes. A capture of
+// a sub-pattern is the attribute the sub-pattern matched, whatever value its name had before the
+// `match` statement.
+testcase!(
+    test_class_pattern_coverage_with_capture_bound_before_match,
+    r#"
+from dataclasses import dataclass
+from typing import reveal_type
+
+class Foo: ...
+class Bar: ...
+
+@dataclass
+class Pair:
+    first: Foo | Bar
+    second: Foo | Bar
+
+@dataclass
+class Other:
+    value: int
+
+def f(p: Pair | Other) -> None:
+    x = Foo()
+    y = Bar()
+    match p:
+        case Pair(Foo() as x, Bar() as y):
+            pass
+        case _:
+            reveal_type(p)  # E: revealed type: Other | Pair
+"#,
+);

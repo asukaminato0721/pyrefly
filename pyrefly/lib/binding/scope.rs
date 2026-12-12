@@ -3647,7 +3647,16 @@ impl Scopes {
             return Some(scope.flow_info_of(id)?.idx());
         }
         let (info, stamp) = scope.flow.get_at(fork.mark, id)?;
-        Some(scope.seen_at(fork.mark, id, info, stamp).idx())
+        let base = scope.seen_at(fork.mark, id, info, stamp);
+        // A name that the branch bound since the fork's start, such as a capture of the pattern
+        // being bound, is looked up as it is now, as one with no entry at the start is.
+        if let Some(current) = scope.flow_info_of(id)
+            && current.value.as_ref().map(|value| value.idx)
+                != base.value.as_ref().map(|value| value.idx)
+        {
+            return None;
+        }
+        Some(base.idx())
     }
 
     /// Record the names that the current branch initializes, given the narrows that decide
