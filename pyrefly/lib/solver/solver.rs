@@ -959,6 +959,12 @@ impl Solver {
         )
     }
 
+    /// Snapshot the current state of the variables in an existing snapshot.
+    pub(crate) fn snapshot_current_vars(&self, snapshot: &VarSnapshot) -> VarSnapshot {
+        let vars = snapshot.0.iter().map(|(var, _)| *var).collect::<Vec<_>>();
+        self.snapshot_exact_vars(&vars)
+    }
+
     /// Snapshots pre-existing variable state that ordinary inference may mutate while processing
     /// `types`, for rollback after a speculative inference attempt.
     ///

@@ -979,6 +979,41 @@ bad: list[Callable[[int], int]] | list[Callable[[str], str]] = [lambda v: v.miss
 );
 
 testcase!(
+    test_union_hint_fallback_with_expression_error,
+    r#"
+from typing import Iterable, Mapping
+def f(x: str) -> int: ...
+m: Mapping[str, int] | Iterable[tuple[str, int]] = {"x": f(1)}  # E: Argument `Literal[1]` is not assignable to parameter `x`
+"#,
+);
+
+testcase!(
+    test_union_hint_var_branch_with_expression_error,
+    r#"
+from asyncio import Future
+from typing import Any, Awaitable, Generator, Iterable, TypeVar, assert_type
+T = TypeVar("T")
+FutureT = Future[T] | Generator[Any, None, T] | Awaitable[T]
+def gather(xs: Iterable[FutureT[T]]) -> Future[list[T]]: ...
+def add(call: T, vc: object) -> T: ...
+async def make(x: str) -> int: ...
+def f(x: str) -> str: ...
+async def main() -> None:
+    xs = await gather([add(make(f(1)), None) for _ in range(1)])  # E: Argument `Literal[1]` is not assignable to parameter `x`
+    assert_type(xs, list[int])
+"#,
+);
+
+testcase!(
+    test_union_hint_var_branch_lambda_fallback,
+    r#"
+from typing import Callable, assert_type
+def g[T](x: list[Callable[[int], T]] | list[Callable[[str], T]]) -> T: ...
+assert_type(g([lambda v: v.upper()]), str)
+"#,
+);
+
+testcase!(
     test_sequence_hint_in_typevar_bound,
     r#"
 from typing import Sequence
