@@ -7,6 +7,7 @@
 
 use crate::django_testcase;
 use crate::test::django::util::django_env;
+use crate::test::util::TestEnv;
 use crate::testcase;
 
 // https://github.com/pyrefly-org/pyrefly/issues/5884
@@ -485,5 +486,174 @@ Author(abstractbase_ptr=1)  # E: Unexpected keyword argument `abstractbase_ptr` 
 Author.objects.create(age=[])  # E: Argument `list[@_]` is not assignable to parameter `age`
 Author.objects.update(nam="x")  # E: Unexpected keyword argument `nam` for model `Author`
 Author.objects.get_or_create(name="x", defaults={"nam": "y"})  # E: Unexpected field `nam` for model `Author`
+"#,
+);
+
+fn pep696_django_stubs_env() -> TestEnv {
+    let mut env = TestEnv::new();
+    env.add("django", "");
+    env.add("django.db", "import django.db.models as models");
+    env.add(
+        "django.db.models.expressions",
+        r#"
+class Combinable: ...
+class BaseExpression: ...
+class F(Combinable):
+    def __init__(self, name: str) -> None: ...
+"#,
+    );
+    env.add(
+        "django.db.models.manager",
+        r#"
+from collections.abc import Mapping
+from typing import Any, Generic, TypeVar
+from django.db.models.base import Model
+
+_T = TypeVar("_T", bound=Model, covariant=True)
+
+class BaseManager(Generic[_T]): ...
+
+class Manager(BaseManager[_T]):
+    def create(self, **kwargs: Any) -> _T: ...
+    def update(self, **kwargs: Any) -> int: ...
+    def get_or_create(self, defaults: Mapping[str, Any] | None = None, **kwargs: Any) -> tuple[_T, bool]: ...
+"#,
+    );
+    env.add(
+        "django.db.models.base",
+        r#"
+from typing import Any, ClassVar
+from typing_extensions import Self
+from django.db.models.manager import Manager
+
+class Model:
+    objects: ClassVar[Manager[Self]]
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+"#,
+    );
+    env.add_with_path(
+        "django.db.models.fields",
+        "django/db/models/fields.pyi",
+        r#"
+from typing import Any, Generic, Literal, overload
+from typing_extensions import TypeVar
+from django.db.models.expressions import Combinable
+
+_ST_contra = TypeVar("_ST_contra", contravariant=True, default=Any)
+_GT_co = TypeVar("_GT_co", covariant=True, default=Any)
+_ST_Char_contra = TypeVar("_ST_Char_contra", contravariant=True, default=str | int)
+_GT_Char_co = TypeVar("_GT_Char_co", covariant=True, default=str)
+_ST_Int_contra = TypeVar("_ST_Int_contra", contravariant=True, default=float | int | str)
+_GT_Int_co = TypeVar("_GT_Int_co", covariant=True, default=int)
+_ST_Auto_contra = TypeVar("_ST_Auto_contra", contravariant=True, default=int | str | None)
+_GT_Auto_co = TypeVar("_GT_Auto_co", covariant=True, default=int)
+
+class Field(Generic[_ST_contra, _GT_co]):
+    def __set__(self, instance: object, value: _ST_contra | Combinable) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT_co: ...
+
+class CharField(Field[_ST_Char_contra, _GT_Char_co]):
+    @overload
+    def __init__(self, *, max_length: int | None = None, null: Literal[False] = False) -> None: ...
+    @overload
+    def __init__(self: CharField[str | int | None, str | None], *, max_length: int | None = None, null: Literal[True]) -> None: ...
+
+class IntegerField(Field[_ST_Int_contra, _GT_Int_co]):
+    @overload
+    def __init__(self, *, null: Literal[False] = False) -> None: ...
+    @overload
+    def __init__(self: IntegerField[float | int | str | None, int | None], *, null: Literal[True]) -> None: ...
+
+class AutoFieldMixin: ...
+class AutoField(AutoFieldMixin, IntegerField[_ST_Auto_contra, _GT_Auto_co]): ...  # type: ignore[misc]
+"#,
+    );
+    env.add(
+        "django.db.models",
+        r#"
+from django.db.models.base import Model
+from django.db.models.expressions import F
+from django.db.models.fields import AutoField, CharField, Field, IntegerField
+from django.db.models.manager import Manager
+"#,
+    );
+    env
+}
+
+// django-stubs 6.1.3+ types fields via PEP 696 TypeVar defaults on Field[_ST, _GT]
+// and Field.__set__, without _pyi_private_get_type / _pyi_private_set_type markers.
+testcase!(
+    test_model_keyword_pep696_django_stubs,
+    pep696_django_stubs_env(),
+    r#"
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+    bio = models.CharField(max_length=200, null=True)
+    age = models.IntegerField()
+
+def f() -> None:
+    Author(name="Alice", bio=None, age=30)
+    Author(id=1, pk=None)
+    Author.objects.create(name="Alice", age=models.F("age"))
+    Author.objects.update(name="Bob", age=models.F("age"))
+    Author.objects.get_or_create(name="Alice", defaults={"bio": None, "age": 30})
+
+    Author(nam="x")  # E: Unexpected keyword argument `nam` for model `Author`\n  Did you mean `name`?
+    Author.objects.create(nam="x")  # E: Unexpected keyword argument `nam` for model `Author`
+    Author.objects.update(nam="x")  # E: Unexpected keyword argument `nam` for model `Author`
+    Author.objects.get_or_create(name="x", defaults={"nam": "y"})  # E: Unexpected field `nam` for model `Author`
+
+    Author(name=None)  # E: Argument `None` is not assignable to parameter `name`
+    Author(age=[])  # E: Argument `list[@_]` is not assignable to parameter `age`
+    Author.objects.create(age=[])  # E: Argument `list[@_]` is not assignable to parameter `age`
+    Author.objects.update(age=[])  # E: Argument `list[@_]` is not assignable to parameter `age`
+"#,
+);
+
+fn untyped_django_env() -> TestEnv {
+    let mut env = TestEnv::new();
+    env.add("django", "");
+    env.add("django.db", "import django.db.models as models");
+    env.add(
+        "django.db.models.base",
+        r#"
+from typing import Any
+
+class Model:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+"#,
+    );
+    env.add(
+        "django.db.models.fields",
+        r#"
+class Field:
+    def __init__(self, *args, **kwargs): ...
+
+class CharField(Field): ...
+"#,
+    );
+    env.add(
+        "django.db.models",
+        r#"
+from django.db.models.base import Model
+from django.db.models.fields import CharField, Field
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_model_keyword_untyped_django_fields,
+    untyped_django_env(),
+    r#"
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+Author(name="Alice")
+Author(nam="Alice")  # E: Unexpected keyword argument `nam` for model `Author`
 "#,
 );

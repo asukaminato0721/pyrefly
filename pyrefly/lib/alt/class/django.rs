@@ -705,9 +705,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if self.is_django_non_assignable_field_type(&ty) {
                 return None;
             }
-            if let Some((_, set_type)) = self
+            if let Some(set_type) = self
                 .django_field_instance_types(&ty)
                 .or_else(|| self.get_django_field_types(&ty, model, Some(name), None))
+                .map(|(_, set_type)| set_type)
+                .or_else(|| self.django_field_descriptor_set_type(&ty))
             {
                 return Some(
                     if kind == DjangoFieldWriteKind::Init && self.is_django_auto_field_type(&ty) {
@@ -781,6 +783,56 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         None
     }
 
+    /// Extract the assignment type of a Django `Field` (or union containing one) from its
+    /// descriptor `__set__` method or `Field[_ST, _GT]` base. Newer `django-stubs` releases type
+    /// fields via PEP 696 type parameter defaults instead of `_pyi_private_*` markers, and untyped
+    /// Django installs omit both.
+    fn django_field_descriptor_set_type(&self, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::ClassType(cls) if self.inherits_from_django_field(cls.class_object()) => {
+                if let Some(found) = self.get_instance_attribute(cls, &dunder::SET)
+                    && let Ok(setter) = self.resolve_get_class_attr(
+                        &dunder::SET,
+                        found.attribute,
+                        TextRange::default(),
+                        &self.error_swallower(),
+                        None,
+                    )
+                {
+                    let param = self.get_callable_positional_param(&setter, 2);
+                    return Some(self.solver().force(param, self));
+                }
+                if let Some(base) = self.django_known_base(cls, KnownClass::DjangoField)
+                    && let [set_type, _] = base.targs().as_slice()
+                {
+                    return Some(self.solver().force(set_type.clone(), self));
+                }
+                Some(self.heap.mk_any_implicit())
+            }
+            Type::Union(union) => {
+                let (index, set_type) =
+                    union
+                        .members
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, member)| {
+                            self.django_field_descriptor_set_type(member)
+                                .map(|ty| (index, ty))
+                        })?;
+                let mut set_types = union.members[..index].to_vec();
+                set_types.push(set_type);
+                for member in &union.members[index + 1..] {
+                    set_types.push(
+                        self.django_field_descriptor_set_type(member)
+                            .unwrap_or_else(|| member.clone()),
+                    );
+                }
+                Some(self.intersect_guarantees(&set_types))
+            }
+            _ => None,
+        }
+    }
+
     fn default_django_auto_field_set_type(
         &self,
         model: &Class,
@@ -788,8 +840,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> Type {
         let set_type = self
             .try_get_from_export(ModuleName::django_models_fields(), AUTO_FIELD)
-            .and_then(|auto_field| self.get_django_field_types(auto_field, model, None, None))
-            .map(|(_, set_type)| set_type)
+            .and_then(|auto_field| {
+                self.get_django_field_types(auto_field, model, None, None)
+                    .map(|(_, set_type)| set_type)
+                    .or_else(|| {
+                        let instance = match auto_field {
+                            Type::ClassDef(cls) => self.promote_silently(cls),
+                            other => other.clone(),
+                        };
+                        self.django_field_descriptor_set_type(&instance)
+                    })
+            })
             .unwrap_or_else(|| self.heap.mk_any_implicit());
         if kind == DjangoFieldWriteKind::Init {
             self.union(set_type, self.heap.mk_none())
