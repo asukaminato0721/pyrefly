@@ -20,6 +20,11 @@ use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::function::Deprecation;
+use ruff_python_ast::ExceptHandler;
+use ruff_python_ast::Expr;
+use ruff_python_ast::ExprAttribute;
+use ruff_python_ast::ExprCall;
+use ruff_python_ast::Operator;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
@@ -99,6 +104,26 @@ pub(crate) trait LookupExport {
     fn time_exports(&self) -> Option<TimingScope<'_>> {
         None
     }
+
+    /// Collect static `INSTALLED_APPS` string entries from a Django settings module,
+    /// following imports and re-exports. Records dependencies on every visited settings module.
+    fn django_installed_apps(&self, module: ModuleName) -> Vec<Box<str>>;
+
+    /// Return candidate submodules directly imported by a package (`__init__.py`),
+    /// used to expand Django `models/` packages. Records a dependency on `module`.
+    fn django_package_submodules(&self, module: ModuleName) -> Vec<ModuleName>;
+}
+
+pub(crate) const DJANGO_INSTALLED_APPS: Name = Name::new_static("INSTALLED_APPS");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DjangoInstalledAppsItem {
+    /// A literal app entry, e.g. `"accounts"` or `"project.books.apps.BooksConfig"`.
+    Literal(Box<str>),
+    /// Reference to `INSTALLED_APPS` imported from another module.
+    Import(ModuleName),
+    /// Removal of a literal app entry, e.g. `INSTALLED_APPS.remove("...")`.
+    Remove(Box<str>),
 }
 
 /// Result of checking whether an export is `Final`, including the defining module and name
@@ -175,6 +200,9 @@ pub(crate) struct Exports {
     /// For a partial shape-stub file, the module beneath it. Every name that the module beneath
     /// exports and the file doesn't define is also a name of the file.
     upstream: Option<ModuleName>,
+    /// Static `INSTALLED_APPS` entries extracted from Django settings modules.
+    /// `None` for modules that do not define or mutate `INSTALLED_APPS`.
+    django_installed_apps: Option<Box<[DjangoInstalledAppsItem]>>,
 }
 
 impl Display for Exports {
@@ -243,6 +271,13 @@ impl Exports {
         }
 
         let symbols = build_symbols.then(|| FlatSymbols::new(x));
+        let django_installed_apps = if definitions.definitions.contains_key(&DJANGO_INSTALLED_APPS)
+            || (!definitions.import_all.is_empty() && has_installed_apps_mutation(x))
+        {
+            collect_django_installed_apps(x, module_info.name(), module_info.path().is_init())
+        } else {
+            None
+        };
 
         Self {
             module_name: module_info.name(),
@@ -258,6 +293,7 @@ impl Exports {
             symbols,
             pytest_fixtures: collect_pytest_fixture_definitions(x),
             upstream,
+            django_installed_apps,
         }
     }
 
@@ -292,6 +328,60 @@ impl Exports {
 
     pub(crate) fn pytest_fixtures(&self) -> &[PytestFixtureDefinition] {
         &self.pytest_fixtures
+    }
+
+    pub(crate) fn django_installed_apps(&self) -> Option<&[DjangoInstalledAppsItem]> {
+        self.django_installed_apps.as_deref()
+    }
+
+    /// Submodules of this package imported by its `__init__.py` (via `from .sub import ...`,
+    /// `from . import sub`, `from .sub import *`, or `import pkg.sub`). Empty for non-packages.
+    pub(crate) fn django_imported_submodules(&self) -> Vec<ModuleName> {
+        if !self.is_init {
+            return Vec::new();
+        }
+        let prefix = self.module_name.as_str();
+        let is_strict_submodule = |m: ModuleName| {
+            m.as_str()
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.'))
+        };
+        let mut submodules = SmallSet::new();
+        for sub in &self.definitions.implicitly_imported_submodules {
+            submodules.insert(self.module_name.append(sub));
+        }
+        for &module in self.definitions.import_all.keys() {
+            if is_strict_submodule(module) {
+                submodules.insert(module);
+            }
+        }
+        for (name, def) in &self.definitions.definitions {
+            match &def.style {
+                DefinitionStyle::Import(m) | DefinitionStyle::ImportAsEq(m) => {
+                    if *m == self.module_name {
+                        submodules.insert(self.module_name.append(name));
+                    } else if is_strict_submodule(*m) {
+                        submodules.insert(*m);
+                    }
+                }
+                DefinitionStyle::ImportAs(m, orig) => {
+                    if *m == self.module_name {
+                        submodules.insert(self.module_name.append(orig));
+                    } else if is_strict_submodule(*m) {
+                        submodules.insert(*m);
+                    }
+                }
+                DefinitionStyle::ImportModule(m) | DefinitionStyle::ImportModuleAs(m)
+                    if is_strict_submodule(*m) =>
+                {
+                    submodules.insert(*m);
+                }
+                _ => {}
+            }
+        }
+        let mut result: Vec<ModuleName> = submodules.into_iter().collect();
+        result.sort();
+        result
     }
 
     /// The trailing docstring for the resolved declaration site.
@@ -532,6 +622,27 @@ impl Exports {
         if let Some(old_wildcard) = self.wildcard.get() {
             let new_wildcard = other.wildcard(lookup);
             changed.0.wildcard = old_wildcard != new_wildcard;
+        }
+
+        if self.django_installed_apps != other.django_installed_apps
+            || self
+                .definitions
+                .import_all
+                .keys()
+                .ne(other.definitions.import_all.keys())
+        {
+            changed
+                .0
+                .names
+                .entry(DJANGO_INSTALLED_APPS)
+                .or_default()
+                .metadata = true;
+        }
+
+        if (self.is_init || other.is_init)
+            && self.django_imported_submodules() != other.django_imported_submodules()
+        {
+            changed.0.django_relations = true;
         }
     }
 
@@ -894,6 +1005,282 @@ impl Exports {
     }
 }
 
+fn has_installed_apps_mutation(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Expr(expr_stmt) => matches!(
+            &*expr_stmt.value,
+            Expr::Call(ExprCall { func, .. })
+                if matches!(
+                    &**func,
+                    Expr::Attribute(ExprAttribute { value, attr, .. })
+                        if matches!(&**value, Expr::Name(n) if n.id == DJANGO_INSTALLED_APPS)
+                            && matches!(attr.as_str(), "append" | "extend" | "insert" | "remove")
+                )
+        ),
+        Stmt::If(stmt_if) => {
+            Ast::if_branches(stmt_if).any(|(_, _, body)| has_installed_apps_mutation(body))
+        }
+        Stmt::Try(stmt_try) => {
+            has_installed_apps_mutation(&stmt_try.body)
+                || stmt_try.handlers.iter().any(|handler| {
+                    let ExceptHandler::ExceptHandler(h) = handler;
+                    has_installed_apps_mutation(&h.body)
+                })
+                || has_installed_apps_mutation(&stmt_try.orelse)
+                || has_installed_apps_mutation(&stmt_try.finalbody)
+        }
+        _ => false,
+    })
+}
+
+/// Statically extract `INSTALLED_APPS` entries from a module's top-level statements
+/// (including simple local list/tuple helpers, `+` / `+=` / `*` unpacking, list mutations,
+/// and imports from base settings modules).
+fn collect_django_installed_apps(
+    stmts: &[Stmt],
+    module_name: ModuleName,
+    is_init: bool,
+) -> Option<Box<[DjangoInstalledAppsItem]>> {
+    fn eval_list(
+        expr: &Expr,
+        vars: &SmallMap<Name, Vec<DjangoInstalledAppsItem>>,
+        star_imports: &[ModuleName],
+    ) -> Vec<DjangoInstalledAppsItem> {
+        match expr {
+            Expr::List(list) => eval_elements(&list.elts, vars, star_imports),
+            Expr::Tuple(tuple) => eval_elements(&tuple.elts, vars, star_imports),
+            Expr::BinOp(binop) if binop.op == Operator::Add => {
+                let mut result = eval_list(&binop.left, vars, star_imports);
+                result.extend(eval_list(&binop.right, vars, star_imports));
+                result
+            }
+            Expr::Name(name) => {
+                if let Some(items) = vars.get(&name.id) {
+                    items.clone()
+                } else if name.id == DJANGO_INSTALLED_APPS {
+                    star_imports
+                        .iter()
+                        .copied()
+                        .map(DjangoInstalledAppsItem::Import)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            Expr::Call(call)
+                if call.arguments.args.len() == 1
+                    && call.arguments.keywords.is_empty()
+                    && matches!(
+                        &*call.func,
+                        Expr::Name(n) if matches!(n.id.as_str(), "list" | "tuple")
+                    ) =>
+            {
+                eval_list(&call.arguments.args[0], vars, star_imports)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn eval_elements(
+        elts: &[Expr],
+        vars: &SmallMap<Name, Vec<DjangoInstalledAppsItem>>,
+        star_imports: &[ModuleName],
+    ) -> Vec<DjangoInstalledAppsItem> {
+        let mut result = Vec::new();
+        for elt in elts {
+            match elt {
+                Expr::StringLiteral(s) => {
+                    result.push(DjangoInstalledAppsItem::Literal(s.value.to_str().into()));
+                }
+                Expr::Starred(starred) => {
+                    result.extend(eval_list(&starred.value, vars, star_imports));
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    fn seed_from_star_imports(
+        name: &Name,
+        vars: &mut SmallMap<Name, Vec<DjangoInstalledAppsItem>>,
+        star_imports: &[ModuleName],
+    ) {
+        if *name == DJANGO_INSTALLED_APPS && !vars.contains_key(name) && !star_imports.is_empty() {
+            vars.insert(
+                name.clone(),
+                star_imports
+                    .iter()
+                    .copied()
+                    .map(DjangoInstalledAppsItem::Import)
+                    .collect(),
+            );
+        }
+    }
+
+    fn walk(
+        stmts: &[Stmt],
+        module_name: ModuleName,
+        is_init: bool,
+        in_branch: bool,
+        vars: &mut SmallMap<Name, Vec<DjangoInstalledAppsItem>>,
+        star_imports: &mut Vec<ModuleName>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::ImportFrom(imp) => {
+                    let Some(from_mod) = module_name.new_maybe_relative(
+                        is_init,
+                        imp.level,
+                        imp.module.as_ref().map(|x| &x.id),
+                    ) else {
+                        continue;
+                    };
+                    for alias in &imp.names {
+                        if &alias.name == "*" {
+                            if !star_imports.contains(&from_mod) {
+                                star_imports.push(from_mod);
+                            }
+                        } else if alias.name.id == DJANGO_INSTALLED_APPS {
+                            let local = alias
+                                .asname
+                                .as_ref()
+                                .map_or_else(|| alias.name.id.clone(), |x| x.id.clone());
+                            vars.insert(local, vec![DjangoInstalledAppsItem::Import(from_mod)]);
+                        }
+                    }
+                }
+                Stmt::Assign(assign) => {
+                    let rhs = eval_list(&assign.value, vars, star_imports);
+                    for target in &assign.targets {
+                        if let Expr::Name(n) = target {
+                            if in_branch {
+                                if !rhs.is_empty() {
+                                    vars.entry(n.id.clone()).or_default().extend(rhs.clone());
+                                }
+                            } else if !rhs.is_empty() || n.id == DJANGO_INSTALLED_APPS {
+                                vars.insert(n.id.clone(), rhs.clone());
+                            }
+                        }
+                    }
+                }
+                Stmt::AnnAssign(ann) => {
+                    if let Some(value) = &ann.value
+                        && let Expr::Name(n) = &*ann.target
+                    {
+                        let rhs = eval_list(value, vars, star_imports);
+                        if in_branch {
+                            if !rhs.is_empty() {
+                                vars.entry(n.id.clone()).or_default().extend(rhs);
+                            }
+                        } else if !rhs.is_empty() || n.id == DJANGO_INSTALLED_APPS {
+                            vars.insert(n.id.clone(), rhs);
+                        }
+                    }
+                }
+                Stmt::AugAssign(aug) if aug.op == Operator::Add => {
+                    if let Expr::Name(n) = &*aug.target {
+                        let rhs = eval_list(&aug.value, vars, star_imports);
+                        seed_from_star_imports(&n.id, vars, star_imports);
+                        vars.entry(n.id.clone()).or_default().extend(rhs);
+                    }
+                }
+                Stmt::Expr(expr_stmt) => {
+                    if let Expr::Call(ExprCall {
+                        func, arguments, ..
+                    }) = &*expr_stmt.value
+                        && arguments.keywords.is_empty()
+                        && let Expr::Attribute(ExprAttribute { value, attr, .. }) = &**func
+                        && let Expr::Name(n) = &**value
+                    {
+                        match attr.as_str() {
+                            "append" if arguments.args.len() == 1 => {
+                                if let Expr::StringLiteral(s) = &arguments.args[0] {
+                                    seed_from_star_imports(&n.id, vars, star_imports);
+                                    vars.entry(n.id.clone()).or_default().push(
+                                        DjangoInstalledAppsItem::Literal(s.value.to_str().into()),
+                                    );
+                                }
+                            }
+                            "insert" if arguments.args.len() == 2 => {
+                                if let Expr::StringLiteral(s) = &arguments.args[1] {
+                                    seed_from_star_imports(&n.id, vars, star_imports);
+                                    vars.entry(n.id.clone()).or_default().push(
+                                        DjangoInstalledAppsItem::Literal(s.value.to_str().into()),
+                                    );
+                                }
+                            }
+                            "extend" if arguments.args.len() == 1 => {
+                                let rhs = eval_list(&arguments.args[0], vars, star_imports);
+                                seed_from_star_imports(&n.id, vars, star_imports);
+                                vars.entry(n.id.clone()).or_default().extend(rhs);
+                            }
+                            "remove" if !in_branch && arguments.args.len() == 1 => {
+                                if let Expr::StringLiteral(s) = &arguments.args[0] {
+                                    seed_from_star_imports(&n.id, vars, star_imports);
+                                    vars.entry(n.id.clone()).or_default().push(
+                                        DjangoInstalledAppsItem::Remove(s.value.to_str().into()),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Stmt::If(stmt_if) => {
+                    for (_, _, body) in Ast::if_branches(stmt_if) {
+                        walk(body, module_name, is_init, true, vars, star_imports);
+                    }
+                }
+                Stmt::Try(stmt_try) => {
+                    walk(
+                        &stmt_try.body,
+                        module_name,
+                        is_init,
+                        true,
+                        vars,
+                        star_imports,
+                    );
+                    for handler in &stmt_try.handlers {
+                        let ExceptHandler::ExceptHandler(h) = handler;
+                        walk(&h.body, module_name, is_init, true, vars, star_imports);
+                    }
+                    walk(
+                        &stmt_try.orelse,
+                        module_name,
+                        is_init,
+                        true,
+                        vars,
+                        star_imports,
+                    );
+                    walk(
+                        &stmt_try.finalbody,
+                        module_name,
+                        is_init,
+                        true,
+                        vars,
+                        star_imports,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut vars = SmallMap::new();
+    let mut star_imports = Vec::new();
+    walk(
+        stmts,
+        module_name,
+        is_init,
+        false,
+        &mut vars,
+        &mut star_imports,
+    );
+    vars.shift_remove(&DJANGO_INSTALLED_APPS)
+        .map(Vec::into_boxed_slice)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -976,6 +1363,15 @@ mod tests {
                 defined_under_environment: false,
                 ends_at_definition: false,
             }
+        }
+
+        fn django_installed_apps(&self, _module: ModuleName) -> Vec<Box<str>> {
+            Vec::new()
+        }
+
+        fn django_package_submodules(&self, module: ModuleName) -> Vec<ModuleName> {
+            self.get(&module)
+                .map_or_else(Vec::new, |x| x.django_imported_submodules())
         }
     }
 

@@ -15,6 +15,7 @@ use pyrefly_derive::TypeEq;
 use pyrefly_derive::Visit;
 use pyrefly_derive::VisitMut;
 use pyrefly_python::dunder;
+use pyrefly_python::module_name::ModuleName;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::display::ClassDisplayContext;
@@ -132,6 +133,7 @@ pub(crate) struct ClassMetadata {
     pydantic_model_kind: Option<PydanticModelKind>,
     is_attrs_class: bool,
     django_model_metadata: Option<DjangoModelMetadata>,
+    django_app_config_metadata: Option<Box<DjangoAppConfigMetadata>>,
     django_rest_framework_serializer_kind: Option<DjangoRestFrameworkSerializerKind>,
     is_marshmallow_schema: bool,
     is_factory_boy_factory: bool,
@@ -220,6 +222,7 @@ static RECURSIVE_CLASS_METADATA: ClassMetadata = ClassMetadata {
     pydantic_model_kind: None,
     is_attrs_class: false,
     django_model_metadata: None,
+    django_app_config_metadata: None,
     is_marshmallow_schema: false,
     is_factory_boy_factory: false,
     django_rest_framework_serializer_kind: None,
@@ -252,6 +255,7 @@ impl ClassMetadata {
         pydantic_model_kind: Option<PydanticModelKind>,
         is_attrs_class: bool,
         django_model_metadata: Option<DjangoModelMetadata>,
+        django_app_config_metadata: Option<Box<DjangoAppConfigMetadata>>,
         django_rest_framework_serializer_kind: Option<DjangoRestFrameworkSerializerKind>,
         is_marshmallow_schema: bool,
         is_factory_boy_factory: bool,
@@ -282,6 +286,7 @@ impl ClassMetadata {
             pydantic_model_kind,
             is_attrs_class,
             django_model_metadata,
+            django_app_config_metadata,
             django_rest_framework_serializer_kind,
             is_marshmallow_schema,
             is_factory_boy_factory,
@@ -478,6 +483,10 @@ impl ClassMetadata {
 
     pub(crate) fn django_model_metadata(&self) -> Option<&DjangoModelMetadata> {
         self.django_model_metadata.as_ref()
+    }
+
+    pub(crate) fn django_app_config_metadata(&self) -> Option<&DjangoAppConfigMetadata> {
+        self.django_app_config_metadata.as_deref()
     }
 }
 
@@ -765,6 +774,13 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) foreign_key_like_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
+}
+
+/// Static metadata extracted from a `django.apps.AppConfig` subclass.
+#[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
+pub(crate) struct DjangoAppConfigMetadata {
+    pub(crate) name: Option<ModuleName>,
+    pub(crate) label: Option<Name>,
 }
 
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq, Default)]

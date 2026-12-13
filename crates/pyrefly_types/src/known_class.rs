@@ -177,6 +177,7 @@ known_classes! {
     DagsterBaseResourceMeta => ("dagster._config.pythonic_config.typing_utils", "BaseResourceMeta"),
     DagsterConfigurableResourceFactory => ("dagster._config.pythonic_config.resource", "ConfigurableResourceFactory"),
     DagsterResourceDependency => ("dagster._config.pythonic_config.resource", "ResourceDependency"),
+    DjangoAppConfig => ("django.apps.config", "AppConfig"),
     DjangoHttpRequest => ("django.http.request", "HttpRequest"),
     DjangoModel => ("django.db.models.base", "Model"),
     DjangoChoices => ("django.db.models.enums", "Choices"),

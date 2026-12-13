@@ -189,6 +189,50 @@ def check(request: HttpRequest) -> None:
 "#,
 );
 
+fn installed_apps_auth_env() -> TestEnv {
+    let mut env = django_env().with_django_settings_module("settings");
+    env.add(
+        "settings",
+        r#"
+INSTALLED_APPS = ["project.accounts.apps.AccountsConfig"]
+AUTH_USER_MODEL = "custom_accounts.User"
+"#,
+    );
+    env.add("project", "");
+    env.add("project.accounts", "");
+    env.add(
+        "project.accounts.apps",
+        r#"
+from django.apps import AppConfig
+
+class AccountsConfig(AppConfig):
+    name = "project.accounts"
+    label = "custom_accounts"
+"#,
+    );
+    env.add(
+        "project.accounts.models",
+        "from django.contrib.auth.models import AbstractUser\nclass User(AbstractUser): pass",
+    );
+    env
+}
+
+testcase!(
+    test_django_auth_nested_app_from_installed_apps,
+    installed_apps_auth_env(),
+    r#"
+from typing import assert_type
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import AnonymousUser
+from django.http import HttpRequest
+from project.accounts.models import User
+
+assert_type(get_user_model(), type[User])
+def check(request: HttpRequest) -> None:
+    assert_type(request.user, User | AnonymousUser)
+"#,
+);
+
 #[test]
 fn test_django_auth_incremental() {
     let mut env = auth_env("AUTH_USER_MODEL = 'accounts.User'");

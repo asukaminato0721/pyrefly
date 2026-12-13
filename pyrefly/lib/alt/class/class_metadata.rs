@@ -382,6 +382,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
 
         let django_model_metadata = django_model_metadata(&bases_with_metadata, django_field_info);
+        let django_app_config_metadata =
+            self.django_app_config_metadata(cls, &bases_with_metadata);
         let django_rest_framework_serializer_kind =
             django_rest_framework_serializer_kind(&bases_with_metadata);
         let is_marshmallow_schema = inherits_known_class(
@@ -636,6 +638,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             pydantic_model_kind,
             is_attrs_class,
             django_model_metadata,
+            django_app_config_metadata,
             django_rest_framework_serializer_kind,
             is_marshmallow_schema,
             is_factory_boy_factory,
