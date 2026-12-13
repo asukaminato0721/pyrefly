@@ -81,6 +81,7 @@ use crate::binding::binding::NNModuleRegistrations;
 use crate::binding::binding::ReturnExplicit;
 use crate::binding::binding::ReturnImplicit;
 use crate::binding::binding::ReturnType;
+use crate::binding::binding::ReturnTypeInference;
 use crate::binding::binding::ReturnTypeKind;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::InitializationStatus;
@@ -1041,7 +1042,7 @@ impl<'a> BindingsBuilder<'a> {
         is_async: bool,
         yields_and_returns: YieldsAndReturns,
         return_ann_with_range: Option<(TextRange, Idx<KeyAnnotation>)>,
-        implicit_return: Option<Idx<Key>>,
+        implicit_return: Idx<Key>,
         should_infer_return_type: bool,
         is_stub: bool,
         diverges_without_exit: bool,
@@ -1073,8 +1074,7 @@ impl<'a> BindingsBuilder<'a> {
             })
             .into_boxed_slice();
 
-        let infer_send =
-            return_ann.is_none() && should_infer_return_type && implicit_return.is_some();
+        let infer_send = return_ann.is_none() && should_infer_return_type;
         // Collect the keys of yield expressions.
         let yield_keys = yields_and_returns
             .yields
@@ -1108,8 +1108,8 @@ impl<'a> BindingsBuilder<'a> {
             .into_boxed_slice();
 
         let return_type_binding = {
-            let kind = match (return_ann_with_range, implicit_return, is_stub) {
-                (Some((range, annotation)), Some(implicit_return), false) => {
+            let kind = if let Some((range, annotation)) = return_ann_with_range {
+                if !is_stub {
                     self.insert_binding(
                         KeyExpect::ValidateImplicitReturn(range),
                         BindingExpect::ValidateImplicitReturn {
@@ -1121,35 +1121,28 @@ impl<'a> BindingsBuilder<'a> {
                             diverges_without_exit,
                         },
                     );
-                    ReturnTypeKind::ShouldTrustAnnotation {
-                        annotation,
-                        is_generator,
-                    }
                 }
-                // We have an explicit return annotation on a stub function, so we just trust it, ignoring the implicit return.
-                (Some((_, annotation)), Some(_), true)
-                // We have an explicit return annotation and no implicit return.
-                | (Some((_, annotation)), None, _) => {
-                    ReturnTypeKind::ShouldTrustAnnotation {
-                        annotation,
-                        is_generator,
-                    }
+                ReturnTypeKind::ShouldTrustAnnotation {
+                    annotation,
+                    is_generator,
                 }
-                (None, Some(implicit_return), _) if should_infer_return_type => {
-                    // We don't have an explicit return annotation, but we want to infer it.
-                    ReturnTypeKind::ShouldInferType {
-                        returns: return_keys,
-                        implicit_return,
-                        yields: yield_keys,
-                        yield_froms: yield_from_keys,
-                        is_generator,
-                    }
-                }
-                (None, _, _) => {
-                    // We don't have an explicit return annotation, or we don't want to infer return type.
-                    // Just treat the return type as `Any`.
+            } else {
+                let inference = ReturnTypeInference {
+                    returns: return_keys,
+                    implicit_return,
+                    yields: yield_keys,
+                    yield_froms: yield_from_keys,
+                    is_generator,
+                };
+                if should_infer_return_type {
+                    ReturnTypeKind::ShouldInferType(inference)
+                } else {
+                    let for_hover = self.analyze_unannotated_for_ide
+                        && !is_stub
+                        && implicit_dunder_new_self.is_none();
                     ReturnTypeKind::ShouldReturnAny {
                         is_generator,
+                        for_hover: for_hover.then_some(inference),
                     }
                 }
             };
@@ -1180,6 +1173,7 @@ impl<'a> BindingsBuilder<'a> {
                 Binding::ReturnType(Box::new(ReturnType {
                     kind: ReturnTypeKind::ShouldReturnAny {
                         is_generator: false,
+                        for_hover: None,
                     },
                     is_async,
                     implicit_dunder_new_self: Some(class_key),
@@ -1362,7 +1356,7 @@ impl<'a> BindingsBuilder<'a> {
             );
             (false, self_assignments)
         } else if is_unannotated {
-            let implicit_return = Some(self.implicit_return(&body, func_name));
+            let implicit_return = self.implicit_return(&body, func_name);
             let (yields_and_returns, self_assignments, _, _) = self.function_body_scope(
                 parameters,
                 body,
@@ -1388,9 +1382,7 @@ impl<'a> BindingsBuilder<'a> {
             );
             (false, self_assignments)
         } else {
-            // Compute implicit_return: in this branch the body is always fully analyzed,
-            // so we can always determine whether there's an implicit return.
-            let implicit_return = Some(self.implicit_return(&body, func_name));
+            let implicit_return = self.implicit_return(&body, func_name);
             let (yields_and_returns, self_assignments, unused_parameters, unused_variables) = self
                 .function_body_scope(
                     parameters,
@@ -1424,13 +1416,7 @@ impl<'a> BindingsBuilder<'a> {
                 facts.is_stub(),
                 diverges_without_exit,
             );
-            // Mirror the `ReturnTypeKind::ShouldInferType` arm in `analyze_return_type`:
-            // we infer iff there's no return annotation and inference was requested.
-            // `implicit_return` is always `Some` in this branch. We additionally
-            // exclude unannotated `__new__`, whose effective return type is
-            // overridden to `Self` at solve time (see `implicit_dunder_new_self`),
-            // not the body-inferred type — so callers should not treat the
-            // visible return as derived from the body.
+            // An unannotated `__new__` returns `Self` regardless of its body.
             let is_implicit_dunder_new = func_name.id == dunder::NEW && class_key.is_some();
             let is_return_inferred =
                 should_infer && return_ann_with_range.is_none() && !is_implicit_dunder_new;

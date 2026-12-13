@@ -2502,20 +2502,23 @@ pub(crate) enum ReturnTypeKind {
         annotation: Idx<KeyAnnotation>,
         is_generator: bool,
     },
-    /// We don't have an explicit return annotation, and we should just act as if the return is annotated as `Any`
-    ShouldReturnAny { is_generator: bool },
-    /// We don't have an explicit return annotation, and we should do our best to infer the return type
-    ShouldInferType {
-        /// The returns from the function.
-        returns: Box<[Idx<Key>]>,
-        implicit_return: Idx<Key>,
-        /// The `yield`s and `yield from`s that are bound.
-        yields: Box<[Idx<KeyYield>]>,
-        yield_froms: Box<[Idx<KeyYieldFrom>]>,
-        /// Whether the function is a generator. Python decides this from the syntax, so a
-        /// `yield` in a suite that the binder skips makes it one even with no `yields` bound.
+    /// Calls use `Any` even when the IDE analyzes the body for hover.
+    ShouldReturnAny {
         is_generator: bool,
+        for_hover: Option<ReturnTypeInference>,
     },
+    ShouldInferType(ReturnTypeInference),
+}
+
+/// The bindings needed to infer the result of a function from its body.
+#[derive(Clone, Debug)]
+pub(crate) struct ReturnTypeInference {
+    pub(crate) returns: Box<[Idx<Key>]>,
+    pub(crate) implicit_return: Idx<Key>,
+    pub(crate) yields: Box<[Idx<KeyYield>]>,
+    pub(crate) yield_froms: Box<[Idx<KeyYieldFrom>]>,
+    /// A `yield` in a suite that the binder skips still makes the function a generator.
+    pub(crate) is_generator: bool,
 }
 
 impl ReturnTypeKind {
@@ -2523,7 +2526,7 @@ impl ReturnTypeKind {
         match self {
             Self::ShouldTrustAnnotation { .. } => true,
             Self::ShouldReturnAny { .. } => false,
-            Self::ShouldInferType { .. } => false,
+            Self::ShouldInferType(_) => false,
         }
     }
 }
