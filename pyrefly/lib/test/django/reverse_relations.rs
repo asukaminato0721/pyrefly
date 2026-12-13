@@ -795,3 +795,410 @@ person = Person()
 assert_type(person.followers, ManyRelatedManager[Person, models.Model])
 "#,
 );
+
+fn installed_apps_env() -> TestEnv {
+    let mut env = django_env().with_django_settings_module("settings");
+    env.add(
+        "settings",
+        r#"
+INSTALLED_APPS = [
+    "django.contrib.staticfiles",
+    "authors",
+    "books",
+]
+"#,
+    );
+    env.add("authors", "");
+    env.add(
+        "authors.models",
+        r#"
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+"#,
+    );
+    env.add("books", "");
+    env.add(
+        "books.models",
+        r#"
+from django.db import models
+from authors.models import Author
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_installed_apps_cross_module_reverse_relations,
+    installed_apps_env(),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Author
+from books.models import Book
+
+assert_type(Author().book_set, RelatedManager[Book])
+"#,
+);
+
+fn installed_apps_app_config_env() -> TestEnv {
+    let mut env = django_env().with_django_settings_module("settings");
+    env.add(
+        "settings",
+        r#"
+INSTALLED_APPS = [
+    "project.authors",
+    "project.books.apps.BooksConfig",
+]
+"#,
+    );
+    env.add("project", "");
+    env.add("project.authors", "");
+    env.add(
+        "project.authors.models",
+        r#"
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+"#,
+    );
+    env.add("project.books", "");
+    env.add(
+        "project.books.apps",
+        r#"
+from django.apps import AppConfig
+
+class BooksConfig(AppConfig):
+    name = "project.books"
+    label = "custom_books"
+"#,
+    );
+    env.add(
+        "project.books.models",
+        r#"
+from django.db import models
+
+class Book(models.Model):
+    author = models.ForeignKey(
+        "authors.Author",
+        on_delete=models.CASCADE,
+        related_name="%(app_label)s_%(class)s_set",
+    )
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_installed_apps_app_config_and_custom_label,
+    installed_apps_app_config_env(),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from project.authors.models import Author
+from project.books.models import Book
+
+assert_type(Book().author, Author)
+assert_type(Author().custom_books_book_set, RelatedManager[Book])
+"#,
+);
+
+fn installed_apps_models_package_env() -> TestEnv {
+    let mut env = django_env().with_django_settings_module("settings");
+    env.add("settings", "INSTALLED_APPS = ['authors', 'books']\n");
+    env.add("authors", "");
+    env.add(
+        "authors.models",
+        r#"
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+"#,
+    );
+    env.add("books", "");
+    env.add_with_path(
+        "books.models",
+        "books/models/__init__.py",
+        r#"
+from .book import Book
+from . import magazine
+from .review import *
+"#,
+    );
+    env.add_with_path(
+        "books.models.book",
+        "books/models/book.py",
+        r#"
+from django.db import models
+from authors.models import Author
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+"#,
+    );
+    env.add_with_path(
+        "books.models.magazine",
+        "books/models/magazine.py",
+        r#"
+from django.db import models
+from authors.models import Author
+
+class Magazine(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+"#,
+    );
+    env.add_with_path(
+        "books.models.review",
+        "books/models/review.py",
+        r#"
+from django.db import models
+from authors.models import Author
+
+class Review(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_installed_apps_models_package,
+    installed_apps_models_package_env(),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Author
+from books.models.book import Book
+from books.models.magazine import Magazine
+from books.models.review import Review
+
+assert_type(Author().book_set, RelatedManager[Book])
+assert_type(Author().magazine_set, RelatedManager[Magazine])
+assert_type(Author().review_set, RelatedManager[Review])
+"#,
+);
+
+fn installed_apps_split_settings_env() -> TestEnv {
+    let mut env = django_env().with_django_settings_module("config.prod");
+    env.add_with_path("config", "config/__init__.py", "");
+    env.add_with_path(
+        "config.base",
+        "config/base.py",
+        r#"
+DJANGO_APPS = ("django.contrib.auth",)
+INSTALLED_APPS = list(DJANGO_APPS) + ["authors", "removed_app"]
+"#,
+    );
+    env.add_with_path(
+        "config.prod",
+        "config/prod.py",
+        r#"
+from .base import *
+
+EXTRA_APPS = ["books"]
+INSTALLED_APPS = [*INSTALLED_APPS, *EXTRA_APPS]
+INSTALLED_APPS.append("magazines")
+INSTALLED_APPS.remove("removed_app")
+"#,
+    );
+    env.add("authors", "");
+    env.add(
+        "authors.models",
+        "from django.db import models\nclass Author(models.Model): pass\n",
+    );
+    env.add("books", "");
+    env.add(
+        "books.models",
+        "from django.db import models\nfrom authors.models import Author\nclass Book(models.Model):\n    author = models.ForeignKey(Author, on_delete=models.CASCADE)\n",
+    );
+    env.add("magazines", "");
+    env.add(
+        "magazines.models",
+        "from django.db import models\nfrom authors.models import Author\nclass Magazine(models.Model):\n    author = models.ForeignKey(Author, on_delete=models.CASCADE)\n",
+    );
+    env.add("removed_app", "");
+    env.add(
+        "removed_app.models",
+        "from django.db import models\nfrom authors.models import Author\nclass Removed(models.Model):\n    author = models.ForeignKey(Author, on_delete=models.CASCADE)\n",
+    );
+    env
+}
+
+testcase!(
+    test_installed_apps_expressions_and_split_settings,
+    installed_apps_split_settings_env(),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Author
+from books.models import Book
+from magazines.models import Magazine
+
+assert_type(Author().book_set, RelatedManager[Book])
+assert_type(Author().magazine_set, RelatedManager[Magazine])
+Author().removed_set  # E: `Author` has no attribute `removed_set`
+"#,
+);
+
+fn installed_apps_merged_with_explicit_env() -> TestEnv {
+    let mut env = installed_apps_env().with_django_model_modules(&["extra"]);
+    env.add(
+        "extra",
+        r#"
+from django.db import models
+from authors.models import Author
+
+class Essay(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_installed_apps_merged_with_django_model_modules,
+    installed_apps_merged_with_explicit_env(),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Author
+from books.models import Book
+from extra import Essay
+
+assert_type(Author().book_set, RelatedManager[Book])
+assert_type(Author().essay_set, RelatedManager[Essay])
+"#,
+);
+
+#[test]
+fn test_installed_apps_incremental_invalidation() {
+    let mut env = django_env().with_django_settings_module("settings");
+    env.add("settings", "DEBUG = True\nINSTALLED_APPS = ['authors']\n");
+    env.add("authors", "");
+    env.add(
+        "authors.models",
+        "from django.db import models\nclass Author(models.Model): pass\n",
+    );
+    env.add("books", "");
+    env.add(
+        "books.apps",
+        "from django.apps import AppConfig\nclass BooksConfig(AppConfig):\n    name = 'books'\n",
+    );
+    env.add_with_path(
+        "books.models",
+        "books/models/__init__.py",
+        "from .book import Book\n",
+    );
+    env.add_with_path(
+        "books.models.book",
+        "books/models/book.py",
+        "from django.db import models\nfrom authors.models import Author\nclass Book(models.Model):\n    author = models.ForeignKey(Author, on_delete=models.CASCADE)\n",
+    );
+    env.add_with_path(
+        "books.models.magazine",
+        "books/models/magazine.py",
+        "from django.db import models\nfrom authors.models import Author\nclass Magazine(models.Model):\n    author = models.ForeignKey(Author, on_delete=models.CASCADE)\n",
+    );
+    env.add(
+        "main",
+        r#"
+from authors.models import Author
+
+Author().book_set
+Author().magazine_set
+"#,
+    );
+    let main = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::memory(PathBuf::from("main.py")),
+        env.sys_info(),
+    );
+    let state = State::new(env.config_finder(), ThreadCount::Inline);
+    // (file_path, new_contents, expected_error_count)
+    let steps: Vec<(Option<(&str, &str)>, usize)> = vec![
+        // Initially only `authors` is in INSTALLED_APPS -> neither reverse relation exists.
+        (None, 2),
+        // Add `books.apps.BooksConfig` -> `book_set` appears, `magazine_set` still missing.
+        (
+            Some((
+                "settings.py",
+                "DEBUG = True\nINSTALLED_APPS = ['authors', 'books.apps.BooksConfig']\n",
+            )),
+            1,
+        ),
+        // Unrelated setting edit keeps exact same errors.
+        (
+            Some((
+                "settings.py",
+                "DEBUG = False\nINSTALLED_APPS = ['authors', 'books.apps.BooksConfig']\n",
+            )),
+            1,
+        ),
+        // Add `from .magazine import Magazine` to `books/models/__init__.py` -> both appear.
+        (
+            Some((
+                "books/models/__init__.py",
+                "from .book import Book\nfrom .magazine import Magazine\n",
+            )),
+            0,
+        ),
+        // Point `BooksConfig.name` at a nonexistent app -> both disappear.
+        (
+            Some((
+                "books/apps.py",
+                "from django.apps import AppConfig\nclass BooksConfig(AppConfig):\n    name = 'missing_app'\n",
+            )),
+            2,
+        ),
+        // Restore `BooksConfig.name` -> both reappear.
+        (
+            Some((
+                "books/apps.py",
+                "from django.apps import AppConfig\nclass BooksConfig(AppConfig):\n    name = 'books'\n",
+            )),
+            0,
+        ),
+        // Remove `books.apps.BooksConfig` from `INSTALLED_APPS` -> both disappear again.
+        (
+            Some((
+                "settings.py",
+                "DEBUG = False\nINSTALLED_APPS = ['authors']\n",
+            )),
+            2,
+        ),
+    ];
+    for (iteration, (edit, expected_errors)) in steps.into_iter().enumerate() {
+        let mut transaction = state.new_committable_transaction(Require::Exports, None);
+        if iteration == 0 {
+            transaction.as_mut().set_memory(env.get_memory());
+        }
+        if let Some((path, content)) = edit {
+            transaction.as_mut().set_memory(vec![(
+                PathBuf::from(path),
+                Some(Arc::new(FileContents::from_source(content.to_owned()))),
+            )]);
+        }
+        transaction
+            .as_mut()
+            .run(&[main.dupe()], Require::Everything, None);
+        let errors = transaction
+            .as_ref()
+            .get_errors([&main])
+            .collect_display_errors();
+        assert_eq!(
+            errors.len(),
+            expected_errors,
+            "iteration {iteration}: {errors:?}"
+        );
+        for error in &errors {
+            assert_eq!(error.error_kind(), ErrorKind::MissingAttribute);
+        }
+        state.commit_transaction(transaction, None);
+    }
+}

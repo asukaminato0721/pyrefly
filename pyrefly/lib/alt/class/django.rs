@@ -8,6 +8,7 @@
 use std::iter;
 
 use pyrefly_python::dunder;
+use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::is_python_identifier;
 use pyrefly_types::callable::Callable;
@@ -38,7 +39,10 @@ use ruff_python_ast::ExprCall;
 use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
+use starlark_map::Hashed;
+use starlark_map::small_map::Entry;
 use starlark_map::small_map::SmallMap;
+use starlark_map::small_set::SmallSet;
 use vec1::vec1;
 
 use crate::alt::answers::LookupAnswer;
@@ -52,6 +56,7 @@ use crate::alt::class::enums::VALUE_PROP;
 use crate::alt::types::class_metadata::ClassMetadata;
 use crate::alt::types::class_metadata::ClassSynthesizedField;
 use crate::alt::types::class_metadata::ClassSynthesizedFields;
+use crate::alt::types::class_metadata::DjangoAppConfigMetadata;
 use crate::alt::types::class_metadata::DjangoModelMetadata;
 use crate::alt::types::class_metadata::DjangoRestFrameworkSerializerKind;
 use crate::alt::types::class_metadata::DjangoReverseRelationIndex;
@@ -59,6 +64,7 @@ use crate::alt::types::instance::Instance;
 use crate::binding::binding::BindingDjangoRelations;
 use crate::binding::binding::ClassFieldDefinition;
 use crate::binding::binding::ExprOrBinding;
+use crate::binding::binding::KeyClassField;
 use crate::binding::django::DjangoFieldInfo;
 use crate::error::collector::ErrorCollector;
 
@@ -155,6 +161,19 @@ const AS_MANAGER: Name = Name::new_static("as_manager");
 const FROM_QUERYSET: Name = Name::new_static("from_queryset");
 const DESCRIPTOR_CLASS: Name = Name::new_static("descriptor_class");
 const ATTR_CLASS: Name = Name::new_static("attr_class");
+const MODELS: Name = Name::new_static("models");
+
+fn django_app_label(module: &ModuleName) -> Option<&str> {
+    let mut parts = module.as_str().rsplit('.');
+    parts.find(|part| *part == "models")?;
+    parts.next()
+}
+
+/// A resolved Django model module together with an optional custom `AppConfig.label`.
+pub(crate) struct DjangoModelModule {
+    pub(crate) key: ModuleKey,
+    pub(crate) app_label: Option<Name>,
+}
 
 /// Find a keyword argument by name and return its value expression.
 fn find_keyword<'a>(call_expr: &'a ExprCall, name: &Name) -> Option<&'a Expr> {
@@ -215,6 +234,44 @@ pub(crate) enum DjangoCall {
 }
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
+    /// Extract static `name` and `label` metadata from a `django.apps.AppConfig` subclass.
+    pub(crate) fn django_app_config_metadata(
+        &self,
+        cls: &Class,
+        bases_with_metadata: &[(Class, &ClassMetadata)],
+    ) -> Option<Box<DjangoAppConfigMetadata>> {
+        if !inherits_known_class(bases_with_metadata, KnownClass::DjangoAppConfig, |metadata| {
+            metadata.django_app_config_metadata().is_some()
+        }) {
+            return None;
+        }
+        let inherited = bases_with_metadata
+            .iter()
+            .find_map(|(_, metadata)| metadata.django_app_config_metadata());
+        let class_str_attr = |attr: Name| -> Option<&str> {
+            let key = KeyClassField(cls.index(), attr);
+            let idx = self.bindings().key_to_idx_hashed_opt(Hashed::new(&key))?;
+            let ClassFieldDefinition::AssignedInBody { value, .. } =
+                &self.bindings().get::<KeyClassField>(idx).definition
+            else {
+                return None;
+            };
+            let ExprOrBinding::Expr(Expr::StringLiteral(lit)) = value.as_ref() else {
+                return None;
+            };
+            Some(lit.value.to_str())
+        };
+        let name = class_str_attr(Name::new_static("name"))
+            .map(ModuleName::from_str)
+            .filter(|m| m.is_importable())
+            .or_else(|| inherited.and_then(|cfg| cfg.name));
+        let label = class_str_attr(Name::new_static("label"))
+            .filter(|s| is_python_identifier(s))
+            .map(Name::new)
+            .or_else(|| inherited.and_then(|cfg| cfg.label.clone()));
+        Some(Box::new(DjangoAppConfigMetadata { name, label }))
+    }
+
     /// Identify expressions and select their value and SQL NULL rules in MRO order.
     fn django_expression_rule(&self, cls: &Class) -> Option<(ExpressionTypeRule, SqlNullRule)> {
         // This hook also runs for ordinary constructors, including builtins.
@@ -302,9 +359,118 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         Some(DjangoCall::Expression(rule))
     }
 
+    /// Return all Django model modules from explicit `django-model-modules` configuration
+    /// merged with modules inferred from `INSTALLED_APPS` in `django-settings-module`.
+    pub(crate) fn django_model_modules(&self) -> Vec<DjangoModelModule> {
+        let mut modules: SmallMap<ModuleKey, Option<Name>> = SmallMap::new();
+        for key in self.configured_django_model_modules() {
+            modules.entry(key).or_insert(None);
+        }
+        if let Some(settings) = self.django_settings_module() {
+            let installed_apps = self.exports.django_installed_apps(settings);
+            let mut expanded_packages = SmallSet::new();
+            for entry in installed_apps {
+                let Some((app_module, app_label)) = self.resolve_django_app_entry(&entry) else {
+                    continue;
+                };
+                let models_module = app_module.append(&MODELS);
+                let Some(models_key) = self.resolve_module_key(models_module) else {
+                    continue;
+                };
+                let insert_module = |modules: &mut SmallMap<ModuleKey, Option<Name>>,
+                                     key: ModuleKey,
+                                     label: &Option<Name>| {
+                    match modules.entry(key) {
+                        Entry::Occupied(mut e) => {
+                            if e.get().is_none() && label.is_some() {
+                                *e.get_mut() = label.clone();
+                            }
+                        }
+                        Entry::Vacant(e) => {
+                            e.insert(label.clone());
+                        }
+                    }
+                };
+                insert_module(&mut modules, models_key, &app_label);
+                let mut worklist = vec![models_module];
+                while let Some(pkg) = worklist.pop() {
+                    if !expanded_packages.insert(pkg) {
+                        continue;
+                    }
+                    for submodule in self.exports.django_package_submodules(pkg) {
+                        if let Some(sub_key) = self.resolve_module_key(submodule) {
+                            insert_module(&mut modules, sub_key, &app_label);
+                            worklist.push(submodule);
+                        }
+                    }
+                }
+            }
+        }
+        modules
+            .into_iter()
+            .map(|(key, app_label)| DjangoModelModule { key, app_label })
+            .collect()
+    }
+
+    /// Resolve an `INSTALLED_APPS` entry to `(app_module, optional_custom_label)`.
+    /// Supports both app package paths (`"project.accounts"`) and `AppConfig` class paths
+    /// (`"project.accounts.apps.AccountsConfig"`).
+    fn resolve_django_app_entry(&self, entry: &str) -> Option<(ModuleName, Option<Name>)> {
+        let entry_module = ModuleName::from_str(entry);
+        if !entry_module.is_importable() {
+            return None;
+        }
+        if self.resolve_module_key(entry_module).is_some() {
+            return Some((entry_module, None));
+        }
+        let (config_mod_str, cls_name) = entry.rsplit_once('.')?;
+        let config_mod = ModuleName::from_str(config_mod_str);
+        if !config_mod.is_importable() || !is_python_identifier(cls_name) {
+            return None;
+        }
+        let Some(Type::ClassDef(cls)) = self.try_get_from_export(config_mod, Name::new(cls_name))
+        else {
+            return None;
+        };
+        let meta = self.get_metadata_for_class(cls);
+        let app_config = meta.django_app_config_metadata()?;
+        let app_module = app_config.name.or_else(|| {
+            config_mod
+                .as_str()
+                .ends_with(".apps")
+                .then(|| config_mod.parent())
+                .flatten()
+        })?;
+        Some((app_module, app_config.label.clone()))
+    }
+
+    fn django_model_for_label(
+        &self,
+        app_label: &str,
+        model_name: &str,
+        default_module: Option<ModuleName>,
+    ) -> Option<Class> {
+        let model_modules = self.django_model_modules();
+        let configured = model_modules.into_iter().filter_map(|m| {
+            let name = m.key.name();
+            let label = m.app_label.as_deref().or_else(|| django_app_label(&name))?;
+            (label == app_label).then_some(name)
+        });
+        let modules = default_module.into_iter().chain(configured);
+        for module in modules {
+            if let Some(Type::ClassDef(cls)) =
+                self.try_get_from_export(module, Name::new(model_name))
+                && self.get_metadata_for_class(cls).is_django_model()
+            {
+                return Some(*cls);
+            }
+        }
+        None
+    }
+
     /// Resolve a literal AUTH_USER_MODEL without importing Django at runtime.
     pub(crate) fn django_user_model(&self) -> Option<Class> {
-        let (settings, model_modules) = self.django_auth_config()?;
+        let settings = self.django_settings_module()?;
         self.exports.module_exists(settings).finding()?;
         let (app_label, model_name) =
             match self.try_get_from_export(settings, Name::new_static("AUTH_USER_MODEL")) {
@@ -325,20 +491,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             ModuleName::from_str(&format!("{app_label}.models"))
         };
-        let modules = iter::once(module).chain(model_modules.into_iter().filter_map(|module| {
-            let name = module.name();
-            let app = name.as_str().strip_suffix(".models")?.rsplit('.').next()?;
-            (app == app_label).then_some(name)
-        }));
-        for module in modules {
-            if let Some(Type::ClassDef(cls)) =
-                self.try_get_from_export(module, Name::new(model_name))
-                && self.get_metadata_for_class(cls).is_django_model()
-            {
-                return Some(*cls);
-            }
-        }
-        None
+        self.django_model_for_label(app_label, model_name, Some(module))
     }
 
     /// Resolve aggregate values with the same expression rules as model annotations.
@@ -1741,22 +1894,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some(self.class_def_to_instance_type(&model_type))
             }
             Expr::StringLiteral(ExprStringLiteral { value, .. }) => {
-                if value.to_str() == "self" {
-                    Some(self.instantiate(class))
-                } else {
-                    // Django string references may include an app label, but the imported model is
-                    // still looked up by its class name in the current module.
-                    let target = value.to_str();
-                    let class_name = Name::new(
-                        target
-                            .rsplit_once('.')
-                            .map_or(target, |(_, model_name)| model_name),
-                    );
-                    let module_name = class.module_name();
-
-                    self.try_get_from_export(module_name, class_name)
-                        .map(|model_type| self.class_def_to_instance_type(model_type))
+                let target = value.to_str();
+                if target == "self" {
+                    return Some(self.instantiate(class));
                 }
+                let model_name = if let Some((app_label, model_name)) = target.rsplit_once('.') {
+                    if is_python_identifier(app_label)
+                        && is_python_identifier(model_name)
+                        && let Some(model) =
+                            self.django_model_for_label(app_label, model_name, None)
+                    {
+                        return Some(self.instantiate(&model));
+                    }
+                    model_name
+                } else {
+                    target
+                };
+                self.try_get_from_export(class.module_name(), Name::new(model_name))
+                    .map(|model_type| self.class_def_to_instance_type(model_type))
             }
             // we may have to extend this function to handle different kinds of fields in the future
             _ => None,
@@ -2217,19 +2372,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut substituted = raw.replace("%(class)s", &class_name);
         if substituted.contains("%(app_label)s") {
             let module_name = source_class.module_name();
-            let mut module_parts = module_name.as_str().rsplit('.');
-            let mut child = module_parts
-                .next()
-                .expect("rsplit always yields at least one element");
-            let mut app_label = None;
-            for parent in module_parts {
-                if child == "models" {
-                    app_label = Some(parent);
-                    break;
-                }
-                child = parent;
-            }
-            substituted = substituted.replace("%(app_label)s", &app_label?.to_lowercase());
+            let custom_label = self.django_settings_module().and_then(|_| {
+                self.django_model_modules()
+                    .into_iter()
+                    .find(|m| m.key.name() == module_name)
+                    .and_then(|m| m.app_label)
+            });
+            let app_label = custom_label
+                .as_deref()
+                .or_else(|| django_app_label(&module_name))?;
+            substituted = substituted.replace("%(app_label)s", &app_label.to_lowercase());
         }
 
         // Django rejects a related name that is not a valid identifier. This also discards

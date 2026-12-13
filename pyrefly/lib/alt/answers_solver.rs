@@ -2844,19 +2844,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         !self.stack().sccs_is_empty()
     }
 
-    /// Read the configuration used to resolve Django's user model.
-    pub(crate) fn django_auth_config(&self) -> Option<(ModuleName, Vec<ModuleKey>)> {
-        Some((
-            self.answers.django_settings_module()?,
-            self.answers.django_model_modules(),
-        ))
+    /// Return the configured Django settings module and track configuration changes.
+    pub(crate) fn django_settings_module(&self) -> Option<ModuleName> {
+        self.answers.django_settings_module()
+    }
+
+    /// Return explicitly configured `django-model-modules` and track configuration changes.
+    pub(crate) fn configured_django_model_modules(&self) -> Vec<ModuleKey> {
+        self.answers.django_model_modules()
+    }
+
+    /// Resolve a module name to its `ModuleKey`, recording an existence dependency.
+    pub(crate) fn resolve_module_key(&self, module: ModuleName) -> Option<ModuleKey> {
+        self.answers.resolve_module_key(module)
     }
 
     pub(crate) fn django_reverse_relations(&self, cls: &Class) -> Option<ClassSynthesizedFields> {
+        let current_key = self.module().key();
         let current = self
             .answers
             .get(
-                LookupModule::Exact(self.module().key()),
+                LookupModule::Exact(current_key),
                 &KeyDjangoRelations,
                 self.thread_state,
                 self.answer_scope,
@@ -2867,14 +2875,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
         // Each module must record its own dependencies, even when another solve already
         // computed the relation index. Answer lookup memoizes the indices.
-        let configured = self
-            .answers
-            .django_model_modules()
+        let model_modules = self.django_model_modules();
+        let configured = model_modules
             .into_iter()
-            .filter_map(|key| {
+            .filter(|m| m.key != current_key)
+            .filter_map(|m| {
                 self.answers
                     .get(
-                        LookupModule::Exact(key),
+                        LookupModule::Exact(m.key),
                         &KeyDjangoRelations,
                         self.thread_state,
                         self.answer_scope,
