@@ -5483,6 +5483,51 @@ f(x=1.0)
     );
 }
 
+// https://github.com/pyrefly-org/pyrefly/issues/3376
+#[test]
+fn hover_infers_return_only_at_unannotated_definition() {
+    let code = r#"
+import numpy as np
+
+def calculate():
+#   ^
+    return np.zeros(1000)
+
+result = calculate()
+# ^
+
+def annotated() -> object:
+#   ^
+    return np.zeros(1000)
+
+def stub(): ...
+#   ^
+"#;
+    let mut env = TestEnv::new_skip_check_no_infer();
+    env.add(
+        "numpy",
+        "class ndarray: ...\ndef zeros(size: int) -> ndarray: ...\n",
+    );
+    env.add("main", code);
+    let (state, handle) = env.to_state();
+    let handle = handle("main");
+    let positions = extract_cursors_for_test(code);
+    let hover = get_test_report(&state, &handle, positions[0]);
+    assert!(hover.contains("def calculate() -> ndarray"), "{hover}");
+
+    // The checker still treats the result of a call as unknown.
+    let result = get_test_report(&state, &handle, positions[1]);
+    assert!(result.contains("result: Unknown"), "{result}");
+
+    let annotated = get_test_report(&state, &handle, positions[2]);
+    assert!(
+        annotated.contains("def annotated() -> object"),
+        "{annotated}"
+    );
+    let stub = get_test_report(&state, &handle, positions[3]);
+    assert!(stub.contains("def stub() -> Unknown"), "{stub}");
+}
+
 /// When `check_unannotated_defs = false`, hover should still work inside
 /// unannotated function bodies because they are analyzed for IDE features.
 #[test]
