@@ -232,6 +232,91 @@ assert_type(article.reporter_id, int)
 "#,
 );
 
+fn django_env_with_related_apps() -> TestEnv {
+    let mut env = django_env().with_django_model_modules(&[
+        "authors.models",
+        "project.publishers.models",
+        "books.models",
+    ]);
+    env.add("authors", "");
+    env.add(
+        "authors.models",
+        r#"
+from django.db import models
+
+class Author(models.Model): ...
+
+class Agent(models.Model):
+    favorite = models.ForeignKey("books.Book", on_delete=models.CASCADE, null=True)
+"#,
+    );
+    env.add("project", "");
+    env.add("project.publishers", "");
+    env.add(
+        "project.publishers.models",
+        r#"
+from django.db import models
+
+class Publisher(models.Model):
+    id = models.UUIDField(primary_key=True)
+"#,
+    );
+    env.add("books", "");
+    env.add(
+        "books.models",
+        r#"
+from django.db import models
+from authors.models import Agent
+
+class Publisher(models.Model): ...
+
+class Book(models.Model):
+    agent = models.ForeignKey(Agent, on_delete=models.CASCADE)
+    author = models.ForeignKey("authors.Author", on_delete=models.CASCADE)
+    publisher = models.ForeignKey(to="publishers.Publisher", on_delete=models.CASCADE, null=True)
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_foreign_key_configured_app_label,
+    django_env_with_related_apps(),
+    r#"
+from typing import assert_type
+from uuid import UUID
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Agent, Author
+from books.models import Book
+from project.publishers.models import Publisher
+
+book = Book()
+assert_type(book.agent, Agent)
+assert_type(book.agent.favorite, Book | None)
+assert_type(book.agent.favorite_id, int | None)
+assert_type(book.author, Author)
+assert_type(book.author_id, int)
+assert_type(book.publisher, Publisher | None)
+assert_type(book.publisher_id, UUID | None)
+assert_type(Author().book_set, RelatedManager[Book])
+"#,
+);
+
+django_testcase!(
+    test_foreign_key_unresolved_target,
+    r#"
+from typing import Any, assert_type
+from django.db import models
+
+class Book(models.Model):
+    author = models.ForeignKey("authors.Author", on_delete=models.CASCADE)
+    cover = models.OneToOneField("Cover", on_delete=models.CASCADE, null=True)
+
+assert_type(Book().author_id, Any)
+assert_type(Book().cover_id, Any)
+"#,
+);
+
 testcase!(
     test_foreign_key_module_alias,
     django_env_with_model_import(),
