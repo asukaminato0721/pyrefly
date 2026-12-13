@@ -2756,12 +2756,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         !self.stack().sccs_is_empty()
     }
 
-    /// Read the configuration used to resolve Django's user model.
-    pub(crate) fn django_auth_config(&self) -> Option<(ModuleName, Vec<ModuleKey>)> {
-        Some((
-            self.answers.django_settings_module()?,
-            self.answers.django_model_modules(),
-        ))
+    pub(crate) fn django_settings_module(&self) -> Option<ModuleName> {
+        self.answers.django_settings_module()
+    }
+
+    pub(crate) fn django_model_modules(&self) -> impl Iterator<Item = ModuleName> {
+        self.answers
+            .django_model_modules()
+            .into_iter()
+            .map(ModuleKey::name)
     }
 
     pub(crate) fn django_reverse_relations(&self, cls: &Class) -> Option<ClassSynthesizedFields> {

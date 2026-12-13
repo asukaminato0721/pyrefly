@@ -156,6 +156,12 @@ const FROM_QUERYSET: Name = Name::new_static("from_queryset");
 const DESCRIPTOR_CLASS: Name = Name::new_static("descriptor_class");
 const ATTR_CLASS: Name = Name::new_static("attr_class");
 
+fn django_app_label(module: &ModuleName) -> Option<&str> {
+    let mut parts = module.as_str().rsplit('.');
+    parts.find(|part| *part == "models")?;
+    parts.next()
+}
+
 /// Find a keyword argument by name and return its value expression.
 fn find_keyword<'a>(call_expr: &'a ExprCall, name: &Name) -> Option<&'a Expr> {
     call_expr
@@ -304,7 +310,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Resolve a literal AUTH_USER_MODEL without importing Django at runtime.
     pub(crate) fn django_user_model(&self) -> Option<Class> {
-        let (settings, model_modules) = self.django_auth_config()?;
+        let settings = self.django_settings_module()?;
         self.exports.module_exists(settings).finding()?;
         let (app_label, model_name) =
             match self.try_get_from_export(settings, Name::new_static("AUTH_USER_MODEL")) {
@@ -325,11 +331,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             ModuleName::from_str(&format!("{app_label}.models"))
         };
-        let modules = iter::once(module).chain(model_modules.into_iter().filter_map(|module| {
-            let name = module.name();
-            let app = name.as_str().strip_suffix(".models")?.rsplit('.').next()?;
-            (app == app_label).then_some(name)
-        }));
+        self.django_model_for_label(app_label, model_name, Some(module))
+    }
+
+    fn django_model_for_label(
+        &self,
+        app_label: &str,
+        model_name: &str,
+        default_module: Option<ModuleName>,
+    ) -> Option<Class> {
+        let configured = self
+            .django_model_modules()
+            .filter(|module| django_app_label(module) == Some(app_label));
+        let modules = default_module.into_iter().chain(configured);
         for module in modules {
             if let Some(Type::ClassDef(cls)) =
                 self.try_get_from_export(module, Name::new(model_name))
@@ -1165,18 +1179,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
 
         let base_type = if field_name.is_some()
+            && (self.is_foreign_key_like_field(field) || self.is_many_to_many_field(field))
             && let Some(e) = initial_value_expr
             && let Some(call_expr) = e.as_call_expr()
             && let Some(to_expr) = call_expr.arguments.find_argument_value("to", 0)
             && let Some(model_type) = self.resolve_target(to_expr, class)
         {
-            if self.is_foreign_key_like_field(field) {
-                Some((model_type.clone(), model_type))
-            } else if self.is_many_to_many_field(field) {
+            if self.is_many_to_many_field(field) {
                 return self.get_manager_type(model_type).map(|ty| (ty.clone(), ty));
-            } else {
-                None
             }
+            Some((model_type.clone(), model_type))
         } else {
             None
         };
@@ -1741,22 +1753,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some(self.class_def_to_instance_type(&model_type))
             }
             Expr::StringLiteral(ExprStringLiteral { value, .. }) => {
-                if value.to_str() == "self" {
-                    Some(self.instantiate(class))
-                } else {
-                    // Django string references may include an app label, but the imported model is
-                    // still looked up by its class name in the current module.
-                    let target = value.to_str();
-                    let class_name = Name::new(
-                        target
-                            .rsplit_once('.')
-                            .map_or(target, |(_, model_name)| model_name),
-                    );
-                    let module_name = class.module_name();
-
-                    self.try_get_from_export(module_name, class_name)
-                        .map(|model_type| self.class_def_to_instance_type(model_type))
+                let target = value.to_str();
+                if target == "self" {
+                    return Some(self.instantiate(class));
                 }
+                let model_name = if let Some((app_label, model_name)) = target.rsplit_once('.') {
+                    if let Some(model) = self.django_model_for_label(app_label, model_name, None) {
+                        return Some(self.instantiate(&model));
+                    }
+                    model_name
+                } else {
+                    target
+                };
+                self.try_get_from_export(class.module_name(), Name::new(model_name))
+                    .map(|model_type| self.class_def_to_instance_type(model_type))
             }
             // we may have to extend this function to handle different kinds of fields in the future
             _ => None,
@@ -1990,32 +2000,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Returns the primary key type of the related model.
-    fn get_foreign_key_id_type(&self, class: &Class, class_field: &ClassField) -> Option<Type> {
-        let field_type = class_field.ty();
-        if !matches!(&field_type, Type::ClassType(field)
-            if self.is_foreign_key_like_field(field.class_object()))
-        {
-            return None;
-        }
-
-        // Get the related model type from the field
-        let (ty, _) = self.get_django_field_types(&field_type, class, None, None)?;
-        let (related_cls, is_foreign_key_nullable) = match ty {
-            Type::Union(f) => {
-                // Nullable foreign key: extract the class type from the union
-                let cls = f.members.iter().find_map(|variant| match variant {
-                    Type::ClassType(cls) => Some(cls.clone()),
-                    _ => None,
-                })?;
-                (cls, true)
-            }
-            Type::ClassType(cls) => (cls, false),
-            _ => return None,
-        };
-
-        // Get the pk type from the related model and make it nullable if needed
-        let (pk_type, _) = self.get_pk_field_type(related_cls.class_object())?;
-        if is_foreign_key_nullable {
+    fn get_foreign_key_id_type(&self, class: &Class, field_type: &Type) -> Option<Type> {
+        let (ty, _) = self.get_django_field_types(field_type, class, None, None)?;
+        let related_cls = ty.as_unions().iter().find_map(|variant| match variant {
+            Type::ClassType(cls) => Some(cls.class_object()),
+            _ => None,
+        })?;
+        let (pk_type, _) = self.get_pk_field_type(related_cls)?;
+        if ty.as_unions().iter().any(Type::is_none) {
             Some(self.union(pk_type, self.heap.mk_none()))
         } else {
             Some(pk_type)
@@ -2043,9 +2035,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // We use field names cached in metadata (detected during binding phase)
         // to avoid triggering type resolution during synthesis, which can cause cycles.
         for field_name in &django_metadata.foreign_key_like_fields {
-            if let Some(class_field) = self.get_field_from_current_class_only(cls, field_name)
-                && let Some(fk_id_type) = self.get_foreign_key_id_type(cls, class_field)
+            let Some(class_field) = self.get_field_from_current_class_only(cls, field_name) else {
+                continue;
+            };
+            let field_type = class_field.ty();
+            if let Type::ClassType(field) = &field_type
+                && self.is_foreign_key_like_field(field.class_object())
             {
+                let fk_id_type = self
+                    .get_foreign_key_id_type(cls, &field_type)
+                    .unwrap_or_else(|| self.heap.mk_any_implicit());
                 let id_field_name = Name::new(format!("{}_id", field_name));
                 fields.insert(id_field_name, ClassSynthesizedField::new(fk_id_type));
             }
@@ -2217,19 +2216,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut substituted = raw.replace("%(class)s", &class_name);
         if substituted.contains("%(app_label)s") {
             let module_name = source_class.module_name();
-            let mut module_parts = module_name.as_str().rsplit('.');
-            let mut child = module_parts
-                .next()
-                .expect("rsplit always yields at least one element");
-            let mut app_label = None;
-            for parent in module_parts {
-                if child == "models" {
-                    app_label = Some(parent);
-                    break;
-                }
-                child = parent;
-            }
-            substituted = substituted.replace("%(app_label)s", &app_label?.to_lowercase());
+            let app_label = django_app_label(&module_name)?;
+            substituted = substituted.replace("%(app_label)s", &app_label.to_lowercase());
         }
 
         // Django rejects a related name that is not a valid identifier. This also discards
