@@ -1594,6 +1594,10 @@ pub(crate) trait LookupAnswer: Sized {
     /// Return the configured Django settings module and track configuration changes.
     fn django_settings_module(&self) -> Option<ModuleName>;
 
+    /// Resolve a module name to its `ModuleKey`, recording an existence dependency so
+    /// creating or deleting the module invalidates the caller.
+    fn resolve_module_key(&self, module: ModuleName) -> Option<ModuleKey>;
+
     /// Whether an explicit consumer needs evidence from otherwise ignored diagnostics.
     fn needs_ignored_diagnostics(&self) -> bool;
 

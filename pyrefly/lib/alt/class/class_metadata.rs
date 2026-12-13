@@ -383,6 +383,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
 
         let django_model_metadata = django_model_metadata(&bases_with_metadata, django_field_info);
+        let django_app_config_metadata =
+            self.django_app_config_metadata(cls, &bases_with_metadata);
         let is_django_rest_framework_serializer = inherits_known_class(
             &bases_with_metadata,
             KnownClass::RestFrameworkSerializer,
@@ -638,6 +640,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             dataclass_transform_metadata,
             is_dataclass_transform_root,
             django_model_metadata,
+            django_app_config_metadata,
             is_django_rest_framework_serializer,
             is_factory_boy_factory,
             is_metaclass,

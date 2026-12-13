@@ -215,21 +215,26 @@ assert_type(reporter.article_set, RelatedManager[Article])
 
 <Since version="1.6.0">
 
-For models in different modules, list their module names in `pyrefly.toml`.
-For `"accounts.User"`, Pyrefly checks the listed `accounts` modules first, then the source module.
+For models in different modules, set `django-settings-module` in `pyrefly.toml` so Pyrefly can
+infer model modules from `INSTALLED_APPS`, or list them explicitly with `django-model-modules`.
+For `"accounts.User"`, Pyrefly checks the matching `accounts` modules first, then the source module.
 
 ```toml
+django-settings-module = "myproject.settings"
+
+# Optional: add extra model modules not statically discoverable from INSTALLED_APPS
 django-model-modules = [
   "accounts.models",
   "articles.models",
 ]
 ```
 
-In `pyproject.toml`, use `[tool.pyrefly]`. Entries are importable module names, not paths or globs.
+In `pyproject.toml`, use `[tool.pyrefly]`. Entries in `django-model-modules` are importable module names, not paths or globs.
 
 </Since>
 
-Pyrefly matches relationship fields by name and does not recognize subclasses.
+Pyrefly matches relationship fields by name and does not recognize subclasses. Custom
+`AppConfig.label` values require listing the explicit `AppConfig` class path in `INSTALLED_APPS`.
 
 ---
 
