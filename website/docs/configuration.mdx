@@ -1118,9 +1118,8 @@ values and dynamically computed settings are not supported.
 
 ### `django-model-modules`
 
-Lists modules that declare Django models. Pyrefly uses these modules to discover reverse
-relationships whose source and target models are defined in different modules. Relationships
-between models in the same module are discovered automatically.
+Lists Django model modules. Pyrefly uses them to resolve `"app_label.Model"` references and
+discover reverse relationships across modules. Relationships within a module need no configuration.
 
 ```toml
 django-model-modules = [

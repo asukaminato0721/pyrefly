@@ -226,11 +226,11 @@ django-model-modules = [
 
 In `pyproject.toml`, use `[tool.pyrefly]`. Entries are importable module names, not paths or globs.
 
+Pyrefly resolves `"accounts.User"` in the listed modules for the `accounts` app, then in the source module.
+
 </Since>
 
-Pyrefly matches relationship fields by name and does not recognize subclasses. String references
-resolve only to models defined or imported in the source module. Pyrefly does not use app labels
-to locate models.
+Pyrefly matches relationship fields by name and does not recognize subclasses.
 
 ---
 
