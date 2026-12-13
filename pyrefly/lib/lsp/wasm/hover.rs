@@ -28,6 +28,7 @@ use pyrefly_python::ignore::Tool;
 use pyrefly_python::ignore::TypeIgnoreUnknownTagBehavior;
 use pyrefly_python::module::Module;
 use pyrefly_python::module::TextRangeWithModule;
+use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Param;
@@ -62,6 +63,9 @@ use ruff_text_size::TextSize;
 use vec1::Vec1;
 
 use crate::alt::answers_solver::AnswersSolver;
+use crate::binding::binding::Binding;
+use crate::binding::binding::Key;
+use crate::binding::binding::ReturnTypeKind;
 use crate::binding::bindings::BindingsBuilder;
 use crate::error::error::Error;
 use crate::export::doc_ranges::function_doc_ranges;
@@ -1896,6 +1900,25 @@ pub(crate) fn get_hover_with_verbosity(
                 {
                     // Type parameter displays (e.g. `T@Foo (covariant)`) never contain unions.
                     return (display, false);
+                }
+                // Only the definition shows what the body returns. Call sites still use
+                // the signature that the checker publishes under the project's settings.
+                if let Type::Function(func) = &mut cloned
+                    && let Some(id) = func.metadata.kind.as_func_def_id()
+                    && id.module_key() == solver.module().key()
+                    && let Some(range) = solver.bindings().function_def_range(id.def_index())
+                    && range.contains_inclusive(position)
+                {
+                    let bindings = solver.bindings();
+                    let key = Key::ReturnType(ShortIdentifier::from_text_range(range));
+                    if let Binding::ReturnType(ret) = bindings.get(bindings.key_to_idx(&key))
+                        && let ReturnTypeKind::ShouldReturnAny {
+                            for_hover: Some(inference),
+                            ..
+                        } = &ret.kind
+                    {
+                        func.signature.ret = solver.infer_return_type(inference, ret.is_async);
+                    }
                 }
                 // Named unions can be surfaced by the class/kwargs transforms, so pick the
                 // type we're about to render first.

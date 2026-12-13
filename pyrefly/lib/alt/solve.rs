@@ -198,6 +198,7 @@ use crate::binding::binding::RaisedException;
 use crate::binding::binding::ReturnExplicit;
 use crate::binding::binding::ReturnImplicit;
 use crate::binding::binding::ReturnType;
+use crate::binding::binding::ReturnTypeInference;
 use crate::binding::binding::ReturnTypeKind;
 use crate::binding::binding::SizeExpectation;
 use crate::binding::binding::SuiteGate;
@@ -5856,91 +5857,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let ty = self.get_idx(*annotation).annotation.get_type().clone();
                 self.return_type_from_annotation(ty, x.is_async, *is_generator)
             }
-            ReturnTypeKind::ShouldReturnAny { is_generator } => self.return_type_from_annotation(
-                self.heap.mk_any_implicit(),
-                x.is_async,
-                *is_generator,
-            ),
-            ReturnTypeKind::ShouldInferType {
-                returns,
-                implicit_return,
-                yields,
-                yield_froms,
-                is_generator,
-            } => {
-                let returns = returns.iter().map(|k| self.get_idx(*k).ty().clone());
-                let implicit_return = self.get_idx(*implicit_return);
-                // TODO: It should always be a no-op to include a `Type::Never` in unions, but
-                // `simple::test_solver_variables` fails if we do, because `solver::unions` does
-                // `is_subset_eq` to force free variables, causing them to be equated to
-                // `Type::Never` instead of becoming `Type::Any`.
-                let return_ty = if implicit_return.ty().is_never() {
-                    self.unions(returns.collect())
-                } else {
-                    self.unions(
-                        returns
-                            .chain(iter::once(implicit_return.ty().clone()))
-                            .collect(),
-                    )
-                };
-                // Cap inferred return unions aggressively. A small shared width
-                // budget keeps both top-level and nested inferred unions from
-                // accumulating many alternatives across recursive inference.
-                // For inferred return types, wide unions are often noisy and
-                // prone to downstream false positives even when they converge.
-                const MAX_INFERRED_RETURN_UNION_WIDTH: usize = 3;
-                // Truncate excessively deep inferred return types. During iterative
-                // SCC solving, mutually-recursive functions with self-referential return
-                // types (e.g. `dict[int, dict[int, …]]`) grow one nesting level deeper
-                // per iteration. A limit of 3 lets truncation kick in by iteration 4
-                // while keeping the global fixpoint iteration budget at 5.
-                const MAX_INFERRED_RETURN_NESTING_DEPTH: usize = 3;
-                // Callables do not accumulate a nesting level per iteration, so capping one
-                // cannot help convergence and would only replace the types in its signature
-                // with `Any`. Inferred types there are capped when their own function is solved.
-                let return_ty = if return_ty.is_toplevel_callable() {
-                    return_ty
-                } else if self.stack().widen_inferred_return(
-                    return_ty.union_width() > MAX_INFERRED_RETURN_UNION_WIDTH,
-                ) {
-                    self.heap.mk_any_implicit()
-                } else {
-                    let any = self.heap.mk_any_implicit();
-                    return_ty.truncate_class_nesting(
-                        MAX_INFERRED_RETURN_NESTING_DEPTH,
-                        MAX_INFERRED_RETURN_UNION_WIDTH,
-                        &any,
-                    )
-                };
-                if *is_generator {
-                    let yield_ty = self.unions({
-                        let yield_tys =
-                            yields.iter().map(|idx| self.get_idx(*idx).yield_ty.clone());
-                        let yield_from_tys = yield_froms
-                            .iter()
-                            .map(|idx| self.get_idx(*idx).yield_ty.clone());
-                        yield_tys.chain(yield_from_tys).collect()
-                    });
-                    // The send type is a default, not a type inferred from `yield from` delegates.
-                    let send_ty = self.default_generator_send_type();
-                    if x.is_async {
-                        self.heap
-                            .mk_class_type(self.stdlib.async_generator(yield_ty, send_ty))
-                    } else {
-                        self.heap
-                            .mk_class_type(self.stdlib.generator(yield_ty, send_ty, return_ty))
-                    }
-                } else if x.is_async {
-                    // As in `return_type_from_annotation`, the coroutine's `Any`s are explicit.
-                    let any_explicit = self.heap.mk_any_explicit();
-                    self.heap.mk_class_type(self.stdlib.coroutine_type(
-                        any_explicit.clone(),
-                        any_explicit,
-                        return_ty,
-                    ))
-                } else {
-                    return_ty
-                }
+            ReturnTypeKind::ShouldReturnAny { is_generator, .. } => self
+                .return_type_from_annotation(
+                    self.heap.mk_any_implicit(),
+                    x.is_async,
+                    *is_generator,
+                ),
+            ReturnTypeKind::ShouldInferType(inference) => {
+                self.infer_return_type(inference, x.is_async)
             }
         };
         if let Some(class_key) = x.implicit_dunder_new_self {
@@ -5951,6 +5875,94 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self.heap.mk_self_type(self.as_class_type_unchecked(cls))
         } else {
             ty
+        }
+    }
+
+    /// Infer the return type from the explicit returns, fallthrough paths and yields.
+    pub(crate) fn infer_return_type(
+        &self,
+        inference: &ReturnTypeInference,
+        is_async: bool,
+    ) -> Type {
+        let ReturnTypeInference {
+            returns,
+            implicit_return,
+            yields,
+            yield_froms,
+            is_generator,
+        } = inference;
+        let returns = returns.iter().map(|k| self.get_idx(*k).ty().clone());
+        let implicit_return = self.get_idx(*implicit_return);
+        // TODO: It should always be a no-op to include a `Type::Never` in unions, but
+        // `simple::test_solver_variables` fails if we do, because `solver::unions` does
+        // `is_subset_eq` to force free variables, causing them to be equated to
+        // `Type::Never` instead of becoming `Type::Any`.
+        let return_ty = if implicit_return.ty().is_never() {
+            self.unions(returns.collect())
+        } else {
+            self.unions(
+                returns
+                    .chain(iter::once(implicit_return.ty().clone()))
+                    .collect(),
+            )
+        };
+        // Cap inferred return unions aggressively. A small shared width
+        // budget keeps both top-level and nested inferred unions from
+        // accumulating many alternatives across recursive inference.
+        // For inferred return types, wide unions are often noisy and
+        // prone to downstream false positives even when they converge.
+        const MAX_INFERRED_RETURN_UNION_WIDTH: usize = 3;
+        // Truncate excessively deep inferred return types. During iterative
+        // SCC solving, mutually-recursive functions with self-referential return
+        // types (e.g. `dict[int, dict[int, …]]`) grow one nesting level deeper
+        // per iteration. A limit of 3 lets truncation kick in by iteration 4
+        // while keeping the global fixpoint iteration budget at 5.
+        const MAX_INFERRED_RETURN_NESTING_DEPTH: usize = 3;
+        // Callables do not accumulate a nesting level per iteration, so capping one
+        // cannot help convergence and would only replace the types in its signature
+        // with `Any`. Inferred types there are capped when their own function is solved.
+        let return_ty = if return_ty.is_toplevel_callable() {
+            return_ty
+        } else if self
+            .stack()
+            .widen_inferred_return(return_ty.union_width() > MAX_INFERRED_RETURN_UNION_WIDTH)
+        {
+            self.heap.mk_any_implicit()
+        } else {
+            let any = self.heap.mk_any_implicit();
+            return_ty.truncate_class_nesting(
+                MAX_INFERRED_RETURN_NESTING_DEPTH,
+                MAX_INFERRED_RETURN_UNION_WIDTH,
+                &any,
+            )
+        };
+        if *is_generator {
+            let yield_ty = self.unions({
+                let yield_tys = yields.iter().map(|idx| self.get_idx(*idx).yield_ty.clone());
+                let yield_from_tys = yield_froms
+                    .iter()
+                    .map(|idx| self.get_idx(*idx).yield_ty.clone());
+                yield_tys.chain(yield_from_tys).collect()
+            });
+            // The send type is a default, not a type inferred from `yield from` delegates.
+            let send_ty = self.default_generator_send_type();
+            if is_async {
+                self.heap
+                    .mk_class_type(self.stdlib.async_generator(yield_ty, send_ty))
+            } else {
+                self.heap
+                    .mk_class_type(self.stdlib.generator(yield_ty, send_ty, return_ty))
+            }
+        } else if is_async {
+            // As in `return_type_from_annotation`, the coroutine's `Any`s are explicit.
+            let any_explicit = self.heap.mk_any_explicit();
+            self.heap.mk_class_type(self.stdlib.coroutine_type(
+                any_explicit.clone(),
+                any_explicit,
+                return_ty,
+            ))
+        } else {
+            return_ty
         }
     }
 

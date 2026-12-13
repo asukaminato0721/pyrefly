@@ -80,6 +80,7 @@ use crate::binding::binding::NNModuleRegistrations;
 use crate::binding::binding::ReturnExplicit;
 use crate::binding::binding::ReturnImplicit;
 use crate::binding::binding::ReturnType;
+use crate::binding::binding::ReturnTypeInference;
 use crate::binding::binding::ReturnTypeKind;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::InitializationStatus;
@@ -1180,20 +1181,25 @@ impl<'a> BindingsBuilder<'a> {
                         is_generator,
                     }
                 }
-                None if should_infer_return_type => {
-                    // We don't have an explicit return annotation, but we want to infer it.
-                    ReturnTypeKind::ShouldInferType {
+                None => {
+                    let inference = ReturnTypeInference {
                         returns: return_keys,
                         implicit_return,
                         yields: yield_keys,
                         yield_froms: yield_from_keys,
                         is_generator,
+                    };
+                    if should_infer_return_type {
+                        ReturnTypeKind::ShouldInferType(inference)
+                    } else {
+                        let for_hover = self.analyze_unannotated_for_ide
+                            && !is_stub
+                            && implicit_dunder_new_self.is_none();
+                        ReturnTypeKind::ShouldReturnAny {
+                            is_generator,
+                            for_hover: for_hover.then_some(inference),
+                        }
                     }
-                }
-                None => {
-                    // We don't have an explicit return annotation, or we don't want to infer return type.
-                    // Just treat the return type as `Any`.
-                    ReturnTypeKind::ShouldReturnAny { is_generator }
                 }
             };
             Binding::ReturnType(Box::new(ReturnType {
@@ -1223,6 +1229,7 @@ impl<'a> BindingsBuilder<'a> {
                 Binding::ReturnType(Box::new(ReturnType {
                     kind: ReturnTypeKind::ShouldReturnAny {
                         is_generator: false,
+                        for_hover: None,
                     },
                     is_async,
                     implicit_dunder_new_self: Some(class_key),
@@ -1414,7 +1421,7 @@ impl<'a> BindingsBuilder<'a> {
                     override_func,
                 );
             // A body bound only for the IDE contributes neither unused-name diagnostics nor
-            // an inferred return type.
+            // an inferred return type for callers.
             if !is_unannotated {
                 if !ignore_unused_parameters {
                     self.record_unused_parameters(unused_parameters);
@@ -1438,12 +1445,7 @@ impl<'a> BindingsBuilder<'a> {
                 is_stub,
                 diverges_without_exit,
             );
-            // Mirror the `ReturnTypeKind::ShouldInferType` arm in `analyze_return_type`:
-            // we infer iff there's no return annotation and inference was requested.
-            // Exclude unannotated `__new__`, whose effective return type is
-            // overridden to `Self` at solve time (see `implicit_dunder_new_self`),
-            // not the body-inferred type — so callers should not treat the
-            // visible return as derived from the body.
+            // An unannotated `__new__` returns `Self` regardless of its body.
             let is_implicit_dunder_new = func_name.id == dunder::NEW && class_key.is_some();
             let is_return_inferred =
                 should_infer && return_ann_with_range.is_none() && !is_implicit_dunder_new;
