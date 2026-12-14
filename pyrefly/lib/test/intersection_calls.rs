@@ -348,6 +348,43 @@ def construct(cls: type[A]):
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5806
+testcase!(
+    test_intersection_constructor_different_signatures,
+    r#"
+from typing import assert_type
+
+class A:
+    left: int
+class B:
+    def __init__(self, x: int) -> None: ...
+    def check(self) -> str: ...
+
+def construct(cls: type[B]):
+    if issubclass(cls, A):
+        assert_type(cls().check(), str)
+        assert_type(cls(1).left, int)
+        cls("wrong")  # E: No intersection member accepts this call
+
+class C:
+    right: bytes
+
+def construct_three(cls: type[B]):
+    if issubclass(cls, A) and issubclass(cls, C):
+        result = cls()
+        assert_type(result.left, int)
+        assert_type(result.check(), str)
+        assert_type(result.right, bytes)
+
+def generic[T](cls: type[T]) -> T:
+    if issubclass(cls, A) and issubclass(cls, B):
+        result = cls()
+        assert_type(result.check(), str)
+        return result
+    raise ValueError
+"#,
+);
+
 // A generic class identity cannot authorize arguments rejected by its narrowed constructor.
 testcase!(
     test_intersection_constructor_typevar_does_not_bypass_arguments,
@@ -492,6 +529,10 @@ class A:
 class B:
     def __new__(cls, x: int) -> int:
         return x
+class Other: ...
+def concrete(cls: type[Other]):
+    if issubclass(cls, A):
+        assert_type(cls(1), int)
 T = TypeVar("T", A, B)
 def constraints(cls: type[T]):
     if issubclass(cls, A):
@@ -709,11 +750,13 @@ def unrestricted(cls: type[U]) -> U:
 class Base:
     def __init__(self) -> None: ...
 class Mixin:
+    marker: int
     def __init__(self, required: int) -> None: ...
 V = TypeVar("V", bound=Base)
 def unrelated_mixin(cls: type[V]) -> V:
     if issubclass(cls, Mixin):
-        return cls()
+        assert_type(cls().marker, int)
+        return cls(1)
     return cls()
 class Combined(Base, Mixin): ...
 assert_type(Combined(), Combined)
