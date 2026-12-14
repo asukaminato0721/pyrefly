@@ -2952,19 +2952,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let call = CallWithTypes::new();
         let args = call.vec_call_arg(args, &solver, errors);
         let keywords = call.vec_call_keyword(keywords, &solver, errors);
-        let add_constructor_witnesses = |ty: Type, index: usize| {
-            let CallTarget::Class(class, _, _) = &targets[index].target else {
-                return ty;
-            };
-            if targets[index].constructor_witnesses.is_empty()
-                || !self.is_compatible_constructor_return(&ty, class.class_object())
-            {
-                return ty;
-            }
-            let mut guarantees = vec![ty];
-            guarantees.extend(targets[index].constructor_witnesses.iter().cloned());
-            self.intersect_guarantees(&guarantees)
-        };
         let hint_ty = hint.map(|hint| self.unions(hint.types().to_vec()));
         let call_site = CallSpeculation::new(
             self,
@@ -3010,7 +2997,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 );
                 // Materialize each correlated world before its variable state is rolled back.
                 let results = self.solver().per_row(&outcome.overload_table, || {
-                    add_constructor_witnesses(self.solver().expand(outcome.ty.clone(), self), index)
+                    self.solver().expand(outcome.ty.clone(), self)
                 });
                 let ty = Type::combine_overload_results(results.into_vec(), self.heap, self)
                     .expect("an applicable call has at least one result");
@@ -3060,6 +3047,36 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let first_index = first.value.index;
         let fewest_arg_errors = first.value.arg_errors.len_hard();
+        // An instance of `type[A & B]` belongs to both classes even when only one
+        // constructor accepts the arguments. A foreign return from `__new__` need not.
+        let mut other_instances = Vec::new();
+        for failure in failures {
+            if let Type::Type(instance) = &targets[failure.index].ty
+                && matches!(
+                    &**instance,
+                    Type::ClassType(_) | Type::Quantified(_) | Type::SelfType(_)
+                )
+            {
+                other_instances.push((**instance).clone());
+            }
+        }
+        let add_constructor_witnesses = |ty: Type, index: usize| {
+            let member = &targets[index];
+            let CallTarget::Class(class, _, bound) = &member.target else {
+                return ty;
+            };
+            if member.constructor_witnesses.is_empty() && other_instances.is_empty() {
+                return ty;
+            }
+            let returns_bound = matches!(&ty, Type::Quantified(q) if Some(&**q) == bound.as_ref());
+            if !returns_bound && !self.is_compatible_constructor_return(&ty, class.class_object()) {
+                return ty;
+            }
+            let mut guarantees = vec![ty];
+            guarantees.extend(member.constructor_witnesses.iter().cloned());
+            guarantees.extend(other_instances.iter().cloned());
+            self.intersect_guarantees(&guarantees)
+        };
         if accepted.len() == 1 {
             self.report_call_deprecation(
                 &targets[first_index].target,
@@ -3080,7 +3097,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 hint,
                 ctor_targs,
             );
-            if !targets[first_index].constructor_witnesses.is_empty() {
+            if matches!(targets[first_index].target, CallTarget::Class(..))
+                && (!targets[first_index].constructor_witnesses.is_empty()
+                    || !other_instances.is_empty())
+            {
                 let results = self.solver().per_row(&outcome.overload_table, || {
                     add_constructor_witnesses(
                         self.solver().expand(outcome.ty.clone(), self),
@@ -3100,7 +3120,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 errors,
                 context,
             );
-            results.push(attempt.value.ty.clone());
+            results.push(add_constructor_witnesses(
+                attempt.value.ty.clone(),
+                attempt.value.index,
+            ));
         }
         // Return guarantees include every applicable signature. Contextual effects come from
         // the best argument checks, with the representative's caller inference state.
