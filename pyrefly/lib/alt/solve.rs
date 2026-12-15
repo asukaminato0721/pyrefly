@@ -3919,7 +3919,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Whether a suite is dead by its test: control never evaluates the [`Binding::BranchTest`]
-    /// `test`, or declarations settle it against `runs_when`, the value under which the suite
+    /// `test`, or its value differs from `runs_when`, the value under which the suite
     /// runs.
     fn suite_dead_by_test(&self, test: Idx<Key>, runs_when: bool) -> bool {
         let test = self.get_idx(test);
@@ -6340,7 +6340,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 LastStmt::Exhaustive(_) => e.ty().is_never(),
                 // Code is reported dead only by the suite's test, never by the narrowing that
                 // also makes a fall-through dead. An `if` test can be settled by a value the
-                // check does not trust, an inferred `keep = True` for one, and the narrowing
+                // check does not trust, such as a captured flag, and the narrowing
                 // of the fall-through would report what the test itself does not.
                 LastStmt::BranchEnd(_) => match question {
                     DivergenceQuestion::ImplicitReturn => e.ty().is_never(),
@@ -8558,7 +8558,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 {
                     self.heap.mk_never()
                 } else if x.is_environment_independent
-                    && let Some(value) = self.declared_bool_value(&x.test)
+                    && let Some(value) = x
+                        .assigned_value
+                        .or_else(|| self.declared_bool_value(&x.test))
                 {
                     Lit::Bool(value).to_implicit_type()
                 } else {
