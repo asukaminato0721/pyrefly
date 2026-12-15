@@ -2286,6 +2286,7 @@ impl<'a> BindingsBuilder<'a> {
                 // The `BranchTest` of the latest clause bound so far, which decides whether
                 // control reaches the next clause.
                 let mut previous_test = None;
+                let mut taken_by_assignment = false;
                 let mut guarded_initializations = Vec::new();
                 // The negated narrows of the first test, if an `else` directly after it runs
                 // exactly when they hold.
@@ -2374,26 +2375,28 @@ impl<'a> BindingsBuilder<'a> {
                         None => NarrowOps::from_expr(self, test.as_ref()),
                     };
                     negated_prev_ops.and_all(test_ops.negate());
+                    let stored_condition = test.as_ref().and_then(|test| match test {
+                        Expr::Name(name) => Some((name, false)),
+                        Expr::UnaryOp(ExprUnaryOp {
+                            op: UnaryOp::Not,
+                            operand,
+                            ..
+                        }) => operand.as_name_expr().map(|name| (name, true)),
+                        _ => None,
+                    });
+                    let assigned_value = stored_condition
+                        .filter(|_| test_is_environment_independent)
+                        .and_then(|(name, negated)| {
+                            self.assigned_bool_value(name).map(|value| value != negated)
+                        });
                     // The narrows that hold exactly when this suite runs, if there are any. A stored
                     // condition, or its negation, decides the suite through its own name: the narrows
                     // it carries for other names follow from that name's test.
                     let guard_ops = match &test {
-                        Some(test) if previous_test.is_none() => {
+                        Some(_) if previous_test.is_none() => {
                             let mut false_ops = test_ops.negate();
                             let mut true_ops = test_ops;
-                            let stored_condition = match test {
-                                Expr::Name(name) => Some(name),
-                                Expr::UnaryOp(ExprUnaryOp {
-                                    op: UnaryOp::Not,
-                                    operand,
-                                    ..
-                                }) => match &**operand {
-                                    Expr::Name(name) => Some(name),
-                                    _ => None,
-                                },
-                                _ => None,
-                            };
-                            if let Some(name) = stored_condition {
+                            if let Some((name, _)) = stored_condition {
                                 true_ops.0.retain(|subject, _| *subject == name.id);
                                 false_ops.0.retain(|subject, _| *subject == name.id);
                             }
@@ -2406,21 +2409,29 @@ impl<'a> BindingsBuilder<'a> {
                         }
                         None => first_test_negated_ops.take(),
                     };
-                    // The solver decides from the declarations in each test whether this suite is
-                    // dead. An environment-independent test that is always true also makes every
-                    // suite below it dead.
+                    // A test that is always true also rules out every suite below it.
                     let this_test = test.map(|test| {
                         self.insert_binding(
                             Key::BranchTest(test.range()),
                             Binding::BranchTest(Box::new(BranchTest {
                                 test,
+                                assigned_value,
                                 previous: previous_test,
                                 is_environment_independent: test_is_environment_independent,
                             })),
                         )
                     });
+                    // The scan for implicit returns promises keys in these bodies before
+                    // assignments are bound. Bind them even when the assignment rules them out.
+                    let body_range = self.unreachable_body_range(&body);
+                    if (taken_by_assignment || assigned_value == Some(false))
+                        && let Some(range) = body_range
+                    {
+                        self.inactive_ranges.push(range);
+                    }
+                    taken_by_assignment |= assigned_value == Some(true);
                     branch_suites.push(BranchSuite {
-                        range: self.unreachable_body_range(&body),
+                        range: body_range,
                         test: this_test,
                     });
                     // An `if` or `elif` suite runs when its own test is true, and an `else`

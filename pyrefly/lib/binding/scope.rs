@@ -3573,6 +3573,15 @@ impl Scopes {
         self.current().stat.0.contains_key(name)
     }
 
+    /// A handler can see writes made after the start of a `try`. A callback can
+    /// replace a captured name without changing its flow binding.
+    pub(crate) fn can_trust_local_assignment(&self, name: &Name) -> bool {
+        let scope = self.current();
+        scope.try_depth == 0
+            && self.current_static_contains(name)
+            && !scope.captured_writes.contains(name)
+    }
+
     /// Enter a with block.
     pub(crate) fn enter_with(&mut self, managers: usize) {
         let scope = self.current_mut();

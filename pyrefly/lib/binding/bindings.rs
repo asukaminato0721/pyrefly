@@ -712,9 +712,8 @@ pub(crate) struct BindingsBuilder<'a> {
     pub(crate) docstring_type_ranges: Vec<TextRange>,
     /// Ranges of the strings parsed as types whose names do not have the ranges of their source.
     pub(crate) inexact_string_ranges: Vec<TextRange>,
-    /// Ranges of code that follows an exit taken only because of a test of the environment, e.g.
-    /// the code after `if sys.version_info < (3, 13): return`. See `Bindings::in_inactive_code`.
-    inactive_ranges: Vec<TextRange>,
+    /// See `Bindings::in_inactive_code`.
+    pub(crate) inactive_ranges: Vec<TextRange>,
     /// Ranges of unchecked code. See `BindingsBuilder::record_unchecked`.
     unchecked: Vec<TextRange>,
     pub(crate) lookup: &'a dyn LookupExport,
@@ -920,10 +919,8 @@ impl Bindings {
         ranges_contain(&self.annotated_metadata_ranges, range)
     }
 
-    /// Whether `range` lies inside code that the configuration rules out by a test of the
-    /// environment, but that is still bound because it follows the test rather than being nested
-    /// in it. Like the suites such a test rules out directly, which are not bound at all, the code
-    /// is live under another configuration, so it only reports name resolution errors.
+    /// Code after an environment-dependent exit or in a branch ruled out by a boolean
+    /// assignment still has bindings, but only reports name resolution errors.
     pub(crate) fn in_inactive_code(&self, range: TextRange) -> bool {
         ranges_contain(&self.inactive_ranges, range)
     }
@@ -3575,6 +3572,28 @@ impl<'a> BindingsBuilder<'a> {
         self.deferred_bound_names
             .get(name)
             .and_then(|deferred| deferred.value_idx)
+    }
+
+    /// Read a boolean literal directly from the assignment that reaches this test.
+    /// A merge, a loop head, or a definition selected by the environment cannot settle it.
+    pub(crate) fn assigned_bool_value(&self, name: &ExprName) -> Option<bool> {
+        let idx = self.value_idx_at_name_read(ShortIdentifier::expr_name(name))?;
+        let Binding::NameAssign(assign) = self.idx_to_binding(idx)? else {
+            return None;
+        };
+        let Expr::BooleanLiteral(literal) = &*assign.expr else {
+            return None;
+        };
+        // Stub assignments describe an interface and can stand for checker-specific flags.
+        (assign.annotation.is_none()
+            && !self.module_info.path().is_interface()
+            && self.scopes.can_trust_local_assignment(&name.id)
+            && !self.environment_names.contains(&name.id)
+            && self
+                .environment_definitions
+                .get(&idx)
+                .is_none_or(|suite| suite.contains_range(name.range)))
+        .then_some(literal.value)
     }
 
     /// Record all deferred reads after AST traversal.

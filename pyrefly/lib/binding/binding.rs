@@ -1456,6 +1456,8 @@ pub(crate) struct BranchSuite {
 #[derive(Clone, Debug)]
 pub(crate) struct BranchTest {
     pub(crate) test: Expr,
+    /// The test's value if a direct boolean assignment settles it.
+    pub(crate) assigned_value: Option<bool>,
     /// The [`Binding::BranchTest`] of the closest earlier clause in the same chain, if any.
     pub(crate) previous: Option<Idx<Key>>,
     /// Whether the test's value holds in every environment, so that a false test kills this
@@ -1610,10 +1612,8 @@ pub(crate) enum BindingExpect {
         /// End of the region. Any definitely-dead tail is excluded, being reported on its own.
         end: TextSize,
     },
-    /// Suites in one `if`/`elif`/`else` chain. A suite is dead when control never evaluates its
-    /// test, because an earlier environment-independent test is always true, or when declarations
-    /// settle its test against it. Both are known only once the tests are solved, so binding
-    /// leaves the flow reachable and defers the diagnostics here.
+    /// A suite in an `if`/`elif`/`else` chain is dead when an earlier test always succeeds
+    /// or its own test always fails. The solver checks the whole chain together.
     ///
     /// Narrowing never makes a suite dead. `if x is None:` on a `str` narrows to `Never` too, but
     /// reporting that would condemn a defensive check that a wrong annotation makes real, and such
@@ -3358,7 +3358,7 @@ pub(crate) enum Binding {
     ClassFallback(Box<ClassFallback>),
     /// Resolves to `Never` when control never evaluates the test, because an earlier test in
     /// the chain is always true. Otherwise resolves to `Literal[True]` or `Literal[False]` when
-    /// declarations settle the test's value in every environment, and to `bool` when they don't.
+    /// a declaration or assignment fixes the test's value in every environment, and to `bool` otherwise.
     BranchTest(Box<BranchTest>),
     /// Resolves to `Never` when control cannot leave the suite normally: either its test makes
     /// it dead, or its `last` termination key is `Never`. Resolves to `None` otherwise.
