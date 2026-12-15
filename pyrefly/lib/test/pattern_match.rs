@@ -3390,3 +3390,95 @@ def failed_class_pattern(flag: bool) -> int:  # E: missing an explicit `return`
             return 1
 "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/5991
+testcase!(
+    test_match_tuple_non_exhaustive_narrows_after_match,
+    r#"
+from typing import Literal, assert_type
+
+def single_none_case(x: int | None) -> int:
+    match x, None:
+        case None, _:
+            return 0
+    assert_type(x, int)
+    return x + 1
+
+def both_elements_narrowed(x: int | None, y: str | None) -> tuple[int, str]:
+    match x, y:
+        case None, _:
+            return (0, "")
+        case _, None:
+            return (0, "")
+    assert_type(x, int)
+    assert_type(y, str)
+    return (x + 1, y.upper())
+
+def or_pattern(x: int | None, y: str | None) -> None:
+    match x, y:
+        case (None, _) | (_, None):
+            return
+    assert_type(x, int)
+    assert_type(y, str)
+
+def partial_exclusion_not_over_narrowed(x: int | None, y: str | None) -> None:
+    match x, y:
+        case None, None:
+            return
+    assert_type(x, int | None)
+    assert_type(y, str | None)
+
+def guarded_case_does_not_narrow(x: int | None, cond: bool) -> None:
+    match x, None:
+        case None, _ if cond:
+            return
+    assert_type(x, int | None)
+
+def mixed_returning_and_fallthrough(x: int | None, y: str | None) -> None:
+    match x, y:
+        case None, _:
+            return
+        case _, None:
+            pass
+    assert_type(x, int)
+    assert_type(y, str | None)
+
+def non_terminating_case_rebinds(x: int | None, y: str | None) -> None:
+    match x, y:
+        case None, _:
+            return
+        case _, None:
+            x = None
+    assert_type(x, int | None)
+
+class Holder:
+    a: int | None
+    b: str | None
+
+def attribute_elements(h: Holder) -> None:
+    match h.a, h.b:
+        case None, _:
+            return
+    assert_type(h.a, int)
+    assert_type(h.b, str | None)
+
+def walrus_rebinding(a: str | None) -> None:
+    match a, (a := None):
+        case None, None:
+            return
+    assert_type(a, None)
+
+def exhaustive_refutable_with_one_fallthrough(x: bool, y: bool) -> None:
+    match x, y:
+        case True, True:
+            return
+        case True, False:
+            pass
+        case False, True:
+            return
+        case False, False:
+            return
+    assert_type(x, Literal[True])
+    assert_type(y, Literal[False])
+"#,
+);
