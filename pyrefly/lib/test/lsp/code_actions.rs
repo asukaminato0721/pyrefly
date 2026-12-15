@@ -4728,7 +4728,6 @@ def foo():
     abc = False
     if not abc:
         return 1
-    return 0
 "#;
     let selection = find_nth_range(code, "abc", 2);
     let updated =
@@ -4738,7 +4737,6 @@ def foo():
     abc = True
     if abc:
         return 1
-    return 0
 "#;
     assert_eq!(expected.trim(), updated.trim());
 }
