@@ -6018,6 +6018,41 @@ def genuinely_live(value: bool, mixed: Literal[False] | Literal[True]) -> None:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5989
+testcase!(
+    test_branch_on_assigned_boolean_literal,
+    r#"
+from typing import Literal, assert_type
+
+a = True
+if a:
+    print(1)
+else:
+    print(3 + "x")  # E: This code is unreachable
+
+def local(other: bool) -> None:
+    flag = False
+    if flag:
+        result = 1  # E: This code is unreachable
+    elif not flag:
+        result = 2
+    else:
+        result = 3  # E: This code is unreachable
+    assert_type(result, Literal[2])
+
+    flag = other
+    if flag:
+        print(3 + "x")  # E: `+` is not supported
+
+def merged(other: bool) -> None:
+    flag = False
+    if other:
+        flag = True
+    if flag:
+        print(3 + "x")  # E: `+` is not supported
+"#,
+);
+
 // The value of a walrus test is the value it assigns.
 testcase!(
     test_unreachable_branch_suite_from_walrus_test,
@@ -6059,6 +6094,15 @@ def type_checking() -> None:
         print(3)
     else:
         print(4)
+
+if sys.platform == "win32":
+    windows = True
+else:
+    windows = False
+if windows:
+    print(5)
+else:
+    print(6)
 "#,
 );
 
@@ -6069,7 +6113,7 @@ testcase!(
     r#"
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    print(1)
+    print(3 + "x")  # E: `+` is not supported
 
 def f() -> None:
     if TYPE_CHECKING:

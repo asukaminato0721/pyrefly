@@ -11589,7 +11589,7 @@ def local_literal(shape: IntTuple) -> IntTuple:
     keep = True
     if keep:
         return dsl.IntTuple((1,))
-    return shape
+    return shape  # E: This code is unreachable
 
 @type_shape_dsl_function
 def conditional_local(shape: IntTuple, keep: bool, choose_branch: bool) -> IntTuple:
