@@ -125,9 +125,9 @@ pub(crate) enum AtomicNarrowOp {
     NoElementIsNone,
     /// Narrow an original variable through an element of the evaluated match subject.
     /// For `match (a, b):`, an anonymous binding `$S` stores the evaluated tuple.
-    /// Each case narrows `$S` with its pattern and exclusions from previous cases.
-    /// `MatchSubjectElement($S, 1)` narrows the original `b` to that case's `$S[1]` type.
-    /// The binding index identifies the narrowed `$S` for the current case.
+    /// Each case (and the non-exhaustive fall-through path) narrows `$S` with its
+    /// pattern and exclusions from previous cases.
+    /// `MatchSubjectElement($S, 1)` narrows the original `b` to that narrowed `$S[1]` type.
     MatchSubjectElement(Idx<Key>, usize),
     /// The subject was just assigned by a walrus, and the key is that assignment's binding;
     /// narrows the subject to the assigned type. A walrus in a later operand of a boolean

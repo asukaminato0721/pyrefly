@@ -259,18 +259,18 @@ impl PatternNarrowOps {
 }
 
 impl<'a> BindingsBuilder<'a> {
-    /// Project the narrowed tuple before pattern captures can rebind its original names.
-    fn narrow_tuple_match_subject(
-        &mut self,
+    /// Build narrowing ops projecting a narrowed tuple onto its still-live element subjects.
+    fn tuple_match_subject_narrow_ops(
+        &self,
         match_subject: &MatchSubject,
         subject_idx: Idx<Key>,
         range: TextRange,
-    ) {
+    ) -> NarrowOps {
+        let mut ops = NarrowOps::new();
         if let MatchSubject::Tuple {
             elements: subjects, ..
         } = match_subject
         {
-            let mut ops = NarrowOps::new();
             for (index, subject) in subjects.iter().enumerate() {
                 if let Some((subject, value_idx)) = subject
                     && self
@@ -285,6 +285,19 @@ impl<'a> BindingsBuilder<'a> {
                     ops.and_for_subject(subject, op.for_subject(subject), range);
                 }
             }
+        }
+        ops
+    }
+
+    /// Project the narrowed tuple before pattern captures can rebind its original names.
+    fn narrow_tuple_match_subject(
+        &mut self,
+        match_subject: &MatchSubject,
+        subject_idx: Idx<Key>,
+        range: TextRange,
+    ) {
+        let ops = self.tuple_match_subject_narrow_ops(match_subject, subject_idx, range);
+        if !ops.0.is_empty() {
             self.bind_narrow_ops(&ops, NarrowUseLocation::Span(range));
         }
     }
@@ -1462,7 +1475,23 @@ impl<'a> BindingsBuilder<'a> {
                     narrow_entries,
                 })),
             );
-            self.finish_non_exhaustive_fork(&NarrowOps::new(), Some(exhaustive_key));
+            let fallthrough_ops = if let MatchSubject::Tuple { elements, .. } = &match_subject
+                && elements.iter().any(Option::is_some)
+                && let Some((op, range)) = &negated_prev_subject
+            {
+                let fallthrough_subject_idx = self.insert_binding(
+                    Key::PatternNarrow(x.range),
+                    Binding::Narrow(
+                        subject_idx,
+                        Box::new(op.clone()),
+                        NarrowUseLocation::End(x.range),
+                    ),
+                );
+                self.tuple_match_subject_narrow_ops(&match_subject, fallthrough_subject_idx, *range)
+            } else {
+                NarrowOps::new()
+            };
+            self.finish_non_exhaustive_fork(&fallthrough_ops, Some(exhaustive_key));
         }
     }
 }
