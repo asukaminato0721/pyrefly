@@ -346,6 +346,10 @@ impl Quantified {
             ..self
         }
     }
+
+    pub fn needs_finalization(&self) -> bool {
+        self.needs_finalization
+    }
 }
 
 impl PartialEq for Quantified {

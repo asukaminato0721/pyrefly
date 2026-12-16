@@ -3733,7 +3733,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         is_subset: &mut dyn FnMut(&Type, &Type) -> bool,
     ) -> Option<Type> {
         let mut owner = Owner::new();
-        match func {
+        let ty = match func {
             BoundMethodType::Function(func) => func.signature.strip_first_param().map(|c| {
                 self.heap.mk_function(Function {
                     signature: c,
@@ -3744,19 +3744,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .body
                 .signature
                 .split_first_param(&mut owner)
-                .map(|(param, c)| {
-                    let c = if skip_instantiation {
-                        c
+                .map(|(param, mut c)| {
+                    let tparams = if skip_instantiation {
+                        Some(forall.tparams.clone())
                     } else {
-                        self.instantiate_callable_self(&forall.tparams, obj, param, c, is_subset)
+                        self.instantiate_callable_self(
+                            &forall.tparams,
+                            obj,
+                            param,
+                            &mut c,
+                            is_subset,
+                        )
                     };
-                    self.heap.mk_forall(Forall {
-                        tparams: forall.tparams.clone(),
-                        body: Forallable::Function(Function {
-                            signature: c,
-                            metadata: forall.body.metadata.clone(),
-                        }),
-                    })
+                    let func = Function {
+                        signature: c,
+                        metadata: forall.body.metadata.clone(),
+                    };
+                    match tparams {
+                        Some(tparams) => Forallable::Function(func).forall(tparams),
+                        None => self.heap.mk_function(func),
+                    }
                 }),
             BoundMethodType::Overload(overload) => overload
                 .signatures
@@ -3775,25 +3782,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .body
                         .signature
                         .split_first_param(&mut owner)
-                        .map(|(param, c)| {
-                            let c = if skip_instantiation {
-                                c
+                        .map(|(param, mut c)| {
+                            let tparams = if skip_instantiation {
+                                Some(forall.tparams.clone())
                             } else {
                                 self.instantiate_callable_self(
                                     &forall.tparams,
                                     obj,
                                     param,
-                                    c,
+                                    &mut c,
                                     is_subset,
                                 )
                             };
-                            OverloadType::Forall(Forall {
-                                tparams: forall.tparams.clone(),
-                                body: Function {
-                                    signature: c,
-                                    metadata: forall.body.metadata.clone(),
-                                },
-                            })
+                            let body = Function {
+                                signature: c,
+                                metadata: forall.body.metadata.clone(),
+                            };
+                            match tparams {
+                                Some(tparams) => OverloadType::Forall(Forall { tparams, body }),
+                                None => OverloadType::Function(body),
+                            }
                         })
                         .ok_or(()),
                 })
@@ -3804,7 +3812,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         metadata: overload.metadata.clone(),
                     })
                 }),
-        }
+        }?;
+        Some(if skip_instantiation {
+            ty
+        } else {
+            ty.finalize_exposed_free_quantifieds(self)
+        })
     }
 
     /// If this is an unbound callable (i.e., a callable that is not BoundMethod), strip the first parameter.
@@ -3823,16 +3836,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match t {
             // Callable variants have no BoundMethodType equivalent, handle inline.
             Type::Forall(forall) => match &forall.body {
-                Forallable::Callable(c) => c.split_first_param(&mut owner).map(|(param, c)| {
-                    let c = if skip_instantiation {
-                        c
+                Forallable::Callable(c) => c.split_first_param(&mut owner).map(|(param, mut c)| {
+                    let tparams = if skip_instantiation {
+                        Some(forall.tparams.clone())
                     } else {
-                        self.instantiate_callable_self(&forall.tparams, obj, param, c, is_subset)
+                        self.instantiate_callable_self(
+                            &forall.tparams,
+                            obj,
+                            param,
+                            &mut c,
+                            is_subset,
+                        )
                     };
-                    self.heap.mk_forall(Forall {
-                        tparams: forall.tparams.clone(),
-                        body: Forallable::Callable(c),
-                    })
+                    let ty = match tparams {
+                        Some(tparams) => Forallable::Callable(c).forall(tparams),
+                        None => self.heap.mk_callable_from(c),
+                    };
+                    if skip_instantiation {
+                        ty
+                    } else {
+                        ty.finalize_exposed_free_quantifieds(self)
+                    }
                 }),
                 Forallable::Function(f) => self.bind_bound_method_type(
                     &BoundMethodType::Forall(Forall {
@@ -3867,12 +3891,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     fn instantiate_callable_self(
         &self,
-        tparams: &TParams,
+        tparams: &Arc<TParams>,
         self_obj: &Type,
         self_param: &Type,
-        callable: Callable,
+        callable: &mut Callable,
         is_subset: &mut dyn FnMut(&Type, &Type) -> bool,
-    ) -> Callable {
+    ) -> Option<Arc<TParams>> {
         self.solver().instantiate_callable_self(
             tparams,
             self_obj,

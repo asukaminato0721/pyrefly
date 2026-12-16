@@ -32,7 +32,6 @@ use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_util::visit::Visit;
-use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::name::Name;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
@@ -59,62 +58,82 @@ impl Type {
     /// Scope each free quantified to the outermost callable whose parameter types contain it.
     /// Replace quantifieds with no possible scope with their gradual fallback.
     pub fn finalize_free_quantifieds(mut self, env: &dyn TypeEnv) -> Type {
-        self.finalize_free_quantifieds_mut(env);
+        self.finalize_free_quantifieds_impl(false, env);
         self
     }
 
-    fn finalize_free_quantifieds_mut(&mut self, env: &dyn TypeEnv) {
-        fn go(ty: &mut Type, in_scope: &mut Vec<Quantified>, env: &dyn TypeEnv) {
+    /// Finalize free quantifieds (see `Type::finalize_free_quantifieds`) exposed outside a class instance.
+    pub fn finalize_exposed_free_quantifieds(mut self, env: &dyn TypeEnv) -> Type {
+        self.finalize_free_quantifieds_impl(true, env);
+        self
+    }
+
+    fn finalize_free_quantifieds_impl(
+        &mut self,
+        preserve_in_class_instances: bool,
+        env: &dyn TypeEnv,
+    ) {
+        fn go(
+            ty: &mut Type,
+            in_scope: &mut Vec<Quantified>,
+            preserve_in_class_instances: bool,
+            in_class_instance: bool,
+            env: &dyn TypeEnv,
+        ) {
             if let Type::Quantified(q) = ty {
                 if q.needs_finalization {
                     if in_scope.contains(q) {
                         // The enclosing callable chose this quantified before descending into its
                         // body. Clear the marker here to avoid another walk over that body.
-                        q.needs_finalization = false
-                    } else {
+                        q.needs_finalization = false;
+                    } else if !in_class_instance {
                         // We failed to find a callable to scope this free quantified to.
                         *ty = q.as_gradual_type(env);
                     }
                 }
                 return;
             }
-
-            ty.transform_toplevel_callable_signatures(|callable, tparams| {
-                let new_quantifieds = callable.quantifieds_to_declare(in_scope, tparams.as_deref());
-                if !new_quantifieds.is_empty() {
-                    let new_tparams = TParams::new(new_quantifieds);
-                    if let Some(tparams) = tparams {
-                        Arc::make_mut(tparams).extend(&new_tparams);
-                    } else {
-                        *tparams = Some(Arc::new(new_tparams));
-                    }
+            if preserve_in_class_instances && matches!(ty, Type::ClassType(_)) {
+                if !in_scope.is_empty() {
+                    // Clear `needs_finalization` for quantifieds already bound by an enclosing
+                    // callable while leaving unscoped quantifieds preserved on the class instance.
+                    ty.recurse_with_type_parameter_scopes_mut(in_scope, &mut |ty, in_scope| {
+                        go(ty, in_scope, preserve_in_class_instances, true, env)
+                    });
                 }
-            });
-            ty.recurse_with_type_parameter_scopes_mut(in_scope, &mut |ty, in_scope| {
-                go(ty, in_scope, env)
-            });
-        }
-        go(self, &mut Vec::new(), env)
-    }
-
-    /// Finalize free quantifieds (see `Type::finalize_free_quantifieds`) exposed outside a class instance.
-    pub fn finalize_exposed_free_quantifieds(mut self, env: &dyn TypeEnv) -> Type {
-        self.finalize_exposed_free_quantifieds_mut(env);
-        self
-    }
-
-    fn finalize_exposed_free_quantifieds_mut(&mut self, env: &dyn TypeEnv) {
-        match self {
-            Type::Quantified(q) if q.needs_finalization => *self = q.as_gradual_type(env),
-            Type::ClassType(_) => {} // Skip finalizing free quantifieds in class instances.
-            _ => {
-                if self.is_toplevel_callable() {
-                    self.finalize_free_quantifieds_mut(env)
-                } else {
-                    self.recurse_mut(&mut |ty| ty.finalize_exposed_free_quantifieds_mut(env))
-                }
+                return;
             }
+            if !in_class_instance {
+                ty.transform_toplevel_callable_signatures(|callable, tparams| {
+                    let new_quantifieds =
+                        callable.quantifieds_to_declare(in_scope, tparams.as_deref());
+                    if !new_quantifieds.is_empty() {
+                        let new_tparams = TParams::new(new_quantifieds);
+                        if let Some(tparams) = tparams {
+                            Arc::make_mut(tparams).extend(&new_tparams);
+                        } else {
+                            *tparams = Some(Arc::new(new_tparams));
+                        }
+                    }
+                });
+            }
+            ty.recurse_with_type_parameter_scopes_mut(in_scope, &mut |ty, in_scope| {
+                go(
+                    ty,
+                    in_scope,
+                    preserve_in_class_instances,
+                    in_class_instance,
+                    env,
+                )
+            });
         }
+        go(
+            self,
+            &mut Vec::new(),
+            preserve_in_class_instances,
+            false,
+            env,
+        )
     }
 
     /// Combine per-overload results of a function call into a single type.
@@ -203,24 +222,33 @@ impl Type {
             .map(|branch_ty| branch_ty.into_overload_signatures(&metadata))
             .collect::<Option<Vec<_>>>()?;
         // Merge signatures with the same inputs and flags; otherwise later ones would never be called.
+        // Interleave by signature index across branches so every branch's earlier, more specific
+        // overloads precede any branch's later fallback overloads (e.g. `curry(map)`).
         let mut merged: SmallMap<
             (Option<Arc<TParams>>, Params, FuncFlags),
             (FunctionKind, Vec<Type>),
         > = SmallMap::new();
-        for signature in signatures.into_iter().flatten() {
-            let (tparams, function) = match signature {
-                OverloadType::Function(function) => (None, function),
-                OverloadType::Forall(forall) => (Some(forall.tparams), forall.body),
-            };
-            let Function {
-                signature: Callable { params, ret },
-                metadata: FuncMetadata { kind, flags },
-            } = function;
-            merged
-                .entry((tparams, params, flags))
-                .or_insert_with(|| (kind, Vec::new()))
-                .1
-                .push(ret);
+        let max_len = signatures.iter().map(Vec::len).max().unwrap_or(0);
+        let mut iterators: Vec<_> = signatures.into_iter().map(Vec::into_iter).collect();
+        for _ in 0..max_len {
+            for iter in &mut iterators {
+                let Some(signature) = iter.next() else {
+                    continue;
+                };
+                let (tparams, function) = match signature {
+                    OverloadType::Function(function) => (None, function),
+                    OverloadType::Forall(forall) => (Some(forall.tparams), forall.body),
+                };
+                let Function {
+                    signature: Callable { params, ret },
+                    metadata: FuncMetadata { kind, flags },
+                } = function;
+                merged
+                    .entry((tparams, params, flags))
+                    .or_insert_with(|| (kind, Vec::new()))
+                    .1
+                    .push(ret);
+            }
         }
         let signatures = merged
             .into_iter()

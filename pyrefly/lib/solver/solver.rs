@@ -1705,43 +1705,57 @@ impl Solver {
     /// Mainly, we use this to create a function type from a bound function,
     /// but also for calling the staticmethod `__new__`.
     ///
-    /// Unlike fresh_quantified, which creates vars for every tparam, we only
-    /// instantiate the tparams that appear in the first parameter.
-    ///
-    /// Returns a callable with the first parameter removed, substituted with
-    /// instantiations provided by applying the first argument.
+    /// Unlike `fresh_quantified`, which creates vars for every tparam, we only
+    /// instantiate the tparams that appear in `self_param`. Updates `callable`
+    /// with the solved variables expanded and returns the remaining
+    /// uninstantiated type parameters (if any).
     pub(crate) fn instantiate_callable_self(
         &self,
-        tparams: &TParams,
+        tparams: &Arc<TParams>,
         self_obj: &Type,
         self_param: &Type,
-        mut callable: Callable,
+        callable: &mut Callable,
         uniques: &UniqueFactory,
         is_subset: &mut dyn FnMut(&Type, &Type) -> bool,
         env: &dyn TypeEnv,
-    ) -> Callable {
+    ) -> Option<Arc<TParams>> {
         // Collect tparams that appear in the first parameter.
         let mut qs = Vec::new();
         self_param.for_each_quantified(&mut |q| {
-            if tparams.iter().any(|tparam| *tparam == *q) {
+            if tparams.iter().any(|tparam| *tparam == *q) && !qs.contains(&q) {
                 qs.push(q);
             }
         });
 
         if qs.is_empty() {
-            return callable;
+            return Some(tparams.clone());
         }
         // Substitute fresh vars for the quantifieds in the self param.
         let vs = self.fresh_quantified_vars(&qs, uniques, env);
-        let ts = vs.0.map(|v| v.to_type(&self.heap));
-        let mp = qs.into_iter().zip(&ts).collect();
-        let self_param = self_param.clone().subst(&mp);
-        callable.visit_mut(&mut |t| t.subst_mut(&mp));
-        drop(mp);
+        let self_param = {
+            let ts = vs.0.map(|v| v.to_type(&self.heap));
+            let mp = qs.iter().copied().zip(&ts).collect();
+            callable.visit_mut(&mut |t| t.subst_mut(&mp));
+            self_param.clone().subst(&mp)
+        };
 
         // Solve for the vars created above.
         is_subset(self_obj, &self_param);
 
+        self.finish_callable_self(tparams, &qs, vs, callable, env)
+    }
+
+    // Kept out-of-line so post-`is_subset` locals do not inflate the recursive
+    // `instantiate_callable_self` -> `is_subset` stack frame in debug builds.
+    #[inline(never)]
+    fn finish_callable_self(
+        &self,
+        tparams: &Arc<TParams>,
+        qs: &[&Quantified],
+        vs: QuantifiedHandle,
+        callable: &mut Callable,
+        env: &dyn TypeEnv,
+    ) -> Option<Arc<TParams>> {
         // Either we have solutions, or we fall back to Any. We don't want Variable::Partial.
         // If this errors, then the definition is invalid, and we should have raised an error at
         // the definition site.
@@ -1753,7 +1767,30 @@ impl Solver {
             env,
         );
 
-        callable
+        let mut callable_ty = Type::Callable(Box::new(mem::replace(
+            callable,
+            Callable::ellipsis(Type::None),
+        )));
+        self.expand_mut(&mut callable_ty, env);
+        // Keep tparams that were not instantiated against `self`, plus any non-placeholder
+        // quantifieds that still appear free after expansion (e.g. a class type parameter in
+        // `__new__`). Placeholder quantifieds from `self_obj` are re-scoped by finalization.
+        let mut free_non_placeholder_qs = SmallSet::new();
+        callable_ty.for_each_free_quantified(&mut |q| {
+            if !q.needs_finalization() {
+                free_non_placeholder_qs.insert(q.clone());
+            }
+        });
+        let remaining: Vec<Quantified> = tparams
+            .iter()
+            .filter(|tp| !qs.contains(tp) || free_non_placeholder_qs.contains(*tp))
+            .cloned()
+            .collect();
+        let Type::Callable(expanded) = callable_ty else {
+            unreachable!("expanding a Callable always produces a Callable")
+        };
+        *callable = *expanded;
+        (!remaining.is_empty()).then(|| Arc::new(TParams::new(remaining)))
     }
 
     pub(crate) fn has_instantiation_errors(&self, vs: &QuantifiedHandle) -> bool {
