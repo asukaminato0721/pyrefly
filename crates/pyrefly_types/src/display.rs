@@ -1497,8 +1497,10 @@ impl<'a> TypeDisplayContext<'a> {
             }
             Type::Union(u)
                 if !(self.always_display_expanded_unions || is_toplevel)
-                    && let Some((module, name)) = &u.display_name.0 =>
+                    && let Some(display) = u.display()
+                    && display.is_full() =>
             {
+                let (module, name) = &display.name;
                 if self.always_display_module_name && *module != ModuleName::unknown() {
                     output.write_reference(*module, name.as_ref())
                 } else {
@@ -2077,7 +2079,6 @@ pub(crate) mod tests {
     use crate::dimension::canonicalize;
     use crate::function::FuncMetadata;
     use crate::function::Function;
-    use crate::identity::IdentityIgnored;
     use crate::literal::Lit;
     use crate::literal::LitEnum;
     use crate::literal::LitStyle;
@@ -2104,6 +2105,7 @@ pub(crate) mod tests {
     use crate::types::OverloadType;
     use crate::types::TParams;
     use crate::types::Union;
+    use crate::types::UnionDisplay;
 
     pub(crate) fn fake_class(env: &TestTypeEnv, name: &str, module: &str, range: u32) -> Class {
         let mi = Module::new(
@@ -3107,10 +3109,10 @@ pub(crate) mod tests {
             "None | Literal[True, 'test'] | LiteralString"
         );
         assert_eq!(
-            Type::type_of(Type::Union(Box::new(Union {
-                members: vec![nonlit1, nonlit2],
-                display_name: IdentityIgnored(Some((ModuleName::unknown(), Name::new("MyUnion"),)))
-            })))
+            Type::type_of(Type::Union(Box::new(Union::with_display(
+                vec![nonlit1, nonlit2],
+                UnionDisplay::full((ModuleName::unknown(), Name::new("MyUnion"))),
+            ))))
             .display_with(&env)
             .to_string(),
             "type[MyUnion]"

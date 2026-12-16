@@ -2280,7 +2280,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             {
                 original_decoratee.clone()
             }
-            Type::Union(u) => self.unions(u.members.into_map(|member| {
+            Type::Union(u) => self.unions(u.members.into_vec().into_map(|member| {
                 self.decorate_returned_callable(member, metadata, original_decoratee)
             })),
             returned_ty => returned_ty,

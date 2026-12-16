@@ -55,7 +55,6 @@ use crate::function::FunctionKind;
 use crate::function::PropertyMetadata;
 use crate::function::PropertyRole;
 use crate::heap::TypeHeap;
-use crate::identity::IdentityIgnored;
 use crate::keywords::CallMetadata;
 use crate::keywords::CallWithMetadata;
 use crate::keywords::KwCall;
@@ -87,6 +86,7 @@ use crate::type_var::Restriction;
 use crate::type_var::TypeVar;
 use crate::type_var_tuple::TypeVarTuple;
 use crate::typed_dict::AnonymousTypedDictInner;
+use crate::union_members::UnionMembers;
 
 /// An introduced synthetic variable to range over as yet unknown types.
 #[derive(Debug, Copy, Clone, Dupe, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -640,9 +640,13 @@ impl TArgs {
                 let mut ty = substitution.substitute_into(ty.clone());
                 ty.transform_mut(&mut |x| {
                     if let Type::Union(u) = x {
-                        let mut merged = unions(mem::take(&mut u.members), env, &heap);
-                        if let Type::Union(merged_u) = &mut merged {
-                            merged_u.display_name.0 = u.display_name.0.take();
+                        let display = u.take_display();
+                        let mut merged = unions(mem::take(&mut u.members).into_vec(), env, &heap);
+                        if let Type::Union(merged_u) = &mut merged
+                            && let Some(display) = display
+                            && display.is_full()
+                        {
+                            merged_u.set_display(display);
                         }
                         *x = merged;
                     }
@@ -1112,11 +1116,85 @@ pub enum SuperObj {
     Class(ClassType, SuperReceiver),
 }
 
+/// Presentation metadata for a union that contains a named alias plus optional extras.
+///
+/// An empty `covered` slice denotes a full alias covering every member of the union.
+/// Otherwise `covered` has the same length as `Union::members`, with `true` for
+/// members covered by the alias and `false` for extra members displayed after it.
+#[derive(Debug, Clone)]
+pub struct UnionDisplay {
+    pub name: (ModuleName, Name),
+    covered: Box<[bool]>,
+}
+
+impl UnionDisplay {
+    pub fn new(name: (ModuleName, Name), covered: Box<[bool]>) -> Self {
+        let covered = if covered.iter().all(|covered| *covered) {
+            Box::new([])
+        } else {
+            covered
+        };
+        Self { name, covered }
+    }
+
+    pub fn full(name: (ModuleName, Name)) -> Self {
+        Self {
+            name,
+            covered: Box::new([]),
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.covered.is_empty()
+    }
+
+    pub fn covers(&self, index: usize) -> bool {
+        self.covered.is_empty() || self.covered[index]
+    }
+
+    pub(crate) fn matches_len(&self, len: usize) -> bool {
+        self.covered.is_empty() || self.covered.len() == len
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub struct Union {
-    pub members: Vec<Type>,
-    pub display_name: IdentityIgnored<Option<(ModuleName, Name)>>,
+    pub members: UnionMembers,
+}
+
+impl Union {
+    pub fn new(members: Vec<Type>) -> Self {
+        Self {
+            members: members.into(),
+        }
+    }
+
+    pub fn with_display(members: Vec<Type>, display: UnionDisplay) -> Self {
+        let mut union = Self::new(members);
+        union.set_display(display);
+        union
+    }
+
+    pub fn from_members(members: UnionMembers) -> Self {
+        Self { members }
+    }
+
+    pub fn display(&self) -> Option<&UnionDisplay> {
+        self.members.display()
+    }
+
+    pub fn set_display_name(&mut self, name: (ModuleName, Name)) {
+        self.members.set_display(UnionDisplay::full(name));
+    }
+
+    pub fn take_display(&mut self) -> Option<UnionDisplay> {
+        self.members.take_display()
+    }
+
+    pub fn set_display(&mut self, display: UnionDisplay) {
+        self.members.set_display(display);
+    }
 }
 
 // Note: The fact that Literal and LiteralString are at the front is important for
@@ -2712,7 +2790,7 @@ impl Type {
 
     pub fn into_unions(self) -> Vec<Type> {
         match self {
-            Type::Union(u) => u.members,
+            Type::Union(u) => u.members.into_vec(),
             _ => vec![self],
         }
     }
@@ -2722,10 +2800,10 @@ impl Type {
         // We would like the resulting type not nested, and well sorted.
         if let Type::Union(mut u) = x {
             match u.members.binary_search(&Type::None) {
-                Ok(_) => Type::union(u.members),
+                Ok(_) => Type::union(u.members.into_vec()),
                 Err(i) => {
                     u.members.insert(i, Type::None);
-                    Type::union(u.members)
+                    Type::union(u.members.into_vec())
                 }
             }
         } else {
@@ -2952,10 +3030,7 @@ impl Type {
 
     /// Creates a union from the provided types without simplifying
     pub fn union(members: Vec<Type>) -> Self {
-        Type::Union(Box::new(Union {
-            members,
-            display_name: IdentityIgnored(None),
-        }))
+        Type::Union(Box::new(Union::new(members)))
     }
 
     /// Returns `true` if this type is an explicit type variable — i.e., a `Quantified` or
@@ -3026,7 +3101,6 @@ mod tests {
     use crate::function::FuncMetadata;
     use crate::function::Function;
     use crate::function::FunctionKind;
-    use crate::identity::IdentityIgnored;
     use crate::lit_int::LitInt;
     use crate::literal::Lit;
     use crate::literal::LitStyle;
@@ -3055,6 +3129,7 @@ mod tests {
     use crate::types::TParams;
     use crate::types::Type;
     use crate::types::Union;
+    use crate::types::UnionDisplay;
     use crate::types::Var;
 
     fn test_quantified(module: &'static str, name: &'static str) -> Quantified {
@@ -3272,19 +3347,19 @@ mod tests {
         assert_eq!(free_quantifieds(&map), vec![q]);
     }
 
-    /// `display_name` is presentation-only, so two unions with identical members
-    /// but different names must agree across `Eq`, `Ord`, and `TypeEq`.
+    /// Union display metadata is presentation-only, so two unions with identical members
+    /// but different displays must agree across `Eq`, `Ord`, and `TypeEq`.
     #[test]
     fn test_union_display_name_ignored_by_comparisons() {
         let members = vec![Type::None, Type::LiteralString(LitStyle::Implicit)];
-        let named = Union {
-            members: members.clone(),
-            display_name: IdentityIgnored(Some((ModuleName::builtins(), Name::new_static("TA")))),
-        };
-        let anonymous = Union {
-            members,
-            display_name: IdentityIgnored(None),
-        };
+        let named = Union::with_display(
+            members.clone(),
+            UnionDisplay::new(
+                (ModuleName::builtins(), Name::new_static("TA")),
+                vec![true, false].into_boxed_slice(),
+            ),
+        );
+        let anonymous = Union::new(members);
 
         assert_eq!(named, anonymous);
         assert_eq!(named.cmp(&anonymous), Ordering::Equal);

@@ -313,7 +313,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     union.members.remove(index);
                     // Mixed inferred returns retain their concrete types. Identifying returns
                     // delegated to an overridden helper requires per-return provenance.
-                    OperatorReturn::ValueOrDecline(self.unions(union.members))
+                    OperatorReturn::ValueOrDecline(self.unions(union.members.into_vec()))
                 } else {
                     OperatorReturn::Value(Type::Union(union))
                 }

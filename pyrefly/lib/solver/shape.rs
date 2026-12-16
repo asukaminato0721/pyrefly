@@ -126,7 +126,7 @@ fn canonicalize_int_tuples_sequence(candidate: &Type, env: &dyn TypeEnv, heap: &
             ))
         }
         Type::Union(union) => {
-            let display_name = union.display_name.clone();
+            let display = union.display().cloned();
             let mut normalized = unions(
                 union
                     .members
@@ -136,8 +136,11 @@ fn canonicalize_int_tuples_sequence(candidate: &Type, env: &dyn TypeEnv, heap: &
                 env,
                 heap,
             );
-            if let Type::Union(normalized_union) = &mut normalized {
-                normalized_union.display_name = display_name;
+            if let Type::Union(normalized_union) = &mut normalized
+                && let Some(display) = display
+                && display.is_full()
+            {
+                normalized_union.set_display(display);
             }
             normalized
         }
@@ -267,7 +270,6 @@ pub(crate) fn simplify_shape_type(ty: &mut Type, env: &dyn TypeEnv) {
 
 #[cfg(test)]
 mod tests {
-    use pyrefly_types::identity::IdentityIgnored;
     use pyrefly_types::lit_int::LitInt;
     use pyrefly_types::shaped_array::IntTuple;
     use pyrefly_types::test_type_env::TestTypeEnv;
@@ -318,26 +320,20 @@ mod tests {
     fn canonicalizes_union_of_int_tuples_sequences() {
         let env = &TestTypeEnv::new();
         let raw_shape = |n| Type::Tuple(Tuple::Concrete(vec![LitInt::new(n).to_explicit_type()]));
-        let candidate = Type::Union(Box::new(Union {
-            members: vec![
-                Type::Tuple(Tuple::Concrete(vec![raw_shape(2)])),
-                Type::Tuple(Tuple::Concrete(vec![raw_shape(3)])),
-            ],
-            display_name: IdentityIgnored(None),
-        }));
+        let candidate = Type::Union(Box::new(Union::new(vec![
+            Type::Tuple(Tuple::Concrete(vec![raw_shape(2)])),
+            Type::Tuple(Tuple::Concrete(vec![raw_shape(3)])),
+        ])));
         assert_eq!(
             canonicalize_int_tuples_sequence(&candidate, env, &TypeHeap::new()),
-            Type::Union(Box::new(Union {
-                members: vec![
-                    Type::Tuple(Tuple::Concrete(vec![
-                        IntTuple::new(vec![Int::Literal(2)], env).to_shape_arg_type(),
-                    ])),
-                    Type::Tuple(Tuple::Concrete(vec![
-                        IntTuple::new(vec![Int::Literal(3)], env).to_shape_arg_type(),
-                    ])),
-                ],
-                display_name: IdentityIgnored(None),
-            }))
+            Type::Union(Box::new(Union::new(vec![
+                Type::Tuple(Tuple::Concrete(vec![
+                    IntTuple::new(vec![Int::Literal(2)], env).to_shape_arg_type(),
+                ])),
+                Type::Tuple(Tuple::Concrete(vec![
+                    IntTuple::new(vec![Int::Literal(3)], env).to_shape_arg_type(),
+                ])),
+            ])))
         );
     }
 }

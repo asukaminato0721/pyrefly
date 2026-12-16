@@ -36,7 +36,7 @@ fn flatten_and_dedup(xs: Vec<Type>, ctx: &TypeOrdCtx, heap: &TypeHeap) -> Vec<Ty
     fn flatten(xs: Vec<Type>, res: &mut Vec<Type>) {
         for x in xs {
             match x {
-                Type::Union(u) => flatten(u.members, res),
+                Type::Union(u) => flatten(u.members.into_vec(), res),
                 Type::Never(_) => {}
                 _ => res.push(x),
             }
@@ -700,7 +700,7 @@ pub fn widen_loop_tuples(ty: Type, env: &dyn TypeEnv, heap: &TypeHeap) -> Type {
         .len();
     let concatenation = tuples().any(|t| matches!(t, Tuple::Unpacked(_))) && tuples().count() > 1;
     let members = if lengths >= 3 || concatenation {
-        let mut members = union.members;
+        let mut members = union.members.into_vec();
         merge_tuples(&mut members, heap, &TypeOrdCtx::new(env));
         members
     } else {
@@ -719,11 +719,12 @@ pub fn widen_loop_tuples(ty: Type, env: &dyn TypeEnv, heap: &TypeHeap) -> Type {
         if !union.members.iter().any(contained) {
             return Type::Union(union);
         }
-        union
+        let members: Vec<_> = union
             .members
             .into_iter()
             .filter(|t| !contained(t))
-            .collect()
+            .collect();
+        members
     };
     try_collapse(members, heap).unwrap_or_else(|members| heap.mk_union(members))
 }
@@ -800,7 +801,6 @@ mod tests {
     use crate::class::ClassType;
     use crate::env::TypeEnv;
     use crate::heap::TypeHeap;
-    use crate::identity::IdentityIgnored;
     use crate::lit_int::LitInt;
     use crate::literal::Lit;
     use crate::quantified::AnchorIndex;
@@ -823,7 +823,7 @@ mod tests {
     use crate::types::NeverStyle;
     use crate::types::TArgs;
     use crate::types::Type;
-    use crate::types::Union;
+    use crate::types::UnionDisplay;
     use crate::types::UnpackKind;
 
     #[test]
@@ -845,13 +845,10 @@ mod tests {
         for named in [false, true] {
             let members = (0..3).map(|i| LitInt::new(i).to_implicit_type()).collect();
             let alias = if named {
-                Type::Union(Box::new(Union {
+                heap.mk_union_with_display(
                     members,
-                    display_name: IdentityIgnored(Some((
-                        ModuleName::unknown(),
-                        Name::new_static("Alias"),
-                    ))),
-                }))
+                    UnionDisplay::full((ModuleName::unknown(), Name::new_static("Alias"))),
+                )
             } else {
                 heap.mk_union(members)
             };
