@@ -2918,3 +2918,22 @@ def f_earlier[U](x: U, y: ListBox[U]) -> ListBox[U]: ...
 assert_type(f_earlier(1, ListBox([])), ListBox[int])
     "#,
 );
+
+// An isolated hint placeholder retained in a compound constructor type argument must behave
+// as a quantified variable when an overloaded callable argument is matched against it.
+testcase!(
+    test_overloaded_callable_arg_in_nested_constructor_with_compound_hint,
+    r#"
+from typing import Any, Iterable, assert_type, overload
+
+@overload
+def ov[X](x: X) -> list[X]: ...
+@overload
+def ov(x: int, y: int) -> list[int]: ...
+def ov(*args: Any, **kwargs: Any) -> Any: ...
+
+def outer[U](it: Iterable[list[U]]) -> list[U]: ...
+
+assert_type(outer(map(ov, [1, 2])), list[int])
+    "#,
+);
