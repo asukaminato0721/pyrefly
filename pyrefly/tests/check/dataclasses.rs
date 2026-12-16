@@ -1777,6 +1777,67 @@ f(D5())  # OK
 );
 
 testcase!(
+    test_hashable_subclass_inheritance,
+    r#"
+from dataclasses import dataclass
+from typing import Hashable, assert_type, reveal_type
+
+@dataclass
+class Base:
+    id: int
+
+    def __hash__(self) -> int:
+        return hash(self.id)
+
+# Plain subclass is not processed by @dataclass, so it inherits Base.__hash__.
+class PlainChild(Base):
+    pass
+
+reveal_type(PlainChild.__hash__)  # E: revealed type: (self: PlainChild) -> int
+h1: Hashable = PlainChild(1)
+{PlainChild(1)}
+
+# Re-decorated subclass is processed by @dataclass (eq=True, frozen=False), so __hash__ = None.
+@dataclass
+class DecoratedChild(Base):
+    name: str
+
+assert_type(DecoratedChild.__hash__, None)
+{DecoratedChild(1, "a")}  # E: Set element of type `DecoratedChild` is not hashable
+
+# Re-decorated subclass with eq=False leaves __hash__ inherited.
+@dataclass(eq=False)
+class EqFalseChild(Base):
+    name: str
+
+reveal_type(EqFalseChild.__hash__)  # E: revealed type: (self: EqFalseChild) -> int
+{EqFalseChild(1, "a")}
+
+# Plain subclass of an unhashable dataclass still inherits __hash__ = None.
+@dataclass
+class UnhashableBase:
+    id: int
+
+class UnhashablePlainChild(UnhashableBase):
+    pass
+
+assert_type(UnhashablePlainChild.__hash__, None)
+{UnhashablePlainChild(1)}  # E: Set element of type `UnhashablePlainChild` is not hashable
+
+# Intermediate plain class defining __hash__ is inherited by its own subclasses.
+class MidHashable(UnhashableBase):
+    def __hash__(self) -> int:
+        return hash(self.id)
+
+class LeafHashable(MidHashable):
+    pass
+
+reveal_type(LeafHashable.__hash__)  # E: revealed type: (self: LeafHashable) -> int
+{LeafHashable(1)}
+    "#,
+);
+
+testcase!(
     test_bad_mro,
     r#"
 from dataclasses import dataclass
