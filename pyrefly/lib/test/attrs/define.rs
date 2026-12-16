@@ -553,6 +553,36 @@ f(C(1))  # OK
 "#,
 );
 
+// An undecorated subclass of an attrs class inherits `__hash__`; a re-decorated subclass
+// applies attrs' normal `__hash__` rule.
+attrs_testcase!(
+    test_attrs_hash_subclass_inheritance,
+    r#"
+from typing import assert_type, reveal_type
+from attrs import define
+
+@define
+class Base:
+    id: int
+
+    def __hash__(self) -> int:
+        return hash(self.id)
+
+class PlainChild(Base):
+    pass
+
+reveal_type(PlainChild.__hash__)  # E: revealed type: (self: PlainChild) -> int
+{PlainChild(1)}
+
+@define
+class DecoratedChild(Base):
+    name: str
+
+assert_type(DecoratedChild.__hash__, None)
+{DecoratedChild(1, "a")}  # E: Set element of type `DecoratedChild` is not hashable
+"#,
+);
+
 // Field-level `hash=` is accepted; class hashability follows the class-level decision.
 attrs_testcase!(
     test_attrs_field_hash_accepted,
