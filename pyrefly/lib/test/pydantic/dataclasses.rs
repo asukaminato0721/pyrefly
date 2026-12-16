@@ -62,3 +62,32 @@ c = C()
 c._x = 1  # E: frozen
     "#,
 );
+
+pydantic_testcase!(
+    test_pydantic_dataclass_hash_inheritance,
+    r#"
+from typing import assert_type, reveal_type
+from pydantic.dataclasses import dataclass
+
+@dataclass
+class Base:
+    id: int
+
+    def __hash__(self) -> int:
+        return hash(self.id)
+
+class PlainChild(Base):
+    pass
+
+reveal_type(PlainChild.__hash__)  # E: revealed type: (self: PlainChild) -> int
+{PlainChild(id=1)}
+
+# Re-decorated pydantic dataclass delegates to stdlib @dataclass, setting __hash__ = None.
+@dataclass
+class DecoratedChild(Base):
+    name: str
+
+assert_type(DecoratedChild.__hash__, None)
+{DecoratedChild(id=1, name="a")}  # E: Set element of type `DecoratedChild` is not hashable
+    "#,
+);

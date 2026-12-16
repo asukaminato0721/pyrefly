@@ -220,3 +220,97 @@ a.x = 1  # E: Cannot set field `x`
 A(x='oops')  # E: `Literal['oops']` is not assignable to parameter `x`
     "#,
 );
+
+pydantic_testcase!(
+    test_hashable_model_inheritance,
+    r#"
+from typing import Hashable, assert_type, reveal_type
+from pydantic import BaseModel, ConfigDict, RootModel
+from pydantic_settings import BaseSettings
+
+class Plain(BaseModel):
+    id: int
+
+assert_type(Plain.__hash__, None)
+{Plain(id=1)}  # E: Set element of type `Plain` is not hashable
+
+class PlainChild(Plain):
+    name: str
+
+assert_type(PlainChild.__hash__, None)
+{PlainChild(id=1, name="a")}  # E: Set element of type `PlainChild` is not hashable
+
+class CustomHashBase(BaseModel):
+    id: int
+
+    def __hash__(self) -> int:
+        return hash(self.id)
+
+class CustomHashChild(CustomHashBase):
+    name: str
+
+reveal_type(CustomHashBase.__hash__)  # E: revealed type: (self: CustomHashBase) -> int
+reveal_type(CustomHashChild.__hash__)  # E: revealed type: (self: CustomHashChild) -> int
+h1: Hashable = CustomHashChild(id=1, name="a")
+{CustomHashChild(id=1, name="a")}
+
+class FrozenBase(BaseModel, frozen=True):
+    id: int
+
+class FrozenChild(FrozenBase):
+    name: str
+
+class FrozenConfigDict(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    id: int
+
+{FrozenBase(id=1)}
+{FrozenChild(id=1, name="a")}
+{FrozenConfigDict(id=1)}
+
+# Non-frozen subclass of a frozen model inherits the base's generated __hash__ at runtime.
+class UnfrozenChild(FrozenBase, frozen=False):
+    name: str
+
+{UnfrozenChild(id=1, name="a")}
+
+class PlainRoot(RootModel[int]):
+    pass
+
+assert_type(PlainRoot.__hash__, None)
+{PlainRoot(1)}  # E: Set element of type `PlainRoot` is not hashable
+
+class CustomHashRoot(RootModel[int]):
+    def __hash__(self) -> int:
+        return hash(self.root)
+
+class CustomHashRootChild(CustomHashRoot):
+    pass
+
+reveal_type(CustomHashRootChild.__hash__)  # E: revealed type: (self: CustomHashRootChild) -> int
+{CustomHashRootChild(1)}
+
+class FrozenRoot(RootModel[int], frozen=True):
+    pass
+
+{FrozenRoot(1)}
+
+class PlainSettings(BaseSettings):
+    id: int = 1
+
+assert_type(PlainSettings.__hash__, None)
+{PlainSettings()}  # E: Set element of type `PlainSettings` is not hashable
+
+class CustomHashSettings(BaseSettings):
+    id: int = 1
+
+    def __hash__(self) -> int:
+        return hash(self.id)
+
+class CustomHashSettingsChild(CustomHashSettings):
+    name: str = "a"
+
+reveal_type(CustomHashSettingsChild.__hash__)  # E: revealed type: (self: CustomHashSettingsChild) -> int
+{CustomHashSettingsChild()}
+    "#,
+);
