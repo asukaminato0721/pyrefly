@@ -54,7 +54,6 @@ use crate::alt::types::class_metadata::ClassMetadata;
 use crate::alt::types::class_metadata::ClassSynthesizedField;
 use crate::alt::types::class_metadata::ClassSynthesizedFields;
 use crate::alt::types::class_metadata::DjangoModelMetadata;
-use crate::alt::types::class_metadata::DjangoRestFrameworkSerializerKind;
 use crate::alt::types::class_metadata::DjangoReverseRelationIndex;
 use crate::alt::types::instance::Instance;
 use crate::binding::binding::Binding;
@@ -106,27 +105,6 @@ pub(crate) fn django_model_metadata(
         foreign_key_like_fields: django_field_info.foreign_key_like_fields.clone(),
         fields_with_choices: django_field_info.fields_with_choices.clone(),
     })
-}
-
-/// The kind of Django REST framework serializer that a class is, if any.
-pub(crate) fn django_rest_framework_serializer_kind(
-    bases_with_metadata: &[(Class, &ClassMetadata)],
-) -> Option<DjangoRestFrameworkSerializerKind> {
-    if inherits_known_class(
-        bases_with_metadata,
-        KnownClass::RestFrameworkModelSerializer,
-        ClassMetadata::is_django_rest_framework_model_serializer,
-    ) {
-        Some(DjangoRestFrameworkSerializerKind::ModelSerializer)
-    } else if inherits_known_class(
-        bases_with_metadata,
-        KnownClass::RestFrameworkSerializer,
-        ClassMetadata::is_django_rest_framework_serializer,
-    ) {
-        Some(DjangoRestFrameworkSerializerKind::Serializer)
-    } else {
-        None
-    }
 }
 
 /// Strip the label element from a Django enum tuple value.
