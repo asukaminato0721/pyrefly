@@ -2329,3 +2329,126 @@ c = C()
 c.w = Wrapper(old)  # E: `old` is deprecated
 "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/5814
+testcase!(
+    test_overloaded_generic_function_captured_by_paramspec_wrapper,
+    r#"
+from collections.abc import Callable, Iterable
+from typing import Self, assert_type, overload
+
+class Wrap[**P, T]:
+    def __init__(self, func: Callable[P, T], /) -> None:
+        self.func = func
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T:
+        return self.func(*args, **kwargs)
+    def run(self, *args: P.args, **kwargs: P.kwargs) -> T:
+        return self.func(*args, **kwargs)
+    def me(self) -> Self:
+        return self
+
+def length_of(s: str) -> int:
+    return len(s)
+
+def add(a: int, b: int) -> int:
+    return a + b
+
+@overload
+def apply[A, B](func: Callable[[A], B], iterable: Iterable[A], /) -> list[B]: ...
+@overload
+def apply[A, A2, B](func: Callable[[A, A2], B], iterable: Iterable[A], iterable2: Iterable[A2], /) -> list[B]: ...
+def apply(*args: object) -> list[object]:
+    return []
+
+w = Wrap(apply)
+assert_type(w(length_of, ["a"]), list[int])
+assert_type(w(add, [1], [2]), list[int])
+assert_type(w.__call__(length_of, ["a"]), list[int])
+assert_type(w.run(length_of, ["a"]), list[int])
+assert_type(w.run(add, [1], [2]), list[int])
+assert_type(w.me()(length_of, ["a"]), list[int])
+assert_type(w.me()(add, [1], [2]), list[int])
+assert_type(Wrap(w)(length_of, ["a"]), list[int])
+assert_type(Wrap(w)(add, [1], [2]), list[int])
+
+wm = Wrap(map)
+assert_type(wm(length_of, ["a"]), map[int])
+assert_type(wm(add, [1], [2]), map[int])
+
+f1: Callable[[Callable[[str], int], list[str]], list[int]] = w
+f2: Callable[[Callable[[str], int], list[str]], list[int]] = w.__call__
+f3: Callable[[Callable[[str], int], list[str]], list[int]] = w.run
+f4: Callable[[Callable[[int, int], int], list[int], list[int]], list[int]] = w
+
+def call_once[R](f: Callable[[Callable[[str], int], list[str]], R]) -> R:
+    return f(length_of, ["a"])
+
+assert_type(call_once(w), list[int])
+assert_type(call_once(wm), map[int])
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5814
+testcase!(
+    test_overloaded_generic_function_captured_by_curried_wrapper,
+    r#"
+from collections.abc import Callable
+from math import prod
+from typing import Any, assert_type, overload
+
+class curry[**P, T]:
+    def __init__(self, func: Callable[P, T], *args: Any, **kwargs: Any) -> None: ...
+    @overload
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> "curry[..., T]": ...
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+def length_of(s: str) -> int:
+    return len(s)
+
+def add(a: int, b: int) -> int:
+    return a + b
+
+curried_map = curry(map)
+assert_type(curried_map(length_of, ["a"]), map[int])
+assert_type(curried_map(add, [1], [2]), map[int])
+assert_type(prod(curried_map(length_of, ["a"])), int)
+"#,
+);
+
+testcase!(
+    test_bound_method_and_factory_preserve_free_quantifieds,
+    r#"
+from collections.abc import Callable, Iterable
+from typing import assert_type
+
+def identity[A](x: A) -> A:
+    return x
+
+class CustomSelf[T]:
+    def __init__(self, f: Callable[[T], T]) -> None: ...
+    def method[S](self: "CustomSelf[S]", x: S) -> S: ...
+
+cs = CustomSelf(identity)
+f_cs: Callable[[int], int] = cs.method
+assert_type(f_cs(1), int)
+
+class Wrap[**P, T]:
+    def __init__(self, func: Callable[P, T], /) -> None:
+        self.func = func
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T:
+        return self.func(*args, **kwargs)
+
+def apply_single[A, B](func: Callable[[A], B], iterable: Iterable[A], /) -> list[B]:
+    return []
+
+def make_factory[**P, T](f: Callable[P, T]) -> Callable[[], Wrap[P, T]]:
+    return lambda: Wrap(f)
+
+def length_of(s: str) -> int:
+    return len(s)
+
+assert_type(make_factory(apply_single)()(length_of, ["a"]), list[int])
+"#,
+);
