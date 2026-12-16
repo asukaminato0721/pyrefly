@@ -166,8 +166,9 @@ assert_type(obj.pk, str)
 "#,
 );
 
-// Abstract bases without their own pk get a synthesized `id: int`. A child that
-// declares its own `id` primary key should not be flagged as overriding it.
+// Stub abstract bases like `AbstractBaseUser` omit `Meta.abstract` and still get a
+// synthesized `id: int`. A child that declares its own `id` primary key should not
+// be flagged as overriding it.
 // https://github.com/pyrefly-org/pyrefly/issues/4596
 django_testcase!(
     test_custom_id_pk_overrides_synthesized_id,
@@ -205,5 +206,112 @@ class Base(models.Model):
 
 class Child(Base):
     id = models.CharField(max_length=36)  # E: `Child.id` overrides parent class `Base`
+"#,
+);
+
+// Abstract models do not get an automatic `id` field, so neither they nor
+// subclasses declaring their own primary key inherit one.
+// https://github.com/pyrefly-org/pyrefly/issues/5899
+django_testcase!(
+    test_abstract_model_no_auto_id,
+    r#"
+from typing import Any, assert_type
+from django.db import models
+
+class Base(models.Model):
+    class Meta:
+        abstract = True
+
+class Book(models.Model):
+    isbn = models.CharField(max_length=13, primary_key=True)
+
+class ChildWithCustomPk(Base):
+    isbn = models.CharField(max_length=13, primary_key=True)
+
+class DefaultChild(Base):
+    name = models.CharField(max_length=100)
+
+def f(base: Base, book: Book, child: ChildWithCustomPk, default_child: DefaultChild) -> None:
+    base.id  # E: Object of class `Base` has no attribute `id`
+    assert_type(base.pk, Any)
+    book.id  # E: Object of class `Book` has no attribute `id`
+    assert_type(book.pk, str)
+    child.id  # E: Object of class `ChildWithCustomPk` has no attribute `id`
+    assert_type(child.pk, str)
+    assert_type(default_child.id, int)
+    assert_type(default_child.pk, int)
+"#,
+);
+
+django_testcase!(
+    test_abstract_model_meta_inheritance_and_variants,
+    r#"
+from typing import Any, assert_type
+from uuid import UUID
+from django.db import models
+
+class Base(models.Model):
+    class Meta:
+        abstract = True
+        ordering = ["name"]
+
+class SubAbstract(Base):
+    class Meta(Base.Meta):
+        abstract = True
+
+class ConcreteInheritingMeta(Base):
+    class Meta(Base.Meta):
+        verbose_name = "Concrete"
+
+class ConcreteInheritingMetaWithPk(Base):
+    isbn = models.CharField(max_length=13, primary_key=True)
+    class Meta(Base.Meta):
+        verbose_name = "ConcreteWithPk"
+
+class ExplicitNotAbstract(models.Model):
+    class Meta:
+        abstract = False
+
+class AnnotatedAbstract(models.Model):
+    class Meta:
+        abstract: bool = True
+
+class AuditMixin(models.Model):
+    created_by = models.CharField(max_length=100)
+    class Meta:
+        abstract = True
+
+class UuidMixin(models.Model):
+    uuid = models.UUIDField(primary_key=True)
+    class Meta:
+        abstract = True
+
+class MixedCustomPk(AuditMixin, UuidMixin):
+    pass
+
+class TreeNode(models.Model):
+    parent = models.ForeignKey("self", on_delete=models.CASCADE, null=True)
+    class Meta:
+        abstract = True
+
+class Category(TreeNode):
+    name = models.CharField(max_length=100)
+
+SubAbstract().id  # E: Object of class `SubAbstract` has no attribute `id`
+assert_type(SubAbstract().pk, Any)
+assert_type(ConcreteInheritingMeta().id, int)
+assert_type(ConcreteInheritingMeta().pk, int)
+ConcreteInheritingMetaWithPk().id  # E: Object of class `ConcreteInheritingMetaWithPk` has no attribute `id`
+assert_type(ConcreteInheritingMetaWithPk().pk, str)
+assert_type(ExplicitNotAbstract().id, int)
+assert_type(ExplicitNotAbstract().pk, int)
+AnnotatedAbstract().id  # E: Object of class `AnnotatedAbstract` has no attribute `id`
+MixedCustomPk().id  # E: Object of class `MixedCustomPk` has no attribute `id`
+assert_type(MixedCustomPk().pk, UUID)
+TreeNode().id  # E: Object of class `TreeNode` has no attribute `id`
+assert_type(TreeNode().parent_id, Any | None)
+assert_type(Category().id, int)
+assert_type(Category().pk, int)
+assert_type(Category().parent_id, Any | None)
 "#,
 );
