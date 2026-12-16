@@ -3734,3 +3734,80 @@ class Child(Parent):
     x = A()
     "#,
 );
+
+testcase!(
+    test_override_nested_config_and_meta_classes,
+    r#"
+class BaseConfig:
+    coerce = False
+
+class Model:
+    Config: type[BaseConfig] = BaseConfig
+
+class A(Model):
+    class Config:
+        strict = "filter"
+
+class B(A):
+    class Config:
+        coerce = True
+
+class ParentMeta:
+    class Meta:
+        abstract = True
+
+class ChildMeta(ParentMeta):
+    class Meta:
+        verbose_name = "Child"
+
+class Mixin1:
+    class Config:
+        a = 1
+    class Meta:
+        a = 1
+
+class Mixin2:
+    class Config:
+        b = 2
+    class Meta:
+        b = 2
+
+class Combined(Mixin1, Mixin2):
+    pass
+
+class CombinedWithBase(Model, Mixin1):
+    pass
+"#,
+);
+
+testcase!(
+    test_override_nested_class_exemption_scoped,
+    r#"
+class Parent:
+    class Inner: ...
+    class Config: ...
+    class Meta: ...
+
+class Child(Parent):
+    class Inner: ...  # E: overrides parent class `Parent` in an inconsistent manner
+    Config: int = 1  # E: overrides parent class `Parent` in an inconsistent manner
+    Meta: int = 1  # E: overrides parent class `Parent` in an inconsistent manner
+
+class AttrParent:
+    Config: int = 1
+    Meta: int = 1
+
+class AttrChild(AttrParent):
+    Config: str = "a"  # E: overrides parent class `AttrParent` in an inconsistent manner
+    Meta: str = "a"  # E: overrides parent class `AttrParent` in an inconsistent manner
+
+class MixinInt:
+    Config: int = 1
+
+class MixinStr:
+    Config: str = "a"
+
+class BadCombined(MixinInt, MixinStr):  # E: Field `Config` has inconsistent types inherited from multiple base classes
+    pass
+"#,
+);
