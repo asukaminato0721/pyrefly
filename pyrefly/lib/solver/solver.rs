@@ -1024,7 +1024,8 @@ impl Solver {
                 )
             })
             .filter_map(|(var, _)| {
-                let ty = self.expand(Type::Var(*var), env);
+                let mut ty = Type::Var(*var);
+                self.expand_with_bounds(&mut ty, env);
                 (ty != Type::Var(*var) && !ty.may_contain_placeholder_var()).then_some((*var, ty))
             })
             .collect()
@@ -2873,6 +2874,260 @@ impl Solver {
         QuantifiedHandle(vs)
     }
 
+    /// Whether `ty` reaches any unfinished `Variable::Quantified` through unfrozen answers.
+    fn has_reachable_quantified_var(&self, ty: &Type) -> bool {
+        let mut pending = ty.collect_maybe_placeholder_vars();
+        if pending.is_empty() {
+            return false;
+        }
+        let variables = self.variables.lock();
+        let mut seen = SmallSet::new();
+        while let Some(var) = pending.pop() {
+            if !seen.insert(var) {
+                continue;
+            }
+            match &*variables.get(var) {
+                Variable::Quantified { .. } => return true,
+                Variable::Answer {
+                    ty, frozen: false, ..
+                } => pending.extend(ty.collect_maybe_placeholder_vars()),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Replace unfinished `Variable::Quantified` variables reachable from `hint` so matching an
+    /// inner call or constructor against `hint` cannot mutate or unify with the enclosing call's
+    /// type parameters.
+    ///
+    /// A quantified variable that already has bounds contributes its current solved type; an
+    /// unconstrained one is replaced by a fresh synthetic `Variable::Quantified` placeholder so
+    /// the caller can detach inner type variables from it, overload branch capture still treats it
+    /// as a quantified variable, and any remaining placeholders are finalized before returning.
+    pub(crate) fn isolate_hint_call_vars<'a>(
+        &self,
+        hint: &'a Type,
+        uniques: &UniqueFactory,
+        env: &dyn TypeEnv,
+    ) -> (Cow<'a, Type>, SmallMap<Var, Quantified>) {
+        if !hint.may_contain_placeholder_var() || !self.has_reachable_quantified_var(hint) {
+            return (Cow::Borrowed(hint), SmallMap::new());
+        }
+        let mut isolated = hint.clone();
+        let mut replacements = SmallMap::new();
+        let mut isolated_vars = SmallMap::new();
+        self.isolate_hint_call_vars_impl(
+            &mut isolated,
+            TYPE_LIMIT,
+            uniques,
+            &VarRecurser::new(),
+            &mut replacements,
+            &mut isolated_vars,
+            env,
+        );
+        canonicalize_ints_in_type(&mut isolated, env);
+        (Cow::Owned(isolated), isolated_vars)
+    }
+
+    fn isolate_hint_call_vars_impl(
+        &self,
+        t: &mut Type,
+        limit: usize,
+        uniques: &UniqueFactory,
+        recurser: &VarRecurser,
+        replacements: &mut SmallMap<Var, Type>,
+        isolated_vars: &mut SmallMap<Var, Quantified>,
+        env: &dyn TypeEnv,
+    ) {
+        if limit == 0 {
+            *t = self.heap.mk_any_implicit();
+            return;
+        }
+        if let Type::Var(x) = t {
+            let lock = self.variables.lock();
+            let root = lock.get_root(*x);
+            if let Some(replacement) = replacements.get(&root) {
+                *t = replacement.clone();
+                return;
+            }
+            if let Some(_guard) = lock.recurse(*x, recurser) {
+                let variable = lock.get(*x);
+                match &*variable {
+                    Variable::Answer {
+                        ty, frozen: false, ..
+                    } => {
+                        let mut expanded = ty.clone();
+                        drop(variable);
+                        drop(lock);
+                        self.isolate_hint_call_vars_impl(
+                            &mut expanded,
+                            limit - 1,
+                            uniques,
+                            recurser,
+                            replacements,
+                            isolated_vars,
+                            env,
+                        );
+                        *t = expanded;
+                    }
+                    Variable::Quantified {
+                        quantified, bounds, ..
+                    } => {
+                        let quantified = quantified.clone();
+                        let bounds = bounds.clone();
+                        drop(variable);
+                        drop(lock);
+                        let replacement = if let Some(mut bound) = self.solve_bounds(bounds, env) {
+                            self.isolate_hint_call_vars_impl(
+                                &mut bound,
+                                limit - 1,
+                                uniques,
+                                recurser,
+                                replacements,
+                                isolated_vars,
+                                env,
+                            );
+                            bound
+                        } else {
+                            let synthetic = Quantified::new(
+                                QuantifiedIdentity::new(
+                                    quantified.identity().module,
+                                    AnchorIndex::new(
+                                        QuantifiedAnchor::None,
+                                        isolated_vars.len() as u32,
+                                    ),
+                                    QuantifiedOrigin::Synthetic,
+                                ),
+                                quantified.name().clone(),
+                                quantified.kind(),
+                                PreInferenceVariance::Invariant,
+                            );
+                            let fresh = Var::new(uniques);
+                            self.variables.lock().insert_fresh(
+                                fresh,
+                                Variable::Quantified {
+                                    quantified: synthetic.clone(),
+                                    bounds: Bounds::new(),
+                                    bound_override: None,
+                                    ignore_default: true,
+                                },
+                            );
+                            isolated_vars.insert(fresh, synthetic);
+                            fresh.to_type(&self.heap)
+                        };
+                        replacements.insert(root, replacement.clone());
+                        *t = replacement;
+                    }
+                    _ => {}
+                }
+            } else {
+                drop(lock);
+                *t = self.heap.mk_any_implicit();
+            }
+        } else {
+            t.recurse_mut(&mut |child| {
+                self.isolate_hint_call_vars_impl(
+                    child,
+                    limit - 1,
+                    uniques,
+                    recurser,
+                    replacements,
+                    isolated_vars,
+                    env,
+                );
+            });
+        }
+    }
+
+    /// Restore any inner `Quantified` variable that unified directly with an isolated hint
+    /// placeholder back to its own `Variable::Quantified` root, carrying over any bounds
+    /// accumulated on the placeholder.
+    pub(crate) fn detach_quantified_from_isolated_vars<'a>(
+        &self,
+        vars: impl IntoIterator<Item = (&'a Quantified, Var)>,
+        isolated_vars: &SmallMap<Var, Quantified>,
+    ) {
+        if isolated_vars.is_empty() {
+            return;
+        }
+        let lock = self.variables.lock();
+        let isolated_roots: SmallSet<Var> =
+            isolated_vars.keys().map(|v| lock.get_root(*v)).collect();
+        let mut restorations = Vec::new();
+        for (param, var) in vars {
+            let root = lock.get_root(var);
+            if isolated_roots.contains(&root)
+                && let Variable::Quantified { bounds, .. } = &*lock.get(root)
+            {
+                restorations.push((var, param.clone(), bounds.clone()));
+            }
+        }
+        if restorations.is_empty() {
+            return;
+        }
+        let restored_vars: SmallMap<Var, Bounds> = restorations
+            .iter()
+            .map(|(var, _, bounds)| (*var, bounds.clone()))
+            .collect();
+        // If restriction ordering or union-by-rank made an inner var the root of an isolated
+        // placeholder, detach the placeholder first so later updates to it do not mutate the
+        // restored inner var.
+        for (&isolated, synthetic) in isolated_vars {
+            let root = lock.get_root(isolated);
+            if let Some(bounds) = restored_vars.get(&root) {
+                *lock.get_node(isolated).borrow_mut() = VariableNode::Root(
+                    Box::new(Variable::Quantified {
+                        quantified: synthetic.clone(),
+                        bounds: bounds.clone(),
+                        bound_override: None,
+                        ignore_default: true,
+                    }),
+                    0,
+                );
+            }
+        }
+        for (var, param, bounds) in restorations {
+            *lock.get_node(var).borrow_mut() = VariableNode::Root(
+                Box::new(Variable::Quantified {
+                    quantified: param,
+                    bounds,
+                    bound_override: None,
+                    ignore_default: false,
+                }),
+                0,
+            );
+        }
+    }
+
+    /// Finalize any remaining synthetic `Variable::Quantified` placeholders created by
+    /// `isolate_hint_call_vars` so they cannot escape out of the inner call or constructor.
+    pub(crate) fn finish_isolated_hint_vars(
+        &self,
+        isolated_vars: SmallMap<Var, Quantified>,
+        env: &dyn TypeEnv,
+    ) {
+        if isolated_vars.is_empty() {
+            return;
+        }
+        let lock = self.variables.lock();
+        for (var, _) in isolated_vars {
+            let mut e = lock.get_mut(var);
+            if let Variable::Quantified {
+                quantified: q,
+                bounds,
+                ignore_default,
+                ..
+            } = &mut *e
+            {
+                let ty = self
+                    .solve_bounds(mem::take(bounds), env)
+                    .unwrap_or_else(|| unsolved_quantified_type(q, *ignore_default, env));
+                *e = Variable::answer(ty);
+            }
+        }
+    }
+
     /// Solve each fresh var created in freshen_class_targs. If we still have a Var, we do not
     /// yet have an instantiation, but one might come later. E.g., __new__ did not provide an
     /// instantiation, but __init__ will.
@@ -2882,7 +3137,13 @@ impl Solver {
         vars_with_overload_branches: &SmallSet<Var>,
         env: &dyn TypeEnv,
     ) {
-        self.generalize_class_targs_impl(targs, vars_with_overload_branches, false, env)
+        self.generalize_class_targs_impl(
+            targs,
+            vars_with_overload_branches,
+            &SmallMap::new(),
+            false,
+            env,
+        )
     }
 
     /// Like `generalize_class_targs`, but for type arguments that came from an expected type
@@ -2895,10 +3156,10 @@ impl Solver {
     pub(crate) fn generalize_class_targs_for_constructor_hint(
         &self,
         targs: &mut TArgs,
-        vars_with_overload_branches: &SmallSet<Var>,
+        isolated_hint_vars: &SmallMap<Var, Quantified>,
         env: &dyn TypeEnv,
     ) {
-        self.generalize_class_targs_impl(targs, vars_with_overload_branches, true, env)
+        self.generalize_class_targs_impl(targs, &SmallSet::new(), isolated_hint_vars, true, env)
     }
 
     /// Take the restriction violations that argument matching recorded on the restricted answers
@@ -2931,6 +3192,7 @@ impl Solver {
         &self,
         targs: &mut TArgs,
         vars_with_overload_branches: &SmallSet<Var>,
+        isolated_hint_vars: &SmallMap<Var, Quantified>,
         constructor_hint: bool,
         env: &dyn TypeEnv,
     ) {
@@ -2940,6 +3202,20 @@ impl Solver {
             .iter_mut()
             .for_each(|t| self.expand_mut(t, env));
         let lock = self.variables.lock();
+        let unconstrained_isolated_roots: SmallSet<Var> = isolated_hint_vars
+            .keys()
+            .filter_map(|v| {
+                let root = lock.get_root(*v);
+                matches!(&*lock.get(root), Variable::Quantified { bounds, .. } if bounds.is_empty())
+                    .then_some(root)
+            })
+            .collect();
+        let contains_unconstrained_isolated = |ty: &Type| {
+            !unconstrained_isolated_roots.is_empty()
+                && ty.any(|inner| {
+                    matches!(inner, Type::Var(w) if unconstrained_isolated_roots.contains(&lock.get_root(*w)))
+                })
+        };
         targs.iter_paired_mut().for_each(|(param, t)| {
             if let Type::Var(v) = t {
                 let mut e = lock.get_mut(*v);
@@ -2958,17 +3234,39 @@ impl Solver {
                         let solved = self
                             .solve_bounds(mem::take(bounds), env)
                             .unwrap_or_else(|| quantified_gradual_type(q, env));
-                        // A restriction that rejects nothing needs no further checking, so only a
-                        // parameter that can reject is worth carrying on the answer.
-                        *e = if constructor_hint && param.restriction(env).is_restricted() {
-                            Variable::restricted_answer(solved, param.clone())
+                        drop(e);
+                        // An unconstrained isolated placeholder came from an unsolved type
+                        // variable of an enclosing call. It carries no concrete type, so do not
+                        // let it bind a bare parameter or suppress a declared default.
+                        let discard = !unconstrained_isolated_roots.is_empty()
+                            && (matches!(&solved, Type::Var(w) if unconstrained_isolated_roots.contains(&lock.get_root(*w)))
+                                || (constructor_hint
+                                    && param.default(env).is_some()
+                                    && contains_unconstrained_isolated(&solved)));
+                        if discard {
+                            *t = param.clone().to_type(&self.heap);
                         } else {
-                            Variable::answer(solved)
-                        };
+                            // A restriction that rejects nothing needs no further checking, so only a
+                            // parameter that can reject is worth carrying on the answer.
+                            *lock.get_mut(*v) = if constructor_hint
+                                && param.restriction(env).is_restricted()
+                            {
+                                Variable::restricted_answer(solved, param.clone())
+                            } else {
+                                Variable::answer(solved)
+                            };
+                        }
                     }
                     // Otherwise leave it Quantified, so finishing the call can answer it from
                     // the branches an argument recorded.
                 }
+            } else if constructor_hint
+                && param.default(env).is_some()
+                && contains_unconstrained_isolated(t)
+            {
+                // For example, a ParamSpec answered directly to a type containing an unconstrained
+                // isolated placeholder.
+                *t = param.clone().to_type(&self.heap);
             }
         })
     }

@@ -2749,41 +2749,45 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .context()
             .with_argument_side(ArgumentSide::Got);
 
-        let (callable_qs, mut callable, mut shape_extension_vars) = if let Some(tparams) = tparams {
-            let instantiate = |callable| {
-                let (qs, callable) = self.instantiate_fresh_callable(tparams, callable);
-                let extension_vars = shape_extension_vars(tparams, qs.vars(), self);
-                (qs, callable, extension_vars)
-            };
-            // If we have a hint, we want to try to instantiate against it first, so we can contextually type
-            // arguments. If we don't match the hint, we need to throw away any instantiations we might have made.
-            // By invariant, hint will be None if we are calling a constructor.
-            if let Some(hint) = hint {
-                let (qs, callable_, extension_vars) = instantiate(callable.clone());
-                let opaque_default_vars: SmallMap<Var, Var> = tparams
-                    .iter()
-                    .zip(qs.vars())
-                    .filter(|(param, _)| {
-                        contextually_opaque_defaults
-                            .is_some_and(|defaults| defaults.contains(*param))
-                    })
-                    .map(|(_, var)| (*var, self.solver().fresh_unwrap(self.uniques)))
-                    .collect();
-                let contains_dsl_call = self.solver().config.tensor_shapes
-                    && callable_
-                        .ret
-                        .any(|ty| matches!(ty, Type::TypeLevelDslCall(_)));
-                let matches_hint = if extension_vars.is_none()
-                    && !contains_dsl_call
-                    && opaque_default_vars.is_empty()
-                {
-                    self.is_subset_eq(&callable_.ret, hint)
-                } else {
-                    let mut ret_for_hint = callable_.ret.clone();
-                    // DSL calls and parameters that used defaults in the no-hint trial are not
-                    // inferred from the return context. Preserve the surrounding type so other
-                    // parameters can still be inferred, but use isolated variables here.
-                    ret_for_hint.transform_mut(&mut |ty| {
+        let (callable_qs, mut callable, mut shape_extension_vars, isolated_hint_vars) =
+            if let Some(tparams) = tparams {
+                let instantiate = |callable| {
+                    let (qs, callable) = self.instantiate_fresh_callable(tparams, callable);
+                    let extension_vars = shape_extension_vars(tparams, qs.vars(), self);
+                    (qs, callable, extension_vars)
+                };
+                // If we have a hint, we want to try to instantiate against it first, so we can contextually type
+                // arguments. If we don't match the hint, we need to throw away any instantiations we might have made.
+                // By invariant, hint will be None if we are calling a constructor.
+                if let Some(hint) = hint {
+                    let (isolated_hint, isolated_vars) =
+                        self.solver()
+                            .isolate_hint_call_vars(hint, self.uniques, self);
+                    let (qs, callable_, extension_vars) = instantiate(callable.clone());
+                    let opaque_default_vars: SmallMap<Var, Var> = tparams
+                        .iter()
+                        .zip(qs.vars())
+                        .filter(|(param, _)| {
+                            contextually_opaque_defaults
+                                .is_some_and(|defaults| defaults.contains(*param))
+                        })
+                        .map(|(_, var)| (*var, self.solver().fresh_unwrap(self.uniques)))
+                        .collect();
+                    let contains_dsl_call = self.solver().config.tensor_shapes
+                        && callable_
+                            .ret
+                            .any(|ty| matches!(ty, Type::TypeLevelDslCall(_)));
+                    let matches_hint = if extension_vars.is_none()
+                        && !contains_dsl_call
+                        && opaque_default_vars.is_empty()
+                    {
+                        self.is_subset_eq(&callable_.ret, &isolated_hint)
+                    } else {
+                        let mut ret_for_hint = callable_.ret.clone();
+                        // DSL calls and parameters that used defaults in the no-hint trial are not
+                        // inferred from the return context. Preserve the surrounding type so other
+                        // parameters can still be inferred, but use isolated variables here.
+                        ret_for_hint.transform_mut(&mut |ty| {
                         if let Type::Var(var) = ty
                             && let Some(context_var) = opaque_default_vars.get(var)
                         {
@@ -2794,22 +2798,31 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             *ty = self.heap.mk_any_implicit();
                         }
                     });
-                    self.is_subset_eq(&ret_for_hint, hint)
-                };
-                if matches_hint && !self.solver().has_instantiation_errors(&qs) {
-                    (qs, callable_, extension_vars)
+                        self.is_subset_eq(&ret_for_hint, &isolated_hint)
+                    };
+                    if matches_hint && !self.solver().has_instantiation_errors(&qs) {
+                        if !isolated_vars.is_empty() {
+                            self.solver().detach_quantified_from_isolated_vars(
+                                tparams.iter().zip(qs.vars().iter().copied()),
+                                &isolated_vars,
+                            );
+                        }
+                        (qs, callable_, extension_vars, isolated_vars)
+                    } else {
+                        // Even though these quantifieds aren't used, let's make sure to not leave
+                        // unfinished quantifieds around.
+                        let _ = self.finish_quantified(qs, false);
+                        self.solver().finish_isolated_hint_vars(isolated_vars, self);
+                        let (qs, callable, extension_vars) = instantiate(callable);
+                        (qs, callable, extension_vars, SmallMap::new())
+                    }
                 } else {
-                    // Even though these quantifieds aren't used, let's make sure to not leave
-                    // unfinished quantifieds around.
-                    let _ = self.finish_quantified(qs, false);
-                    instantiate(callable)
+                    let (qs, callable, extension_vars) = instantiate(callable);
+                    (qs, callable, extension_vars, SmallMap::new())
                 }
             } else {
-                instantiate(callable)
-            }
-        } else {
-            (QuantifiedHandle::empty(), callable, None)
-        };
+                (QuantifiedHandle::empty(), callable, None, SmallMap::new())
+            };
         let (mut self_qs, remaining_callable_qs) = if self_obj.is_some()
             && let Some(first_param) = callable.get_first_param()
             // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): handle nested vars
@@ -3034,6 +3047,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut errors = finish_result.map_or_else(|e| e.to_vec(), |_| Vec::new());
         errors.extend(restriction_errors);
 
+        self.solver()
+            .finish_isolated_hint_vars(isolated_hint_vars, self);
         let (ret, return_type_errors) =
             self.finish_return(&overload_table, callable.ret.clone(), arguments_range);
 
