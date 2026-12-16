@@ -1554,11 +1554,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
         let solver = self.for_constructor_probe();
         let attempt = |args: &[CallArg], keywords: &[CallKeyword], hint: Option<&Type>| {
-            solver.speculate(&call, || {
-                let mut result = construct(&solver, args, keywords, hint);
-                result.ty = self.solver().expand(result.ty, self);
-                result
-            })
+            solver.probe_constructor_attempt(&call, args, keywords, hint, &construct)
         };
         let unexpanded = select_constructor_hint(args, keywords, hints, &attempt);
         // Nested probes retain ordinary hint selection without recursively distributing inputs.
@@ -1634,6 +1630,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    fn probe_constructor_attempt(
+        &self,
+        call: &CallSpeculation,
+        args: &[CallArg],
+        keywords: &[CallKeyword],
+        hint: Option<&Type>,
+        construct: &impl Fn(
+            &AnswersSolver<Ans>,
+            &[CallArg],
+            &[CallKeyword],
+            Option<&Type>,
+        ) -> ConstructedInstance,
+    ) -> Speculation<ConstructedInstance> {
+        self.speculate(call, || {
+            let mut result = construct(self, args, keywords, hint);
+            result.ty = self.solver().expand(result.ty, self);
+            if let Some(hint) = hint
+                && result.matched_hint
+                && !result.errors.has_hard()
+            {
+                // Constructor hint matching isolates caller type variables so they are not unified
+                // with the constructor's own parameters. Verify the constructed instance against
+                // the hint here so caller bounds and union-distribution probes observe its result.
+                let hint_vars = hint.collect_maybe_placeholder_vars();
+                let before_hint = self.solver().snapshot_exact_vars(&hint_vars);
+                let matched = self.is_subset_eq(&result.ty, hint);
+                result.matched_hint =
+                    matched && !self.solver().has_new_instantiation_errors(&before_hint);
+            }
+            result
+        })
+    }
+
     /// Join caller evidence, then validate all alternatives against that common caller state.
     fn match_constructor_batch(
         &self,
@@ -1648,11 +1677,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ) -> ConstructedInstance,
     ) -> Option<Vec<Speculation<ConstructedInstance>>> {
         let attempt = |args: &[CallArg], keywords: &[CallKeyword], hint: Option<&Type>| {
-            self.speculate(call, || {
-                let mut result = construct(self, args, keywords, hint);
-                result.ty = self.solver().expand(result.ty, self);
-                result
-            })
+            self.probe_constructor_attempt(call, args, keywords, hint, construct)
         };
         let probe_all = || {
             arg_lists
@@ -1811,6 +1836,50 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         )
     }
 
+    /// Match a constructor's class type against a contextual `hint` while isolating any unfinished
+    /// type-parameter variables of an enclosing call so they are neither mutated nor unified with
+    /// this constructor's type parameters.
+    fn match_constructor_hint(
+        &self,
+        cls: &mut ClassType,
+        infer_class_targs: bool,
+        hint: &Type,
+    ) -> (QuantifiedHandle, SmallSet<Var>, bool) {
+        let vs = if infer_class_targs {
+            self.solver()
+                .freshen_class_targs(cls.targs_mut(), self.uniques, self)
+        } else {
+            QuantifiedHandle::empty()
+        };
+        let (isolated_hint, isolated_vars) =
+            self.solver()
+                .isolate_hint_call_vars(hint, self.uniques, self);
+        let matched_hint =
+            self.is_subset_eq(&self.heap.mk_class_type(cls.clone()), &isolated_hint);
+        if infer_class_targs {
+            if !isolated_vars.is_empty() {
+                self.solver().detach_quantified_from_isolated_vars(
+                    cls.targs().iter_paired().filter_map(|(param, ty)| {
+                        if let Type::Var(v) = ty
+                            && vs.vars().contains(v)
+                        {
+                            Some((param, *v))
+                        } else {
+                            None
+                        }
+                    }),
+                    &isolated_vars,
+                );
+            }
+            self.solver().generalize_class_targs_for_constructor_hint(
+                cls.targs_mut(),
+                &isolated_vars,
+                self,
+            );
+        }
+        (vs, isolated_vars, matched_hint)
+    }
+
     fn construct_class_inner(
         &self,
         mut cls: ClassType,
@@ -1825,33 +1894,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Only a bare class name introduces slots for this call to infer. An explicit
         // argument can be the very same quantified type found in the class declaration.
         let infer_class_targs = constructor_kind == ConstructorKind::BareClassName;
-        let (vs, matched_hint) = if let Some(hint) = hint {
-            let vs = if infer_class_targs {
-                self.solver()
-                    .freshen_class_targs(cls.targs_mut(), self.uniques, self)
-            } else {
-                QuantifiedHandle::empty()
-            };
-
-            // Argument matching, not the hint, solves the enclosing call's type parameters.
-            let call_vars = hint
-                .collect_maybe_placeholder_vars()
-                .into_iter()
-                .filter(|v| self.solver().var_is_quantified(*v))
-                .collect::<Vec<_>>();
-            let snapshot = self.solver().snapshot_exact_vars(&call_vars);
-            let matched_hint = self.is_subset_eq(&self.heap.mk_class_type(cls.clone()), hint);
-            if infer_class_targs {
-                self.solver().generalize_class_targs_for_constructor_hint(
-                    cls.targs_mut(),
-                    &SmallSet::new(),
-                    self,
-                );
-            }
-            self.solver().restore_vars(snapshot);
-            (vs, matched_hint)
+        let (vs, isolated_hint_vars, matched_hint) = if let Some(hint) = hint {
+            self.match_constructor_hint(&mut cls, infer_class_targs, hint)
         } else {
-            (QuantifiedHandle::empty(), false)
+            (QuantifiedHandle::empty(), SmallSet::new(), false)
         };
         let hint = None; // discard hint
         let class_metadata = self.get_metadata_for_class(cls.class_object());
@@ -1903,6 +1949,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 } else {
                     ret
                 };
+                self.solver()
+                    .finish_isolated_hint_vars(isolated_hint_vars, self);
                 let specialization_errors = self
                     .finish_quantified(vs, self.solver().config.infer_with_first_use)
                     .err();
@@ -1917,6 +1965,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             if !self.is_compatible_constructor_return(&ret, cls.class_object()) {
                 // Got something other than an instance of the class under construction.
+                self.solver()
+                    .finish_isolated_hint_vars(isolated_hint_vars, self);
                 let specialization_errors = self
                     .finish_quantified(vs, self.solver().config.infer_with_first_use)
                     .err();
@@ -2020,6 +2070,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             .finish_class_targs(cls.targs_mut(), self.uniques, self);
                         ret.subst_mut(&cls.targs().inferred_args_substitution(signature_targs));
                     }
+                    self.solver()
+                        .finish_isolated_hint_vars(isolated_hint_vars, self);
                     let specialization_errors = self
                         .finish_quantified(vs, self.solver().config.infer_with_first_use)
                         .err();
@@ -2123,6 +2175,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self.solver()
                 .finish_class_targs(cls.targs_mut(), self.uniques, self);
         }
+        self.solver()
+            .finish_isolated_hint_vars(isolated_hint_vars, self);
         let specialization_errors = self
             .finish_quantified(vs, self.solver().config.infer_with_first_use)
             .err();
@@ -2223,20 +2277,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<&Type>,
     ) -> ConstructedInstance {
-        let (vs, matched_hint) = if let Some(hint) = hint {
-            let vs = self
-                .solver()
-                .freshen_class_targs(typed_dict.targs_mut(), self.uniques, self);
-            let matched_hint =
-                self.is_subset_eq(&self.heap.mk_class_type(typed_dict.clone()), hint);
-            self.solver().generalize_class_targs_for_constructor_hint(
-                typed_dict.targs_mut(),
-                &SmallSet::new(),
-                self,
-            );
-            (vs, matched_hint)
+        let (vs, isolated_hint_vars, matched_hint) = if let Some(hint) = hint {
+            self.match_constructor_hint(&mut typed_dict, true, hint)
         } else {
-            (QuantifiedHandle::empty(), false)
+            (QuantifiedHandle::empty(), SmallSet::new(), false)
         };
         let hint = None; // discard hint
         let init_method = self.get_typed_dict_dunder_init(&typed_dict);
@@ -2269,6 +2313,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         *typed_dict.targs_mut() = ctor_targs.args;
         self.solver()
             .finish_class_targs(typed_dict.targs_mut(), self.uniques, self);
+        self.solver()
+            .finish_isolated_hint_vars(isolated_hint_vars, self);
         let specialization_errors = self
             .finish_quantified(vs, self.solver().config.infer_with_first_use)
             .err();
