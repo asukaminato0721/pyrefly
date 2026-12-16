@@ -23,6 +23,7 @@ const ONE_TO_ONE_FIELD: Name = Name::new_static("OneToOneField");
 const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
 const CHOICES: Name = Name::new_static("choices");
 const ABSTRACT: Name = Name::new_static("abstract");
+const APP_LABEL: Name = Name::new_static("app_label");
 const DEFAULT_RELATED_NAME: Name = Name::new_static("default_related_name");
 
 /// Read explicit method-copy flags once, before class statements are consumed.
@@ -45,14 +46,15 @@ pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool
     flags
 }
 
-/// Value of `Meta.default_related_name` extracted from a class body.
+/// Value of a string-typed Django `Meta` option (`default_related_name` or `app_label`)
+/// extracted from a class body.
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
-pub(crate) enum DjangoDefaultRelatedName {
-    /// Explicitly unset (`None` or `""`), falling back to `<model>_set` / `<model>`.
+pub(crate) enum DjangoMetaString {
+    /// Explicitly unset (`None`, or `""` when empty string is treated as unset).
     None,
-    /// Explicitly set to a non-empty string literal.
+    /// Explicitly set to a string literal.
     Literal(String),
-    /// Non-literal expression or annotation; resolve from the `Meta` class member type.
+    /// Defined with a non-literal value; resolve from the `Meta` class member type.
     Dynamic,
 }
 
@@ -62,7 +64,9 @@ pub(crate) struct DjangoMetaOptions {
     /// Whether this class directly defines `abstract = True`.
     pub(crate) is_abstract: bool,
     /// The `default_related_name` option directly defined on this class, if any.
-    pub(crate) default_related_name: Option<DjangoDefaultRelatedName>,
+    pub(crate) default_related_name: Option<DjangoMetaString>,
+    /// The `app_label` option directly defined on this class, if any.
+    pub(crate) app_label: Option<DjangoMetaString>,
 }
 
 /// Django-specific field information detected during binding phase.
@@ -76,8 +80,32 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) relation_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
-    /// Django `Meta` options (`abstract`, `default_related_name`) defined directly on this class.
+    /// Django `Meta` options (`abstract`, `default_related_name`, `app_label`) defined directly on this class.
     pub(crate) meta_options: Option<Box<DjangoMetaOptions>>,
+}
+
+/// Extract a string-valued Django `Meta` option from a class field definition.
+/// Bare annotations (`DeclaredByAnnotation`) make no runtime assignment, so they return `None`
+/// and do not shadow inherited `Meta` options.
+fn extract_django_meta_string(
+    definition: &ClassFieldDefinition,
+    treat_empty_as_none: bool,
+) -> Option<DjangoMetaString> {
+    match definition {
+        ClassFieldDefinition::AssignedInBody { value, .. } => Some(match value.as_ref() {
+            ExprOrBinding::Expr(Expr::StringLiteral(lit)) => {
+                if treat_empty_as_none && lit.value.is_empty() {
+                    DjangoMetaString::None
+                } else {
+                    DjangoMetaString::Literal(lit.value.to_str().to_owned())
+                }
+            }
+            ExprOrBinding::Expr(Expr::NoneLiteral(_)) => DjangoMetaString::None,
+            _ => DjangoMetaString::Dynamic,
+        }),
+        ClassFieldDefinition::DefinedWithoutAssign { .. } => Some(DjangoMetaString::Dynamic),
+        _ => None,
+    }
 }
 
 impl<'a> BindingsBuilder<'a> {
@@ -94,6 +122,7 @@ impl<'a> BindingsBuilder<'a> {
         let mut fields_with_choices = Vec::new();
         let mut meta_is_abstract = false;
         let mut meta_default_related_name = None;
+        let mut meta_app_label = None;
         for (name, (definition, _range, _initialized)) in field_definitions.iter() {
             if *name == ABSTRACT
                 && let ClassFieldDefinition::AssignedInBody { value, .. } = definition
@@ -102,28 +131,10 @@ impl<'a> BindingsBuilder<'a> {
                 meta_is_abstract = bl.value;
             }
             if *name == DEFAULT_RELATED_NAME {
-                meta_default_related_name = match definition {
-                    ClassFieldDefinition::AssignedInBody { value, .. } => {
-                        Some(match value.as_ref() {
-                            ExprOrBinding::Expr(Expr::StringLiteral(lit)) => {
-                                if lit.value.is_empty() {
-                                    DjangoDefaultRelatedName::None
-                                } else {
-                                    DjangoDefaultRelatedName::Literal(lit.value.to_str().to_owned())
-                                }
-                            }
-                            ExprOrBinding::Expr(Expr::NoneLiteral(_)) => {
-                                DjangoDefaultRelatedName::None
-                            }
-                            _ => DjangoDefaultRelatedName::Dynamic,
-                        })
-                    }
-                    ClassFieldDefinition::DeclaredByAnnotation { .. }
-                    | ClassFieldDefinition::DefinedWithoutAssign { .. } => {
-                        Some(DjangoDefaultRelatedName::Dynamic)
-                    }
-                    _ => None,
-                };
+                meta_default_related_name = extract_django_meta_string(definition, true);
+            }
+            if *name == APP_LABEL {
+                meta_app_label = extract_django_meta_string(definition, false);
             }
             if let ClassFieldDefinition::AssignedInBody { value, .. } = definition
                 && let ExprOrBinding::Expr(e) = value.as_ref()
@@ -160,12 +171,15 @@ impl<'a> BindingsBuilder<'a> {
                 }
             }
         }
-        let meta_options = (meta_is_abstract || meta_default_related_name.is_some()).then(|| {
-            Box::new(DjangoMetaOptions {
-                is_abstract: meta_is_abstract,
-                default_related_name: meta_default_related_name,
-            })
-        });
+        let meta_options =
+            (meta_is_abstract || meta_default_related_name.is_some() || meta_app_label.is_some())
+                .then(|| {
+                    Box::new(DjangoMetaOptions {
+                        is_abstract: meta_is_abstract,
+                        default_related_name: meta_default_related_name,
+                        app_label: meta_app_label,
+                    })
+                });
         DjangoFieldInfo {
             primary_key_field,
             foreign_key_like_fields,

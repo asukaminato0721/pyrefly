@@ -1090,6 +1090,144 @@ author.parent_books  # E: `Author` has no attribute `parent_books`
 "#,
 );
 
+django_testcase!(
+    test_meta_default_related_name_abstract_model_skipped,
+    r#"
+from django.db import models
+
+class Author(models.Model):
+    pass
+
+class AbstractSource(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = True
+        default_related_name = "%(model_name)s_items"
+
+class AbstractDefault(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = True
+
+class Volume(AbstractSource):
+    pass
+
+author = Author()
+author.abstractsource_items  # E: `Author` has no attribute `abstractsource_items`
+author.abstractsource_set  # E: `Author` has no attribute `abstractsource_set`
+author.abstractdefault_set  # E: `Author` has no attribute `abstractdefault_set`
+"#,
+);
+
+django_testcase!(
+    test_meta_default_related_name_annotation_only_does_not_shadow,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import assert_type
+
+class Author(models.Model):
+    pass
+
+class BaseMeta:
+    default_related_name: str = "essays"
+
+class Essay(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta(BaseMeta):
+        default_related_name: str
+
+class Note(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name: str
+
+author = Author()
+assert_type(author.essays, RelatedManager[Essay])
+author.essay_set  # E: `Author` has no attribute `essay_set`
+assert_type(author.note_set, RelatedManager[Note])
+"#,
+);
+
+django_testcase!(
+    test_meta_app_label_standalone_module,
+    r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import assert_type
+
+class Author(models.Model):
+    pass
+
+class Article(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    coauthor = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_name="%(app_label)s_%(model_name)s_coauthored",
+    )
+
+    class Meta:
+        app_label = "Library"
+        default_related_name = "%(app_label)s_%(model_name)s_items"
+
+author = Author()
+assert_type(author.library_article_items, RelatedManager[Article])
+assert_type(author.library_article_coauthored, RelatedManager[Article])
+author.article_set  # E: `Author` has no attribute `article_set`
+"#,
+);
+
+testcase!(
+    test_meta_app_label_overrides_module_name,
+    django_env_with_module(
+        "catalog.models",
+        r#"
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+from typing import assert_type
+
+class Author(models.Model):
+    pass
+
+class Article(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "library"
+        default_related_name = "%(app_label)s_%(model_name)s_items"
+
+dynamic_app: str = "library"
+
+class DynamicAppArticle(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = dynamic_app
+        default_related_name = "%(app_label)s_%(model_name)s_items"
+
+class NoneAppArticle(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = None
+        default_related_name = "%(app_label)s_%(model_name)s_items"
+
+author = Author()
+assert_type(author.library_article_items, RelatedManager[Article])
+author.catalog_article_items  # E: `Author` has no attribute `catalog_article_items`
+author.catalog_dynamicapparticle_items  # E: `Author` has no attribute `catalog_dynamicapparticle_items`
+author.dynamicapparticle_set  # E: `Author` has no attribute `dynamicapparticle_set`
+assert_type(author.catalog_noneapparticle_items, RelatedManager[NoneAppArticle])
+"#,
+    ),
+    "",
+);
+
 #[test]
 fn test_meta_default_related_name_cross_module_and_incremental() {
     let mut env = django_env().with_django_model_modules(&["books"]);
@@ -1128,6 +1266,8 @@ from author import Author
 from books import Book
 
 assert_type(Author().books, RelatedManager[Book])
+assert_type(Author().works, RelatedManager[Book])
+assert_type(Author().book_set, RelatedManager[Book])
 "#,
     );
     let main = Handle::new(
@@ -1136,10 +1276,14 @@ assert_type(Author().books, RelatedManager[Book])
         env.sys_info(),
     );
     let state = State::new(env.config_finder(), ThreadCount::Inline);
-    for (iteration, default_name) in ["\"books\"", "\"works\"", "\"+\"", "None", "\"books\""]
-        .into_iter()
-        .enumerate()
-    {
+    let cases = [
+        ("\"books\"", Some("books")),
+        ("\"works\"", Some("works")),
+        ("\"+\"", None),
+        ("None", Some("book_set")),
+        ("\"books\"", Some("books")),
+    ];
+    for (iteration, (default_name, active_attr)) in cases.into_iter().enumerate() {
         let mut transaction = state.new_committable_transaction(Require::Exports, None);
         if iteration == 0 {
             transaction.as_mut().set_memory(env.get_memory());
@@ -1164,10 +1308,36 @@ class AbstractBase(models.Model):
             .as_ref()
             .get_errors([&main])
             .collect_display_errors();
+        let expected_missing: Vec<&str> = ["books", "works", "book_set"]
+            .into_iter()
+            .filter(|attr| Some(*attr) != active_attr)
+            .collect();
+        let mut actual_missing = Vec::new();
+        let mut assert_type_errors = 0;
+        for error in &errors {
+            match error.error_kind() {
+                ErrorKind::MissingAttribute => {
+                    for attr in ["books", "works", "book_set"] {
+                        if error.msg().contains(&format!("has no attribute `{attr}`")) {
+                            actual_missing.push(attr);
+                        }
+                    }
+                }
+                ErrorKind::AssertType => {
+                    assert!(error.msg().contains("assert_type(Unknown,"), "{error:?}");
+                    assert_type_errors += 1;
+                }
+                _ => panic!("unexpected diagnostic: {error:?}"),
+            }
+        }
         assert_eq!(
-            errors.len(),
-            if default_name == "\"books\"" { 0 } else { 2 },
-            "{errors:?}"
+            actual_missing, expected_missing,
+            "iteration {iteration} ({default_name}): {errors:?}"
+        );
+        assert_eq!(
+            assert_type_errors,
+            expected_missing.len(),
+            "iteration {iteration} ({default_name}): {errors:?}"
         );
         state.commit_transaction(transaction, None);
     }
