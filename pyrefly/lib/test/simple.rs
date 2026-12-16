@@ -2014,6 +2014,14 @@ if sys.platform == "w":  # E: Parse # E: Parse # E: Parse # E: Could not find na
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6000
+testcase!(
+    test_syntax_error_walrus_in_invalid_ann_assign_target,
+    r#"
+(>:(x:=  # E: Parse # E: Parse # E: Parse # E: Parse
+"#,
+);
+
 testcase!(
     test_syntax_error_empty_decorator_slice,
     r#"

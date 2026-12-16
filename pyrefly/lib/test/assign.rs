@@ -1185,6 +1185,23 @@ xs[2]: str = "test" # E: Subscripts should not be annotated # E: Cannot set item
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6000
+testcase!(
+    test_assign_annotated_subscript_with_walrus,
+    r#"
+from typing import assert_type
+
+xs: list[int] = [1]
+xs[0]: (x := int)  # E: Subscripts should not be annotated
+assert_type(x, type[int])
+
+def f() -> type[int]:
+    ys: list[int] = [1]
+    ys[0]: (y := int) = 2  # E: Subscripts should not be annotated
+    return y
+"#,
+);
+
 testcase!(
     test_assign_annotated_starred,
     r#"
