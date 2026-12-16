@@ -78,12 +78,6 @@ pub(crate) enum ExplicitSlots {
     Known(SlotsInfo),
 }
 
-#[derive(Clone, Copy, Debug, TypeEq, PartialEq, Eq)]
-pub(crate) enum DjangoRestFrameworkSerializerKind {
-    Serializer,
-    ModelSerializer,
-}
-
 impl ExplicitSlots {
     pub(crate) fn has_explicit_slots(&self) -> bool {
         !matches!(self, Self::Absent)
@@ -132,8 +126,7 @@ pub(crate) struct ClassMetadata {
     pydantic_model_kind: Option<PydanticModelKind>,
     is_attrs_class: bool,
     django_model_metadata: Option<DjangoModelMetadata>,
-    django_rest_framework_serializer_kind: Option<DjangoRestFrameworkSerializerKind>,
-    is_marshmallow_schema: bool,
+    is_django_rest_framework_serializer: bool,
     is_factory_boy_factory: bool,
     /// Whether this class is a metaclass (i.e., a subclass of `type`).
     is_metaclass: bool,
@@ -219,9 +212,8 @@ static RECURSIVE_CLASS_METADATA: ClassMetadata = ClassMetadata {
     pydantic_model_kind: None,
     is_attrs_class: false,
     django_model_metadata: None,
-    is_marshmallow_schema: false,
     is_factory_boy_factory: false,
-    django_rest_framework_serializer_kind: None,
+    is_django_rest_framework_serializer: false,
     is_metaclass: false,
     explicit_slots: ExplicitSlots::Absent,
 };
@@ -250,8 +242,7 @@ impl ClassMetadata {
         pydantic_model_kind: Option<PydanticModelKind>,
         is_attrs_class: bool,
         django_model_metadata: Option<DjangoModelMetadata>,
-        django_rest_framework_serializer_kind: Option<DjangoRestFrameworkSerializerKind>,
-        is_marshmallow_schema: bool,
+        is_django_rest_framework_serializer: bool,
         is_factory_boy_factory: bool,
         is_metaclass: bool,
         explicit_slots: ExplicitSlots,
@@ -279,8 +270,7 @@ impl ClassMetadata {
             pydantic_model_kind,
             is_attrs_class,
             django_model_metadata,
-            django_rest_framework_serializer_kind,
-            is_marshmallow_schema,
+            is_django_rest_framework_serializer,
             is_factory_boy_factory,
             is_metaclass,
             explicit_slots,
@@ -320,20 +310,11 @@ impl ClassMetadata {
     }
 
     pub(crate) fn is_django_rest_framework_serializer(&self) -> bool {
-        self.django_rest_framework_serializer_kind.is_some()
-    }
-
-    pub(crate) fn is_marshmallow_schema(&self) -> bool {
-        self.is_marshmallow_schema
+        self.is_django_rest_framework_serializer
     }
 
     pub(crate) fn is_factory_boy_factory(&self) -> bool {
         self.is_factory_boy_factory
-    }
-
-    pub(crate) fn is_django_rest_framework_model_serializer(&self) -> bool {
-        self.django_rest_framework_serializer_kind
-            == Some(DjangoRestFrameworkSerializerKind::ModelSerializer)
     }
 
     /// Whether this class is a metaclass (i.e., a subclass of `type`).

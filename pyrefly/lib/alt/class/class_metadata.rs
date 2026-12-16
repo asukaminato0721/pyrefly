@@ -53,7 +53,6 @@ use crate::alt::call::CallStyle;
 use crate::alt::callable::CallKeyword;
 use crate::alt::class::attrs::is_attrs_setters_frozen;
 use crate::alt::class::django::django_model_metadata;
-use crate::alt::class::django::django_rest_framework_serializer_kind;
 use crate::alt::class::django::is_django_choices_subclass;
 use crate::alt::solve::TypeFormContext;
 use crate::alt::types::abstract_class::AbstractClassMembers;
@@ -382,12 +381,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
 
         let django_model_metadata = django_model_metadata(&bases_with_metadata, django_field_info);
-        let django_rest_framework_serializer_kind =
-            django_rest_framework_serializer_kind(&bases_with_metadata);
-        let is_marshmallow_schema = inherits_known_class(
+        let is_django_rest_framework_serializer = inherits_known_class(
             &bases_with_metadata,
-            KnownClass::MarshmallowSchema,
-            ClassMetadata::is_marshmallow_schema,
+            KnownClass::RestFrameworkSerializer,
+            ClassMetadata::is_django_rest_framework_serializer,
         );
         let is_factory_boy_factory = inherits_known_class(
             &bases_with_metadata,
@@ -628,8 +625,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             pydantic_model_kind,
             is_attrs_class,
             django_model_metadata,
-            django_rest_framework_serializer_kind,
-            is_marshmallow_schema,
+            is_django_rest_framework_serializer,
             is_factory_boy_factory,
             is_metaclass,
             explicit_slots,
