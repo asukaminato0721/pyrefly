@@ -2741,3 +2741,180 @@ def f(cond: bool, a: Foo[int], b: Foo[str], c: dict[str, int]):
     c.__new__(list)  # E: is not assignable to upper bound `dict[Unknown, Unknown]`
 "#,
 );
+
+// TypeVar defaults of a constructor call used directly as an argument must still resolve
+// and flow into the outer call's unsolved type variables instead of being unified with them.
+testcase!(
+    test_constructor_argument_typevar_defaults_flow_to_outer_call,
+    r#"
+from typing import Any, Generic, Literal, Protocol, TypedDict, Unpack, assert_type, overload
+from typing_extensions import ParamSpec, TypeVar, TypeVarTuple
+
+T1 = TypeVar("T1", default=str)
+T2 = TypeVar("T2", default=int)
+
+class Field(Generic[T1, T2]):
+    def __init__(self, name: str | None = None) -> None: ...
+
+U1 = TypeVar("U1", default=Any)
+U2 = TypeVar("U2", default=Any)
+
+class Wrapper(Generic[U1, U2]):
+    def __init__(self, base: Field[U1, U2]) -> None: ...
+
+assert_type(Field(), Field[str, int])
+assert_type(Wrapper(Field()), Wrapper[str, int])
+f = Field()
+assert_type(Wrapper(f), Wrapper[str, int])
+
+# Concrete contextual hints still specialize the constructor.
+concrete: Field[bytes, float] = Field()
+assert_type(concrete, Field[bytes, float])
+
+# Generic outer functions, optional hints, mixed hints, and repeated outer vars.
+def wrap_fn(base: Field[U1, U2]) -> tuple[U1, U2]: ...
+assert_type(wrap_fn(Field()), tuple[str, int])
+
+class OptWrapper(Generic[U1, U2]):
+    def __init__(self, base: Field[U1, U2] | None = None) -> None: ...
+
+assert_type(OptWrapper(Field()), OptWrapper[str, int])
+
+class MixedWrapper(Generic[U1]):
+    def __init__(self, base: Field[U1, bytes]) -> None: ...
+
+assert_type(MixedWrapper(Field()), MixedWrapper[str])
+
+class SameVarWrapper(Generic[U1]):
+    def __init__(self, base: Field[U1, U1]) -> None: ...
+
+SameVarWrapper(Field())  # E: Argument `Field` is not assignable to parameter `base` with type `Field[str, str]`
+
+# Nested call vars in the outer parameter do not suppress inner defaults.
+TList = TypeVar("TList", default=list[str])
+
+class ListDefaultField(Generic[TList]):
+    def __init__(self) -> None: ...
+
+class UnwrapListWrapper(Generic[U1]):
+    def __init__(self, base: ListDefaultField[list[U1]]) -> None: ...
+
+assert_type(UnwrapListWrapper(ListDefaultField()), UnwrapListWrapper[str])
+
+class NestedWrapper(Generic[U1]):
+    def __init__(self, base: Field[list[U1], int]) -> None: ...
+
+NestedWrapper(Field())  # E: Argument `Field` is not assignable to parameter `base` with type `Field[list[@_]]`
+
+# Dependent defaults, overloaded `__new__`, TypedDicts, Protocols, ParamSpecs, and TypeVarTuples.
+A = TypeVar("A", default=str)
+B = TypeVar("B", default=list[A])
+
+class Pair(Generic[A, B]):
+    def __init__(self) -> None: ...
+
+class PairWrapper(Generic[U1, U2]):
+    def __init__(self, p: Pair[U1, U2]) -> None: ...
+
+assert_type(PairWrapper(Pair()), PairWrapper[str, list[str]])
+
+_ST = TypeVar("_ST", default=int | str)
+_GT = TypeVar("_GT", default=int)
+
+class BaseField(Generic[_ST, _GT]):
+    def __init__(self, *, null: bool = False) -> None: ...
+
+class IntegerField(BaseField[_ST, _GT]):
+    @overload
+    def __new__(cls, *, null: Literal[False] = False) -> "IntegerField[_ST, _GT]": ...
+    @overload
+    def __new__(cls, *, null: Literal[True]) -> "IntegerField[_ST | None, _GT | None]": ...
+    def __new__(cls, *, null: bool = False) -> "IntegerField[Any, Any]": ...
+
+class ArrayField(BaseField[list[U1], list[U2]]):
+    def __init__(self, base_field: BaseField[U1, U2]) -> None: ...
+
+assert_type(ArrayField(base_field=IntegerField()), ArrayField[int | str, int])
+assert_type(ArrayField(IntegerField(null=True)), ArrayField[int | str | None, int | None])
+
+class MyTD[T = str](TypedDict, total=False):
+    x: T
+
+class TDWrapper[U = Any]:
+    def __init__(self, td: MyTD[U]) -> None: ...
+
+assert_type(TDWrapper(MyTD()), TDWrapper[str])
+
+class SupportsGet[R](Protocol):
+    def get(self) -> R: ...
+
+class DefaultBox[T = str]:
+    def get(self) -> T: ...
+
+def extract[U = Any](x: SupportsGet[U]) -> U: ...
+assert_type(extract(DefaultBox()), str)
+
+P = ParamSpec("P", default=[int, str])
+Q = ParamSpec("Q", default=...)
+
+class PBox(Generic[P]):
+    def __init__(self) -> None: ...
+
+class PWrapper(Generic[Q]):
+    def __init__(self, box: PBox[Q]) -> None: ...
+
+assert_type(PWrapper(PBox()), PWrapper[[int, str]])
+
+Ts = TypeVarTuple("Ts", default=Unpack[tuple[int, str]])
+Us = TypeVarTuple("Us", default=Unpack[tuple[Any, ...]])
+
+class TBox(Generic[*Ts]):
+    def __init__(self) -> None: ...
+
+class TWrapper(Generic[*Us]):
+    def __init__(self, box: TBox[*Us]) -> None: ...
+
+assert_type(TWrapper(TBox()), TWrapper[int, str])
+    "#,
+);
+
+// Matching an inner constructor or generic function call against a parameter containing an
+// outer call's type variable must not prematurely finalize that outer variable, while still
+// preserving contextual typing from concrete parts or earlier arguments.
+testcase!(
+    test_inner_call_does_not_prematurely_finalize_outer_call_vars,
+    r#"
+from typing import Callable, Generic, TypeVar, assert_type
+
+class Box[T]:
+    def __init__(self) -> None: ...
+
+def make_box[T]() -> Box[T]: ...
+
+class Wrapper[U = int]:
+    def __init__(self, a: Box[U], b: U) -> None: ...
+
+assert_type(Wrapper(Box(), "hello"), Wrapper[str])
+assert_type(Wrapper(make_box(), "hello"), Wrapper[str])
+
+T_co = TypeVar("T_co", covariant=True)
+
+class CovBox(Generic[T_co]):
+    def __init__(self, x: T_co) -> None: ...
+
+def f_cov[U](a: CovBox[U], b: U) -> U: ...
+assert_type(f_cov(CovBox(1), "hello"), int | str)
+
+class ValBox[T]:
+    def __init__(self, x: T) -> None: ...
+
+def f_cb[U](b: ValBox[Callable[[int], U]]) -> U: ...
+assert_type(f_cb(ValBox(lambda x: x + 1)), int)
+
+class ListBox[T]:
+    def __init__(self, xs: list[T]) -> None: ...
+
+def f_earlier[U](x: U, y: ListBox[U]) -> ListBox[U]: ...
+assert_type(f_earlier(1, ListBox([])), ListBox[int])
+    "#,
+);

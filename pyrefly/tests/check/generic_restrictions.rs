@@ -1635,7 +1635,7 @@ def go() -> None:
 
     # Case 3: Only want (second) has restriction
     # unbounded returns unbounded T, but when passed to bounded_str, must satisfy str bound
-    bounded_str(unbounded(1, 2))  # E: While checking parameter `a`: `int` is not assignable to upper bound `str` of type variable `T`
+    bounded_str(unbounded(1, 2))  # E: While checking parameter `x`: `int` is not assignable to upper bound `str` of type variable `T`
 
     # Case 4a: Both have restrictions, compatible (int <: object, str <: object)
     # When bounded_str's T: str is unified with bounded_int's T: int in a context,
@@ -1669,7 +1669,7 @@ def bounded_str[T: str](x: T) -> T:
     return x
 
 def go() -> None:
-    bounded_str(unbounded(1, 2))  # E: While checking parameter `a`: `int` is not assignable to upper bound `str` of type variable `T`
+    bounded_str(unbounded(1, 2))  # E: While checking parameter `x`: `int` is not assignable to upper bound `str` of type variable `T`
     "#,
 );
 
