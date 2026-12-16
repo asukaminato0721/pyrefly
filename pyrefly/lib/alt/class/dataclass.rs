@@ -301,27 +301,48 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         }
         // `__hash__` synthesis: stdlib dataclass follows CPython's rules; attrs follows its
-        // `hash=`/`unsafe_hash=` arguments. https://docs.python.org/3/library/dataclasses.html#module-contents
+        // `hash=`/`unsafe_hash=` arguments; Pydantic models only synthesize `__hash__` when
+        // `frozen=True` and never set it to `None` on subclasses (non-frozen models inherit
+        // `BaseModel.__hash__` or a base's custom `__hash__`). Plain subclasses that only inherit
+        // dataclass metadata are not processed by the decorator at runtime, so they inherit
+        // `__hash__`. https://docs.python.org/3/library/dataclasses.html#module-contents
         enum HashAction {
             Synthesize,
             SetNone,
             Inherit,
         }
-        let hash_action = match &dataclass.kind {
-            DataclassKind::Attrs { hash, .. } => match hash {
-                Some(true) => HashAction::Synthesize,
-                Some(false) => HashAction::Inherit,
-                None if !dataclass.kws.eq => HashAction::Inherit,
-                None if dataclass.kws.frozen => HashAction::Synthesize,
-                None => HashAction::SetNone,
-            },
-            DataclassKind::Dataclass { .. } => {
-                if dataclass.kws.unsafe_hash || (dataclass.kws.eq && dataclass.kws.frozen) {
-                    HashAction::Synthesize
-                } else if dataclass.kws.eq {
-                    HashAction::SetNone
-                } else {
-                    HashAction::Inherit
+        let hash_action = if dataclass.is_inherited {
+            HashAction::Inherit
+        } else if matches!(
+            metadata.pydantic_model_kind(),
+            Some(
+                PydanticModelKind::BaseModel
+                    | PydanticModelKind::RootModel
+                    | PydanticModelKind::BaseSettings
+            )
+        ) {
+            if dataclass.kws.frozen {
+                HashAction::Synthesize
+            } else {
+                HashAction::Inherit
+            }
+        } else {
+            match &dataclass.kind {
+                DataclassKind::Attrs { hash, .. } => match hash {
+                    Some(true) => HashAction::Synthesize,
+                    Some(false) => HashAction::Inherit,
+                    None if !dataclass.kws.eq => HashAction::Inherit,
+                    None if dataclass.kws.frozen => HashAction::Synthesize,
+                    None => HashAction::SetNone,
+                },
+                DataclassKind::Dataclass { .. } => {
+                    if dataclass.kws.unsafe_hash || (dataclass.kws.eq && dataclass.kws.frozen) {
+                        HashAction::Synthesize
+                    } else if dataclass.kws.eq {
+                        HashAction::SetNone
+                    } else {
+                        HashAction::Inherit
+                    }
                 }
             }
         };
