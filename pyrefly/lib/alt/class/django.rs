@@ -101,6 +101,7 @@ pub(crate) fn django_model_metadata(
         }),
         foreign_key_like_fields: django_field_info.foreign_key_like_fields.clone(),
         fields_with_choices: django_field_info.fields_with_choices.clone(),
+        is_abstract: django_field_info.is_abstract,
     })
 }
 
@@ -1897,11 +1898,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// whether the model has a custom primary key field defined.
     fn get_pk_field_type(&self, model: &Class) -> Option<(Type, bool)> {
         let metadata = self.get_metadata_for_class(model);
+        let django_metadata = metadata.django_model_metadata()?;
 
-        if let Some(pk_field_name) = metadata
-            .django_model_metadata()
-            .and_then(|dm| dm.custom_primary_key_field.as_ref())
-        {
+        if let Some(pk_field_name) = django_metadata.custom_primary_key_field.as_ref() {
             let instance_type = self.heap.mk_class_type(self.as_class_type_unchecked(model));
             let pk_type = self.attr_infer_for_type(
                 &instance_type,
@@ -1929,6 +1928,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 pk_type
             };
             Some((pk_type, true))
+        } else if django_metadata.is_abstract {
+            // Abstract models without a custom primary key do not receive an
+            // automatic `id` field; subclasses may declare any primary key.
+            None
         } else {
             // No custom pk, use default AutoField type
             let auto_field_type =
@@ -2014,7 +2017,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
 
         // Get the pk type from the related model and make it nullable if needed
-        let (pk_type, _) = self.get_pk_field_type(related_cls.class_object())?;
+        let pk_type = match self.get_pk_field_type(related_cls.class_object()) {
+            Some((pk_type, _)) => pk_type,
+            None if self
+                .get_metadata_for_class(related_cls.class_object())
+                .django_model_metadata()
+                .is_some_and(|dm| dm.is_abstract) =>
+            {
+                self.heap.mk_any_implicit()
+            }
+            None => return None,
+        };
         if is_foreign_key_nullable {
             Some(self.union(pk_type, self.heap.mk_none()))
         } else {
