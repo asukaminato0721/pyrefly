@@ -233,8 +233,9 @@ In `pyproject.toml`, use `[tool.pyrefly]`. Entries in `django-model-modules` are
 </Since>
 
 Pyrefly matches relationship fields by name and does not recognize subclasses. String references
-such as `"accounts.User"` resolve against inferred/configured model modules by app label, falling
-back to the source module.
+resolve only to models defined or imported in the source module. Pyrefly does not use app labels
+to locate models. Custom `AppConfig.label` values require listing the explicit `AppConfig` class
+path in `INSTALLED_APPS`.
 
 ---
 

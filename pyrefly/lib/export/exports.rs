@@ -20,7 +20,6 @@ use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::function::Deprecation;
-use ruff_python_ast::ExceptHandler;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprCall;
@@ -122,8 +121,14 @@ pub(crate) enum DjangoInstalledAppsItem {
     Literal(Box<str>),
     /// Reference to `INSTALLED_APPS` imported from another module.
     Import(ModuleName),
-    /// Removal of a literal app entry, e.g. `INSTALLED_APPS.remove("...")`.
+    /// A `from <module> import *` statement that replaces the list so far if `<module>`
+    /// defines/exports `INSTALLED_APPS`, and otherwise leaves it unchanged.
+    StarImportOverride(ModuleName),
+    /// Removal of the first matching literal app entry, e.g. `INSTALLED_APPS.remove("...")`.
     Remove(Box<str>),
+    /// Scoped sub-evaluation so `Remove` or `StarImportOverride` inside an intermediate
+    /// list value cannot affect surrounding elements in an outer list.
+    Scope(Box<[DjangoInstalledAppsItem]>),
 }
 
 /// Result of checking whether an export is `Final`, including the defining module and name
@@ -994,36 +999,27 @@ impl Exports {
 }
 
 fn has_installed_apps_mutation(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|stmt| match stmt {
-        Stmt::Expr(expr_stmt) => matches!(
-            &*expr_stmt.value,
-            Expr::Call(ExprCall { func, .. })
+    stmts.iter().any(|stmt| {
+        matches!(
+            stmt,
+            Stmt::Expr(expr_stmt)
                 if matches!(
-                    &**func,
-                    Expr::Attribute(ExprAttribute { value, attr, .. })
-                        if matches!(&**value, Expr::Name(n) if n.id == DJANGO_INSTALLED_APPS)
-                            && matches!(attr.as_str(), "append" | "extend" | "insert" | "remove")
+                    &*expr_stmt.value,
+                    Expr::Call(ExprCall { func, .. })
+                        if matches!(
+                            &**func,
+                            Expr::Attribute(ExprAttribute { value, attr, .. })
+                                if matches!(&**value, Expr::Name(n) if n.id == DJANGO_INSTALLED_APPS)
+                                    && matches!(attr.as_str(), "append" | "extend" | "insert" | "remove")
+                        )
                 )
-        ),
-        Stmt::If(stmt_if) => {
-            Ast::if_branches(stmt_if).any(|(_, _, body)| has_installed_apps_mutation(body))
-        }
-        Stmt::Try(stmt_try) => {
-            has_installed_apps_mutation(&stmt_try.body)
-                || stmt_try.handlers.iter().any(|handler| {
-                    let ExceptHandler::ExceptHandler(h) = handler;
-                    has_installed_apps_mutation(&h.body)
-                })
-                || has_installed_apps_mutation(&stmt_try.orelse)
-                || has_installed_apps_mutation(&stmt_try.finalbody)
-        }
-        _ => false,
+        )
     })
 }
 
-/// Statically extract `INSTALLED_APPS` entries from a module's top-level statements
-/// (including simple local list/tuple helpers, `+` / `+=` / `*` unpacking, list mutations,
-/// and imports from base settings modules).
+/// Statically extract `INSTALLED_APPS` entries from a module's unconditional top-level
+/// statements (including simple local list/tuple helpers, `+` / `+=` / `*` unpacking,
+/// list mutations, and imports from base settings modules).
 fn collect_django_installed_apps(
     stmts: &[Stmt],
     module_name: ModuleName,
@@ -1032,29 +1028,33 @@ fn collect_django_installed_apps(
     fn eval_list(
         expr: &Expr,
         vars: &SmallMap<Name, Vec<DjangoInstalledAppsItem>>,
-        star_imports: &[ModuleName],
     ) -> Vec<DjangoInstalledAppsItem> {
         match expr {
-            Expr::List(list) => eval_elements(&list.elts, vars, star_imports),
-            Expr::Tuple(tuple) => eval_elements(&tuple.elts, vars, star_imports),
+            Expr::List(list) => eval_elements(&list.elts, vars),
+            Expr::Tuple(tuple) => eval_elements(&tuple.elts, vars),
             Expr::BinOp(binop) if binop.op == Operator::Add => {
-                let mut result = eval_list(&binop.left, vars, star_imports);
-                result.extend(eval_list(&binop.right, vars, star_imports));
+                let mut result = eval_list(&binop.left, vars);
+                result.extend(eval_list(&binop.right, vars));
                 result
             }
-            Expr::Name(name) => {
-                if let Some(items) = vars.get(&name.id) {
-                    items.clone()
-                } else if name.id == DJANGO_INSTALLED_APPS {
-                    star_imports
-                        .iter()
-                        .copied()
-                        .map(DjangoInstalledAppsItem::Import)
-                        .collect()
-                } else {
-                    Vec::new()
+            Expr::Name(name) => match vars.get(&name.id) {
+                Some(items) => {
+                    if items.iter().any(|item| {
+                        matches!(
+                            item,
+                            DjangoInstalledAppsItem::Remove(_)
+                                | DjangoInstalledAppsItem::StarImportOverride(_)
+                        )
+                    }) {
+                        vec![DjangoInstalledAppsItem::Scope(
+                            items.clone().into_boxed_slice(),
+                        )]
+                    } else {
+                        items.clone()
+                    }
                 }
-            }
+                None => Vec::new(),
+            },
             Expr::Call(call)
                 if call.arguments.args.len() == 1
                     && call.arguments.keywords.is_empty()
@@ -1063,7 +1063,7 @@ fn collect_django_installed_apps(
                         Expr::Name(n) if matches!(n.id.as_str(), "list" | "tuple")
                     ) =>
             {
-                eval_list(&call.arguments.args[0], vars, star_imports)
+                eval_list(&call.arguments.args[0], vars)
             }
             _ => Vec::new(),
         }
@@ -1072,7 +1072,6 @@ fn collect_django_installed_apps(
     fn eval_elements(
         elts: &[Expr],
         vars: &SmallMap<Name, Vec<DjangoInstalledAppsItem>>,
-        star_imports: &[ModuleName],
     ) -> Vec<DjangoInstalledAppsItem> {
         let mut result = Vec::new();
         for elt in elts {
@@ -1081,7 +1080,7 @@ fn collect_django_installed_apps(
                     result.push(DjangoInstalledAppsItem::Literal(s.value.to_str().into()));
                 }
                 Expr::Starred(starred) => {
-                    result.extend(eval_list(&starred.value, vars, star_imports));
+                    result.extend(eval_list(&starred.value, vars));
                 }
                 _ => {}
             }
@@ -1089,182 +1088,114 @@ fn collect_django_installed_apps(
         result
     }
 
-    fn seed_from_star_imports(
-        name: &Name,
-        vars: &mut SmallMap<Name, Vec<DjangoInstalledAppsItem>>,
-        star_imports: &[ModuleName],
-    ) {
-        if *name == DJANGO_INSTALLED_APPS && !vars.contains_key(name) && !star_imports.is_empty() {
-            vars.insert(
-                name.clone(),
-                star_imports
-                    .iter()
-                    .copied()
-                    .map(DjangoInstalledAppsItem::Import)
-                    .collect(),
-            );
-        }
-    }
-
-    fn walk(
-        stmts: &[Stmt],
-        module_name: ModuleName,
-        is_init: bool,
-        in_branch: bool,
-        vars: &mut SmallMap<Name, Vec<DjangoInstalledAppsItem>>,
-        star_imports: &mut Vec<ModuleName>,
-    ) {
-        for stmt in stmts {
-            match stmt {
-                Stmt::ImportFrom(imp) => {
-                    let Some(from_mod) = module_name.new_maybe_relative(
-                        is_init,
-                        imp.level,
-                        imp.module.as_ref().map(|x| &x.id),
-                    ) else {
-                        continue;
-                    };
-                    for alias in &imp.names {
-                        if &alias.name == "*" {
-                            if !star_imports.contains(&from_mod) {
-                                star_imports.push(from_mod);
-                            }
-                        } else if alias.name.id == DJANGO_INSTALLED_APPS {
-                            let local = alias
-                                .asname
-                                .as_ref()
-                                .map_or_else(|| alias.name.id.clone(), |x| x.id.clone());
-                            vars.insert(local, vec![DjangoInstalledAppsItem::Import(from_mod)]);
-                        }
+    let mut vars: SmallMap<Name, Vec<DjangoInstalledAppsItem>> = SmallMap::new();
+    for stmt in stmts {
+        match stmt {
+            Stmt::ImportFrom(imp) => {
+                let Some(from_mod) = module_name.new_maybe_relative(
+                    is_init,
+                    imp.level,
+                    imp.module.as_ref().map(|x| &x.id),
+                ) else {
+                    continue;
+                };
+                for alias in &imp.names {
+                    if &alias.name == "*" {
+                        vars.entry(DJANGO_INSTALLED_APPS)
+                            .or_default()
+                            .push(DjangoInstalledAppsItem::StarImportOverride(from_mod));
+                    } else if alias.name.id == DJANGO_INSTALLED_APPS {
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .map_or_else(|| alias.name.id.clone(), |x| x.id.clone());
+                        vars.insert(local, vec![DjangoInstalledAppsItem::Import(from_mod)]);
                     }
                 }
-                Stmt::Assign(assign) => {
-                    let rhs = eval_list(&assign.value, vars, star_imports);
-                    for target in &assign.targets {
-                        if let Expr::Name(n) = target {
-                            if in_branch {
-                                if !rhs.is_empty() {
-                                    vars.entry(n.id.clone()).or_default().extend(rhs.clone());
-                                }
-                            } else if !rhs.is_empty() || n.id == DJANGO_INSTALLED_APPS {
-                                vars.insert(n.id.clone(), rhs.clone());
-                            }
-                        }
-                    }
-                }
-                Stmt::AnnAssign(ann) => {
-                    if let Some(value) = &ann.value
-                        && let Expr::Name(n) = &*ann.target
-                    {
-                        let rhs = eval_list(value, vars, star_imports);
-                        if in_branch {
-                            if !rhs.is_empty() {
-                                vars.entry(n.id.clone()).or_default().extend(rhs);
-                            }
-                        } else if !rhs.is_empty() || n.id == DJANGO_INSTALLED_APPS {
-                            vars.insert(n.id.clone(), rhs);
-                        }
-                    }
-                }
-                Stmt::AugAssign(aug) if aug.op == Operator::Add => {
-                    if let Expr::Name(n) = &*aug.target {
-                        let rhs = eval_list(&aug.value, vars, star_imports);
-                        seed_from_star_imports(&n.id, vars, star_imports);
-                        vars.entry(n.id.clone()).or_default().extend(rhs);
-                    }
-                }
-                Stmt::Expr(expr_stmt) => {
-                    if let Expr::Call(ExprCall {
-                        func, arguments, ..
-                    }) = &*expr_stmt.value
-                        && arguments.keywords.is_empty()
-                        && let Expr::Attribute(ExprAttribute { value, attr, .. }) = &**func
-                        && let Expr::Name(n) = &**value
-                    {
-                        match attr.as_str() {
-                            "append" if arguments.args.len() == 1 => {
-                                if let Expr::StringLiteral(s) = &arguments.args[0] {
-                                    seed_from_star_imports(&n.id, vars, star_imports);
-                                    vars.entry(n.id.clone()).or_default().push(
-                                        DjangoInstalledAppsItem::Literal(s.value.to_str().into()),
-                                    );
-                                }
-                            }
-                            "insert" if arguments.args.len() == 2 => {
-                                if let Expr::StringLiteral(s) = &arguments.args[1] {
-                                    seed_from_star_imports(&n.id, vars, star_imports);
-                                    vars.entry(n.id.clone()).or_default().push(
-                                        DjangoInstalledAppsItem::Literal(s.value.to_str().into()),
-                                    );
-                                }
-                            }
-                            "extend" if arguments.args.len() == 1 => {
-                                let rhs = eval_list(&arguments.args[0], vars, star_imports);
-                                seed_from_star_imports(&n.id, vars, star_imports);
-                                vars.entry(n.id.clone()).or_default().extend(rhs);
-                            }
-                            "remove" if !in_branch && arguments.args.len() == 1 => {
-                                if let Expr::StringLiteral(s) = &arguments.args[0] {
-                                    seed_from_star_imports(&n.id, vars, star_imports);
-                                    vars.entry(n.id.clone()).or_default().push(
-                                        DjangoInstalledAppsItem::Remove(s.value.to_str().into()),
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Stmt::If(stmt_if) => {
-                    for (_, _, body) in Ast::if_branches(stmt_if) {
-                        walk(body, module_name, is_init, true, vars, star_imports);
-                    }
-                }
-                Stmt::Try(stmt_try) => {
-                    walk(
-                        &stmt_try.body,
-                        module_name,
-                        is_init,
-                        true,
-                        vars,
-                        star_imports,
-                    );
-                    for handler in &stmt_try.handlers {
-                        let ExceptHandler::ExceptHandler(h) = handler;
-                        walk(&h.body, module_name, is_init, true, vars, star_imports);
-                    }
-                    walk(
-                        &stmt_try.orelse,
-                        module_name,
-                        is_init,
-                        true,
-                        vars,
-                        star_imports,
-                    );
-                    walk(
-                        &stmt_try.finalbody,
-                        module_name,
-                        is_init,
-                        true,
-                        vars,
-                        star_imports,
-                    );
-                }
-                _ => {}
             }
+            Stmt::Assign(assign) => {
+                let rhs = eval_list(&assign.value, &vars);
+                for target in &assign.targets {
+                    if let Expr::Name(n) = target
+                        && (!rhs.is_empty() || n.id == DJANGO_INSTALLED_APPS)
+                    {
+                        vars.insert(n.id.clone(), rhs.clone());
+                    }
+                }
+            }
+            Stmt::AnnAssign(ann) => {
+                if let Some(value) = &ann.value
+                    && let Expr::Name(n) = &*ann.target
+                {
+                    let rhs = eval_list(value, &vars);
+                    if !rhs.is_empty() || n.id == DJANGO_INSTALLED_APPS {
+                        vars.insert(n.id.clone(), rhs);
+                    }
+                }
+            }
+            Stmt::AugAssign(aug) if aug.op == Operator::Add => {
+                if let Expr::Name(n) = &*aug.target {
+                    let rhs = eval_list(&aug.value, &vars);
+                    vars.entry(n.id.clone()).or_default().extend(rhs);
+                }
+            }
+            Stmt::Expr(expr_stmt) => {
+                if let Expr::Call(ExprCall {
+                    func, arguments, ..
+                }) = &*expr_stmt.value
+                    && arguments.keywords.is_empty()
+                    && let Expr::Attribute(ExprAttribute { value, attr, .. }) = &**func
+                    && let Expr::Name(n) = &**value
+                {
+                    match attr.as_str() {
+                        "append" if arguments.args.len() == 1 => {
+                            if let Expr::StringLiteral(s) = &arguments.args[0] {
+                                vars.entry(n.id.clone()).or_default().push(
+                                    DjangoInstalledAppsItem::Literal(s.value.to_str().into()),
+                                );
+                            }
+                        }
+                        "insert" if arguments.args.len() == 2 => {
+                            if let Expr::StringLiteral(s) = &arguments.args[1] {
+                                vars.entry(n.id.clone()).or_default().push(
+                                    DjangoInstalledAppsItem::Literal(s.value.to_str().into()),
+                                );
+                            }
+                        }
+                        "extend" if arguments.args.len() == 1 => {
+                            let rhs = eval_list(&arguments.args[0], &vars);
+                            vars.entry(n.id.clone()).or_default().extend(rhs);
+                        }
+                        "remove" if arguments.args.len() == 1 => {
+                            if let Expr::StringLiteral(s) = &arguments.args[0] {
+                                let target = s.value.to_str();
+                                let entry = vars.entry(n.id.clone()).or_default();
+                                if entry
+                                    .iter()
+                                    .all(|item| matches!(item, DjangoInstalledAppsItem::Literal(_)))
+                                {
+                                    if let Some(pos) = entry.iter().position(|item| {
+                                        matches!(
+                                            item,
+                                            DjangoInstalledAppsItem::Literal(existing)
+                                                if existing.as_ref() == target
+                                        )
+                                    }) {
+                                        entry.remove(pos);
+                                    }
+                                } else {
+                                    entry.push(DjangoInstalledAppsItem::Remove(target.into()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    let mut vars = SmallMap::new();
-    let mut star_imports = Vec::new();
-    walk(
-        stmts,
-        module_name,
-        is_init,
-        false,
-        &mut vars,
-        &mut star_imports,
-    );
     vars.shift_remove(&DJANGO_INSTALLED_APPS)
         .map(Vec::into_boxed_slice)
 }

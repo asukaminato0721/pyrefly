@@ -1100,14 +1100,16 @@ at the cost of some language server features that rely on a full project index.
 Specifies the Django settings module. Pyrefly reads its `AUTH_USER_MODEL` to type
 `HttpRequest.user` and `get_user_model()`, and infers model modules from its static
 `INSTALLED_APPS` entries (including `AppConfig` paths and `models/` packages) for
-cross-module reverse relationships and `"app_label.Model"` references.
+cross-module reverse relationships.
 
 ```toml
 django-settings-module = "myproject.settings"
 ```
 
 `AUTH_USER_MODEL = "accounts.User"` resolves to `accounts.models.User` or to any matching app
-from `INSTALLED_APPS` or `django-model-modules`. Dynamically computed settings are not supported.
+from `INSTALLED_APPS` or `django-model-modules`. Custom `AppConfig.label` values require listing
+the explicit `AppConfig` class path in `INSTALLED_APPS` (auto-selected `AppConfig` classes are not
+discovered). Dynamically computed settings are not supported.
 
 - Type: module name
 - Default: unset
@@ -1121,8 +1123,7 @@ from `INSTALLED_APPS` or `django-model-modules`. Dynamically computed settings a
 
 Lists additional modules that declare Django models. Pyrefly merges these with any modules
 inferred from `INSTALLED_APPS` in `django-settings-module` to discover cross-module reverse
-relationships and resolve `"app_label.Model"` references. Relationships between models in the
-same module are discovered automatically.
+relationships. Relationships between models in the same module are discovered automatically.
 
 ```toml
 django-model-modules = [

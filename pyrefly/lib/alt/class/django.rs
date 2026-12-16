@@ -240,9 +240,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         cls: &Class,
         bases_with_metadata: &[(Class, &ClassMetadata)],
     ) -> Option<Box<DjangoAppConfigMetadata>> {
-        if !inherits_known_class(bases_with_metadata, KnownClass::DjangoAppConfig, |metadata| {
-            metadata.django_app_config_metadata().is_some()
-        }) {
+        if !inherits_known_class(
+            bases_with_metadata,
+            KnownClass::DjangoAppConfig,
+            |metadata| metadata.django_app_config_metadata().is_some(),
+        ) {
             return None;
         }
         let inherited = bases_with_metadata
@@ -1894,24 +1896,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some(self.class_def_to_instance_type(&model_type))
             }
             Expr::StringLiteral(ExprStringLiteral { value, .. }) => {
-                let target = value.to_str();
-                if target == "self" {
-                    return Some(self.instantiate(class));
-                }
-                let model_name = if let Some((app_label, model_name)) = target.rsplit_once('.') {
-                    if is_python_identifier(app_label)
-                        && is_python_identifier(model_name)
-                        && let Some(model) =
-                            self.django_model_for_label(app_label, model_name, None)
-                    {
-                        return Some(self.instantiate(&model));
-                    }
-                    model_name
+                if value.to_str() == "self" {
+                    Some(self.instantiate(class))
                 } else {
-                    target
-                };
-                self.try_get_from_export(class.module_name(), Name::new(model_name))
-                    .map(|model_type| self.class_def_to_instance_type(model_type))
+                    // Django string references may include an app label, but the imported model is
+                    // still looked up by its class name in the current module.
+                    let target = value.to_str();
+                    let class_name = Name::new(
+                        target
+                            .rsplit_once('.')
+                            .map_or(target, |(_, model_name)| model_name),
+                    );
+                    let module_name = class.module_name();
+
+                    self.try_get_from_export(module_name, class_name)
+                        .map(|model_type| self.class_def_to_instance_type(model_type))
+                }
             }
             // we may have to extend this function to handle different kinds of fields in the future
             _ => None,
