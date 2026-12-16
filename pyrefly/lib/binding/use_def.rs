@@ -941,4 +941,12 @@ impl LookupExport for NoModules {
             ends_at_definition: false,
         }
     }
+
+    fn django_installed_apps(&self, _module: ModuleName) -> Vec<Box<str>> {
+        Vec::new()
+    }
+
+    fn django_package_submodules(&self, _module: ModuleName) -> Vec<ModuleName> {
+        Vec::new()
+    }
 }

@@ -249,9 +249,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         cls: &Class,
         bases_with_metadata: &[(Class, &ClassMetadata)],
     ) -> Option<Box<DjangoAppConfigMetadata>> {
-        if !inherits_known_class(bases_with_metadata, KnownClass::DjangoAppConfig, |metadata| {
-            metadata.django_app_config_metadata().is_some()
-        }) {
+        if !inherits_known_class(
+            bases_with_metadata,
+            KnownClass::DjangoAppConfig,
+            |metadata| metadata.django_app_config_metadata().is_some(),
+        ) {
             return None;
         }
         let inherited = bases_with_metadata

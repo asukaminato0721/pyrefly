@@ -4503,14 +4503,53 @@ impl<'a> LookupExport for TransactionHandle<'a> {
             Redirect(ModuleName),
             None,
         }
-        fn collect(
+        fn eval_items(
+            handle: &TransactionHandle<'_>,
+            items: &[DjangoInstalledAppsItem],
+            active: &mut SmallSet<ModuleName>,
+        ) -> Option<Vec<Box<str>>> {
+            let mut defined = !(!items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| matches!(item, DjangoInstalledAppsItem::StarImportOverride(_))));
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    DjangoInstalledAppsItem::Literal(app) => {
+                        out.push(app.clone());
+                    }
+                    DjangoInstalledAppsItem::Import(other) => {
+                        if let Some(imported) = collect_opt(handle, *other, active) {
+                            out.extend(imported);
+                        }
+                    }
+                    DjangoInstalledAppsItem::StarImportOverride(other) => {
+                        if let Some(imported) = collect_opt(handle, *other, active) {
+                            out = imported;
+                            defined = true;
+                        }
+                    }
+                    DjangoInstalledAppsItem::Remove(app) => {
+                        if let Some(pos) = out.iter().position(|existing| existing == app) {
+                            out.remove(pos);
+                        }
+                    }
+                    DjangoInstalledAppsItem::Scope(sub_items) => {
+                        if let Some(sub_out) = eval_items(handle, sub_items, active) {
+                            out.extend(sub_out);
+                        }
+                    }
+                }
+            }
+            defined.then_some(out)
+        }
+        fn collect_opt(
             handle: &TransactionHandle<'_>,
             module: ModuleName,
-            seen: &mut SmallSet<ModuleName>,
-            out: &mut Vec<Box<str>>,
-        ) {
-            if !seen.insert(module) {
-                return;
+            active: &mut SmallSet<ModuleName>,
+        ) -> Option<Vec<Box<str>>> {
+            if !active.insert(module) {
+                return None;
             }
             let step = handle
                 .with_exports(
@@ -4530,30 +4569,16 @@ impl<'a> LookupExport for TransactionHandle<'a> {
                     ModuleDep::DjangoInstalledApps,
                 )
                 .unwrap_or(InstalledAppsStep::None);
-            match step {
-                InstalledAppsStep::Items(items) => {
-                    for item in items {
-                        match item {
-                            DjangoInstalledAppsItem::Literal(app) => out.push(app),
-                            DjangoInstalledAppsItem::Import(other) => {
-                                collect(handle, other, seen, out);
-                            }
-                            DjangoInstalledAppsItem::Remove(app) => {
-                                out.retain(|existing| existing != &app);
-                            }
-                        }
-                    }
-                }
-                InstalledAppsStep::Redirect(other) => {
-                    collect(handle, other, seen, out);
-                }
-                InstalledAppsStep::None => {}
-            }
+            let result = match step {
+                InstalledAppsStep::Items(items) => eval_items(handle, &items, active),
+                InstalledAppsStep::Redirect(other) => collect_opt(handle, other, active),
+                InstalledAppsStep::None => None,
+            };
+            active.shift_remove(&module);
+            result
         }
-        let mut seen = SmallSet::new();
-        let mut out = Vec::new();
-        collect(self, module, &mut seen, &mut out);
-        out
+        let mut active = SmallSet::new();
+        collect_opt(self, module, &mut active).unwrap_or_default()
     }
 
     fn django_package_submodules(&self, module: ModuleName) -> Vec<ModuleName> {

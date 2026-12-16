@@ -1430,10 +1430,11 @@ class BooksConfig(AppConfig):
         "project.books.models",
         r#"
 from django.db import models
+from project.authors.models import Author
 
 class Book(models.Model):
     author = models.ForeignKey(
-        "authors.Author",
+        Author,
         on_delete=models.CASCADE,
         related_name="%(app_label)s_%(class)s_set",
     )
@@ -1750,3 +1751,135 @@ Author().magazine_set
         state.commit_transaction(transaction, None);
     }
 }
+
+fn installed_apps_with_books_and_magazines(settings: &str) -> TestEnv {
+    let mut env = django_env().with_django_settings_module("settings");
+    env.add("settings", settings);
+    env.add("authors", "");
+    env.add(
+        "authors.models",
+        "from django.db import models\nclass Author(models.Model): pass\n",
+    );
+    env.add("books", "");
+    env.add(
+        "books.models",
+        "from django.db import models\nfrom authors.models import Author\nclass Book(models.Model):\n    author = models.ForeignKey(Author, on_delete=models.CASCADE)\n",
+    );
+    env.add("magazines", "");
+    env.add(
+        "magazines.models",
+        "from django.db import models\nfrom authors.models import Author\nclass Magazine(models.Model):\n    author = models.ForeignKey(Author, on_delete=models.CASCADE)\n",
+    );
+    env
+}
+
+testcase!(
+    test_installed_apps_ignores_conditional_branches,
+    installed_apps_with_books_and_magazines(
+        r#"
+INSTALLED_APPS = ["authors", "books"]
+if False:
+    INSTALLED_APPS.append("magazines")  # E: This code is unreachable
+"#,
+    ),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Author
+from books.models import Book
+
+assert_type(Author().book_set, RelatedManager[Book])
+Author().magazine_set  # E: `Author` has no attribute `magazine_set`
+"#,
+);
+
+fn installed_apps_scoped_remove_env() -> TestEnv {
+    let mut env = installed_apps_with_books_and_magazines(
+        r#"
+from base_settings import INSTALLED_APPS as BASE_APPS
+
+LOCAL_BASE = ["authors", "magazines"]
+LOCAL_BASE.remove("magazines")
+INSTALLED_APPS = ["books", "magazines", *BASE_APPS, *LOCAL_BASE]
+"#,
+    );
+    env.add("common_settings", "INSTALLED_APPS = ['authors', 'books']\n");
+    env.add(
+        "base_settings",
+        r#"
+from common_settings import INSTALLED_APPS
+
+INSTALLED_APPS.remove("books")
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_installed_apps_remove_scoped_to_imported_list,
+    installed_apps_scoped_remove_env(),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Author
+from books.models import Book
+from magazines.models import Magazine
+
+assert_type(Author().book_set, RelatedManager[Book])
+assert_type(Author().magazine_set, RelatedManager[Magazine])
+"#,
+);
+
+fn installed_apps_star_import_override_env() -> TestEnv {
+    let mut env = installed_apps_with_books_and_magazines(
+        r#"
+INSTALLED_APPS = ["authors", "magazines"]
+from base_settings import *
+from helpers import *
+"#,
+    );
+    env.add("base_settings", "INSTALLED_APPS = ['authors', 'books']\n");
+    env.add("helpers", "DEBUG = True\n");
+    env
+}
+
+testcase!(
+    test_installed_apps_star_import_replaces_earlier_assignment,
+    installed_apps_star_import_override_env(),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Author
+from books.models import Book
+
+assert_type(Author().book_set, RelatedManager[Book])
+Author().magazine_set  # E: `Author` has no attribute `magazine_set`
+"#,
+);
+
+fn installed_apps_star_import_unpacked_after_literal_env() -> TestEnv {
+    let mut env = installed_apps_with_books_and_magazines(
+        r#"
+from base_settings import *
+
+INSTALLED_APPS = ["magazines", *INSTALLED_APPS]
+"#,
+    );
+    env.add("base_settings", "INSTALLED_APPS = ['authors', 'books']\n");
+    env
+}
+
+testcase!(
+    test_installed_apps_star_import_unpacked_after_literal,
+    installed_apps_star_import_unpacked_after_literal_env(),
+    r#"
+from typing import assert_type
+from django.db.models.fields.related_descriptors import RelatedManager
+from authors.models import Author
+from books.models import Book
+from magazines.models import Magazine
+
+assert_type(Author().book_set, RelatedManager[Book])
+assert_type(Author().magazine_set, RelatedManager[Magazine])
+"#,
+);
