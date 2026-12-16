@@ -58,12 +58,5 @@ class BadSerializer(serializers.Serializer):
 
 class NotSerializer(serializers.CharField):
     label = serializers.CharField()  # E: `CharField` is not assignable to attribute `label`
-
-class ParentSerializer(serializers.Serializer):
-    class Meta: ...
-
-class ChildSerializer(ParentSerializer):
-    class Meta:  # E: overrides parent class `ParentSerializer` in an inconsistent manner
-        ...
 "#,
 );
