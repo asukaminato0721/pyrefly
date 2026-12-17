@@ -3714,13 +3714,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         res: &mut Vec<AttrInfo>,
     ) {
         self.completions_class(cls.class_object(), expected_attribute_name, res);
-        if let Some(queryset) = self.django_forwarded_queryset(cls) {
+        for forwarded_cls in self.django_forwarded_classes(cls) {
             let mut forwarded = Vec::new();
-            self.completions_class(
-                queryset.class_object(),
-                expected_attribute_name,
-                &mut forwarded,
-            );
+            self.completions_class(&forwarded_cls, expected_attribute_name, &mut forwarded);
             for info in forwarded {
                 if !res.iter().any(|existing| existing.name == info.name)
                     && self.get_instance_attribute(cls, &info.name).is_some()
