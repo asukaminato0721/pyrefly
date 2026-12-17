@@ -5410,6 +5410,109 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    /// Look up the value type for `key_ty` in a mapping pattern when `subject` is a `TypedDict`
+    /// (declared or anonymous, including behind a restricted `TypeVar`). Returns `None` if
+    /// `subject` is not a `TypedDict` or if `key_ty` contains a non-string key, letting the
+    /// caller fall back to `__getitem__`.
+    fn typed_dict_pattern_match_value_type(&self, subject: &Type, key_ty: &Type) -> Option<Type> {
+        let mut results = Vec::new();
+        let mut all_valid = true;
+        self.map_over_union(subject, |member| match member {
+            Type::ClassType(typed_dict) if self.is_typed_dict_class(typed_dict.class_object()) => {
+                let str_ty = self.heap.mk_class_type(self.stdlib.str().clone());
+                self.map_over_union(key_ty, |key| {
+                    if let Some(field_name) = self.literal_typed_dict_key_name(key) {
+                        if let Some(field) = self.typed_dict_field(typed_dict, &field_name) {
+                            results.push(field.ty);
+                        } else {
+                            results.push(
+                                self.typed_dict_extra_items(typed_dict)
+                                    .extra_item(self.stdlib)
+                                    .ty,
+                            );
+                        }
+                    } else if self.is_subset_eq(key, &str_ty) {
+                        results.push(self.get_typed_dict_value_type(typed_dict));
+                    } else {
+                        all_valid = false;
+                    }
+                });
+            }
+            Type::AnonymousTypedDict(typed_dict) => {
+                let str_ty = self.heap.mk_class_type(self.stdlib.str().clone());
+                self.map_over_union(key_ty, |key| {
+                    if let Some(field_name) = self.literal_typed_dict_key_name(key)
+                        && let Some(field) = typed_dict.field(&field_name)
+                    {
+                        results.push(field.ty.clone());
+                    } else if self.is_subset_eq(key, &str_ty) {
+                        results.push(typed_dict.compute_value_type(self.heap, self));
+                    } else {
+                        all_valid = false;
+                    }
+                });
+            }
+            Type::Quantified(q) if q.is_type_var() => match q.restriction(self) {
+                Restriction::Bound(bound) => {
+                    if let Some(ty) = self.typed_dict_pattern_match_value_type(bound, key_ty) {
+                        results.push(ty);
+                    } else {
+                        all_valid = false;
+                    }
+                }
+                Restriction::Constraints(constraints) => {
+                    for constraint in constraints {
+                        if let Some(ty) =
+                            self.typed_dict_pattern_match_value_type(constraint, key_ty)
+                        {
+                            results.push(ty);
+                        } else {
+                            all_valid = false;
+                        }
+                    }
+                }
+                Restriction::Unrestricted | Restriction::ShapeExtension(_) => {
+                    all_valid = false;
+                }
+            },
+            _ => {
+                all_valid = false;
+            }
+        });
+        all_valid.then(|| self.unions(results))
+    }
+
+    /// Handle `Binding::PatternMatchMapping` - extract the value type for a key in a mapping pattern.
+    /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
+    #[inline(never)]
+    fn binding_to_type_pattern_match_mapping(
+        &self,
+        mapping_key: &Expr,
+        binding_key: Idx<Key>,
+        errors: &ErrorCollector,
+    ) -> Type {
+        // TODO: check that value is a mapping
+        // TODO: check against duplicate keys (optional)
+        let key_ty = self.expr_infer(mapping_key, errors);
+        let binding = self.get_idx(binding_key);
+        self.distribute_over_union(binding.ty(), |subject| {
+            if let Some(ty) = self.typed_dict_pattern_match_value_type(subject, &key_ty) {
+                ty
+            } else {
+                let arg = CallArg::ty(&key_ty, mapping_key.range());
+                self.call_method_or_error(
+                    subject,
+                    &dunder::GETITEM,
+                    mapping_key.range(),
+                    &[arg],
+                    &[],
+                    errors,
+                    None,
+                )
+            }
+        })
+    }
+
     /// Handle `Binding::PatternMatchClassPositional` - extract positional pattern from __match_args__.
     /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
     #[inline(never)]
@@ -8590,39 +8693,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     errors,
                 ),
             Binding::PatternMatchMapping(mapping_key, binding_key) => {
-                // TODO: check that value is a mapping
-                // TODO: check against duplicate keys (optional)
-                let key_ty = self.expr_infer(mapping_key, errors);
-                let binding = self.get_idx(*binding_key);
-                if let Type::Literal(lit) = &key_ty
-                    && let Lit::Str(key) = &lit.value
-                {
-                    let key = Name::new(key);
-                    match binding.ty() {
-                        Type::ClassType(typed_dict)
-                            if self.is_typed_dict_class(typed_dict.class_object())
-                                && let Some(field) = self.typed_dict_field(typed_dict, &key) =>
-                        {
-                            return field.ty;
-                        }
-                        Type::AnonymousTypedDict(typed_dict)
-                            if let Some(field) = typed_dict.field(&key) =>
-                        {
-                            return field.ty.clone();
-                        }
-                        _ => {}
-                    }
-                }
-                let arg = CallArg::ty(&key_ty, mapping_key.range());
-                self.call_method_or_error(
-                    binding.ty(),
-                    &dunder::GETITEM,
-                    mapping_key.range(),
-                    &[arg],
-                    &[],
-                    errors,
-                    None,
-                )
+                self.binding_to_type_pattern_match_mapping(mapping_key, *binding_key, errors)
             }
             Binding::PatternMatchMappingRest(subject) => {
                 // A member of the subject that is not a mapping does not match the pattern.
