@@ -2073,11 +2073,18 @@ def guarded(q: RQ | QQ, a: RA | QA, flag: bool) -> None:
 );
 
 testcase!(
-    test_match_sequence_nested_element_not_exhaustive,
+    test_match_sequence_nested_element_exhaustive,
     r#"
-def f(t: tuple[tuple[int], str] | tuple[str, int]) -> int:  # E: one or more paths are missing an explicit
+def f(t: tuple[tuple[int], str] | tuple[str, int]) -> int:
     match t:
         case ([a], str()):
+            return 1
+        case (str(), int()):
+            return 2
+
+def g(t: tuple[tuple[int], str] | tuple[str, int]) -> int:  # E: one or more paths are missing an explicit
+    match t:
+        case ([1], str()):
             return 1
         case (str(), int()):
             return 2
@@ -2688,9 +2695,7 @@ def f(item: tuple[str, int | None, bytes]) -> None:
     "#,
 );
 
-// Elements after a star are counted from the end, so they don't see the `[1]` narrow.
 testcase!(
-    bug = "`y` is always `item[1]`, so it should be `int`",
     test_negated_sequence_pattern_element_after_star,
     r#"
 from typing import assert_type
@@ -2701,7 +2706,7 @@ def f(item: tuple[str, int | None, bytes]) -> None:
             pass
         case (*rest, y, z):
             assert_type(rest, list[str])
-            assert_type(y, int | None)
+            assert_type(y, int)
             assert_type(z, bytes)
     "#,
 );
@@ -2720,10 +2725,8 @@ def f(item: tuple[str, int | None], c: bool) -> None:
     "#,
 );
 
-// The match subject is evaluated as a plain expression, which drops facet narrows.
 testcase!(
-    bug = "The `item[1]` narrow from before the match should reach `b`",
-    test_sequence_pattern_capture_ignores_narrow_before_match,
+    test_sequence_pattern_capture_sees_narrow_before_match,
     r#"
 from typing import assert_type
 
@@ -2731,7 +2734,7 @@ def f(item: tuple[str, int | None]) -> None:
     if item[1] is not None:
         match item:
             case (_, b):
-                assert_type(b, int | None)
+                assert_type(b, int)
     "#,
 );
 
@@ -3388,5 +3391,134 @@ def failed_class_pattern(flag: bool) -> int:  # E: missing an explicit `return`
             return 0
         case int():
             return 1
+"#,
+);
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5992.
+testcase!(
+    test_match_union_containing_tuple_exhaustive,
+    TestEnv::new().enable_non_exhaustive_match_open_type_error(),
+    r#"
+from typing import Literal, assert_type
+
+class A: pass
+class B: pass
+class C: pass
+class D: pass
+class E: pass
+
+def f(x: tuple[A | B, None] | C):
+    match x:
+        case A(), _:
+            y = "a"
+        case B(), _:
+            y = "b"
+        case C():
+            y = "c"
+    return y
+
+def g(x: tuple[A | B, None] | C):
+    match x:
+        case A(), _:
+            return "a"
+        case B(), _:
+            return "b"
+        case C():
+            return "c"
+
+def check_returns(v: tuple[A | B, None] | C) -> None:
+    assert_type(f(v), Literal["a", "b", "c"])
+    assert_type(g(v), Literal["a", "b", "c"])
+
+def reversed_order(x: tuple[A | B, None] | C) -> Literal["a", "b", "c"]:
+    match x:
+        case C():
+            return "c"
+        case A(), _:
+            return "a"
+        case B(), _:
+            return "b"
+
+def missing_tuple_arm(x: tuple[A | B, None] | C):
+    match x:  # E: Match on `C | tuple[A | B, None]` is not exhaustive
+        case A(), _:
+            y = "a"
+        case C():
+            y = "c"
+    return y  # E: `y` may be uninitialized
+
+def missing_non_tuple_arm(x: tuple[A | B, None] | C):
+    match x:  # E: Match on `C | tuple[A | B, None]` is not exhaustive
+        case A(), _:
+            y = "a"
+        case B(), _:
+            y = "b"
+    return y  # E: `y` may be uninitialized
+
+def two_dim_tuple_in_union(x: tuple[A | B, C | D] | E) -> int:
+    match x:
+        case A(), C():
+            return 1
+        case A(), D():
+            return 2
+        case B(), C():
+            return 3
+        case B(), D():
+            return 4
+        case E():
+            return 5
+
+def literal_and_bool_tuple_in_union(
+    x: tuple[Literal[1, 2], None] | C,
+    y: tuple[bool, None] | C,
+) -> int:
+    match x:
+        case 1, _:
+            r1 = 1
+        case 2, _:
+            r1 = 2
+        case C():
+            r1 = 3
+    match y:
+        case True, _:
+            r2 = 1
+        case False, _:
+            r2 = 2
+        case C():
+            r2 = 3
+    return r1 + r2
+
+class Holder:
+    x: tuple[A | B, None] | C
+
+def attr_subject(h: Holder) -> str:
+    match h.x:
+        case A(), _:
+            return "a"
+        case B(), _:
+            return "b"
+        case C():
+            return "c"
+
+def make_subject() -> tuple[A | B, None] | C: ...
+
+def synthetic_subject() -> str:
+    match make_subject():
+        case A(), _:
+            return "a"
+        case B(), _:
+            return "b"
+        case C():
+            return "c"
+
+def narrow_remaining_cases(x: tuple[A | B, int] | C) -> None:
+    match x:
+        case A(), _:
+            assert_type(x, tuple[A, int])
+        case C():
+            assert_type(x, C)
+        case other:
+            assert_type(other, tuple[B, int])
+            assert_type(x, tuple[B, int])
 "#,
 );
