@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::iter;
+use std::mem;
 use std::ptr;
 
 use itertools::EitherOrBoth;
@@ -2198,6 +2199,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             captured_vars.iter().copied().collect()
         };
         let free_quantified_vars_in_call = self.active_call_context.free_quantified_vars_in_call();
+        let previous_params = mem::replace(&mut self.overload_param_vars, param_vars);
         let captures = branches
             .into_iter()
             .enumerate()
@@ -2209,7 +2211,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                         me.solver.extract_overload_branch(
                             branch_index,
                             &captured_vars,
-                            &param_vars,
+                            &me.overload_param_vars,
                             &free_quantified_vars_in_call,
                             &me.active_call_context.free_quantified_vars_in_call(),
                         )
@@ -2217,6 +2219,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 })
             })
             .collect::<Vec<_>>();
+        self.overload_param_vars = previous_params;
         if captures.is_empty() {
             return OverloadCapture::NoMatch;
         }
