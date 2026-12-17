@@ -112,6 +112,9 @@ fn incomplete_django_env() -> TestEnv {
 class Field:
     def __init__(self, *, null: bool = False, choices: object = None) -> None: ...
 
+class AutoField(Field):
+    _pyi_private_get_type: int
+
 class IntegerField(Field):
     _pyi_private_get_type: int
 
@@ -125,8 +128,35 @@ class CharField(Field):
         "from django.db.models.base import Model\nfrom django.db.models.fields import IntegerField, CharField",
     );
     env.add("django.db.models.expressions", "");
+    env.add(
+        "django.db.models.fields.related",
+        r#"
+from django.db.models.fields import Field
+
+class ForeignKey(Field):
+    def __init__(self, to: str, *, null: bool = False) -> None: ...
+"#,
+    );
     env
 }
+
+testcase!(
+    test_foreign_key_without_getter_marker,
+    incomplete_django_env(),
+    r#"
+from typing import assert_type
+from django.db.models import Model
+from django.db.models.fields.related import ForeignKey
+
+class Realm(Model): ...
+
+class UserProfile(Model):
+    realm = ForeignKey("zerver.Realm", null=True)
+
+assert_type(UserProfile().realm, Realm | None)
+assert_type(UserProfile().realm_id, int | None)
+"#,
+);
 
 testcase!(
     test_field_missing_setter_marker,

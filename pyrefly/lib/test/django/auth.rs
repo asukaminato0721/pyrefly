@@ -161,10 +161,8 @@ assert_type(get_user_model(), type[AbstractBaseUser])
 );
 
 fn nested_auth_env() -> TestEnv {
-    let mut env = django_env()
-        .with_django_settings_module("settings")
+    let mut env = auth_env("from base_settings import AUTH_USER_MODEL")
         .with_django_model_modules(&["project.accounts.models"]);
-    env.add("settings", "from base_settings import AUTH_USER_MODEL");
     env.add("base_settings", "AUTH_USER_MODEL = 'accounts.User'");
     env.add("project", "");
     env.add("project.accounts", "");

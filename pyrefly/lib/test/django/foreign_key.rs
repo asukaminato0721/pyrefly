@@ -312,6 +312,7 @@ class Book(models.Model):
     author = models.ForeignKey("authors.Author", on_delete=models.CASCADE)
     cover = models.OneToOneField("Cover", on_delete=models.CASCADE, null=True)
 
+assert_type(Book().author, Any)
 assert_type(Book().author_id, Any)
 assert_type(Book().cover_id, Any)
 "#,

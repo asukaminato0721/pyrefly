@@ -331,20 +331,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             ModuleName::from_str(&format!("{app_label}.models"))
         };
-        self.django_model_for_label(app_label, model_name, Some(module))
+        self.django_model_for_label(app_label, model_name, module)
     }
 
     fn django_model_for_label(
         &self,
         app_label: &str,
         model_name: &str,
-        default_module: Option<ModuleName>,
+        fallback_module: ModuleName,
     ) -> Option<Class> {
         let configured = self
             .django_model_modules()
             .filter(|module| django_app_label(module) == Some(app_label));
-        let modules = default_module.into_iter().chain(configured);
-        for module in modules {
+        for module in configured.chain([fallback_module]) {
             if let Some(Type::ClassDef(cls)) =
                 self.try_get_from_export(module, Name::new(model_name))
                 && self.get_metadata_for_class(cls).is_django_model()
@@ -1757,15 +1756,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if target == "self" {
                     return Some(self.instantiate(class));
                 }
-                let model_name = if let Some((app_label, model_name)) = target.rsplit_once('.') {
-                    if let Some(model) = self.django_model_for_label(app_label, model_name, None) {
-                        return Some(self.instantiate(&model));
-                    }
-                    model_name
-                } else {
-                    target
-                };
-                self.try_get_from_export(class.module_name(), Name::new(model_name))
+                if let Some((app_label, model_name)) = target.rsplit_once('.') {
+                    return self
+                        .django_model_for_label(app_label, model_name, class.module_name())
+                        .map(|model| self.instantiate(&model));
+                }
+                self.try_get_from_export(class.module_name(), Name::new(target))
                     .map(|model_type| self.class_def_to_instance_type(model_type))
             }
             // we may have to extend this function to handle different kinds of fields in the future
@@ -2000,8 +1996,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Returns the primary key type of the related model.
-    fn get_foreign_key_id_type(&self, class: &Class, field_type: &Type) -> Option<Type> {
-        let (ty, _) = self.get_django_field_types(field_type, class, None, None)?;
+    fn get_foreign_key_id_type(&self, field_type: &Type) -> Option<Type> {
+        let (ty, _) = self.django_field_instance_types(field_type)?;
         let related_cls = ty.as_unions().iter().find_map(|variant| match variant {
             Type::ClassType(cls) => Some(cls.class_object()),
             _ => None,
@@ -2043,7 +2039,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 && self.is_foreign_key_like_field(field.class_object())
             {
                 let fk_id_type = self
-                    .get_foreign_key_id_type(cls, &field_type)
+                    .get_foreign_key_id_type(&field_type)
                     .unwrap_or_else(|| self.heap.mk_any_implicit());
                 let id_field_name = Name::new(format!("{}_id", field_name));
                 fields.insert(id_field_name, ClassSynthesizedField::new(fk_id_type));

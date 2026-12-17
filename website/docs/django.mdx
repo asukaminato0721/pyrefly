@@ -215,7 +215,8 @@ assert_type(reporter.article_set, RelatedManager[Article])
 
 <Since version="1.6.0">
 
-For models in different modules, configure their module names in `pyrefly.toml`:
+For models in different modules, list their module names in `pyrefly.toml`.
+For `"accounts.User"`, Pyrefly checks the listed `accounts` modules first, then the source module.
 
 ```toml
 django-model-modules = [
@@ -225,8 +226,6 @@ django-model-modules = [
 ```
 
 In `pyproject.toml`, use `[tool.pyrefly]`. Entries are importable module names, not paths or globs.
-
-Pyrefly resolves `"accounts.User"` in the listed modules for the `accounts` app, then in the source module.
 
 </Since>
 

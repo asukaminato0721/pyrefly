@@ -1104,9 +1104,9 @@ Specifies the Django settings module. Pyrefly reads its `AUTH_USER_MODEL` to typ
 django-settings-module = "myproject.settings"
 ```
 
-`AUTH_USER_MODEL = "accounts.User"` resolves to `accounts.models.User`. For nested
-apps, include the model module in `django-model-modules`. Custom `AppConfig.label`
-values and dynamically computed settings are not supported.
+For `AUTH_USER_MODEL = "accounts.User"`, Pyrefly checks matching `django-model-modules`
+entries before `accounts.models`. Pyrefly does not support custom `AppConfig.label`
+values or dynamic settings.
 
 - Type: module name
 - Default: unset
@@ -1118,8 +1118,8 @@ values and dynamically computed settings are not supported.
 
 ### `django-model-modules`
 
-Lists Django model modules. Pyrefly uses them to resolve `"app_label.Model"` references and
-discover reverse relationships across modules. Relationships within a module need no configuration.
+Lists modules that declare Django models. Pyrefly uses them to resolve `"app_label.Model"`
+references and discover reverse relationships across modules. Local relationships need no configuration.
 
 ```toml
 django-model-modules = [
@@ -1128,10 +1128,10 @@ django-model-modules = [
 ]
 ```
 
-List every module that directly contains model definitions with `ForeignKey`, `OneToOneField`, or
-`ManyToManyField` relationships. Pyrefly loads only the listed modules when it needs cross-module
-reverse relationships; it does not scan all project or currently loaded modules.
-Pyrefly reports a configuration warning if a listed module cannot be resolved.
+List each module that defines models with `ForeignKey`, `OneToOneField`, or `ManyToManyField` fields.
+If another module refers to a model as `"app_label.Model"`, list the module that defines it.
+Pyrefly loads only listed modules for this lookup. It does not scan the project or loaded modules.
+Pyrefly warns if it cannot resolve a listed module.
 
 - Type: list of module names
 - Default: `[]`
