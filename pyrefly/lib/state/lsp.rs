@@ -7212,28 +7212,18 @@ impl<'a> CancellableTransaction<'a> {
             TextRangeWithModule::new(module.dupe(), TextRange::empty(TextSize::new(0)));
         let candidates =
             compute_transitive_rdeps_for_definition_impl(self, *handle.sys_info(), &definition)?;
-        let mut methods = HashMap::new();
-        let filesystem_handle = match module.path().details() {
-            ModulePathDetails::Memory(path) => {
-                Some(handle.for_module(module.name(), ModulePath::filesystem((**path).clone())))
-            }
+        let Some(metadata) = self.as_ref().get_bindings_metadata(handle) else {
+            return Ok(results);
+        };
+        let methods: HashMap<TextRange, usize> = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, range)| (*range, i))
+            .collect();
+        let filesystem_path = match module.path().details() {
+            ModulePathDetails::Memory(path) => Some(ModulePath::filesystem((**path).clone())),
             _ => None,
         };
-        for (i, range) in ranges.iter().enumerate() {
-            methods.insert((module.path().dupe(), *range), i);
-            if let Some(filesystem_handle) = &filesystem_handle {
-                let patched = patch_definition_for_handle_impl(
-                    self,
-                    filesystem_handle,
-                    &TextRangeWithModule::new(module.dupe(), *range),
-                );
-                methods.insert((patched.module.path().dupe(), patched.range), i);
-            }
-        }
-        let metadata_by_path: SmallMap<ModulePath, Arc<BindingsMetadata>> = iter::once(handle)
-            .chain(filesystem_handle.as_ref())
-            .filter_map(|h| Some((h.path().dupe(), self.as_ref().get_bindings_metadata(h)?)))
-            .collect();
         for candidate in candidates {
             if cancellation.is_cancelled() {
                 return Err(Cancelled);
@@ -7253,9 +7243,13 @@ impl<'a> CancellableTransaction<'a> {
                     return Err(Cancelled);
                 }
                 for (parent_path, parent) in parents {
-                    if let Some(metadata) = metadata_by_path.get(parent_path)
-                        && let Some(range) = parent.current_range(metadata)
-                        && let Some(i) = methods.get(&(parent_path.dupe(), range))
+                    // `ClassDefId` depends only on the class path, not source positions, so
+                    // looking up a filesystem parent in the open editor's metadata matches
+                    // methods even after unsaved edits shift their line numbers.
+                    if (parent_path == module.path()
+                        || filesystem_path.as_ref() == Some(parent_path))
+                        && let Some(range) = parent.current_range(&metadata)
+                        && let Some(i) = methods.get(&range)
                     {
                         results[*i]
                             .implementations

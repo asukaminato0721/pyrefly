@@ -430,7 +430,10 @@ export async function activate(
 
   context.subscriptions.push(
     workspace.onDidChangeTextDocument(event => {
-      if (event.document.languageId === 'python') {
+      if (
+        event.document.languageId === 'python' &&
+        event.contentChanges.length > 0
+      ) {
         scheduleCodeLensRefresh();
       }
     }),

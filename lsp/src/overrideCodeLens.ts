@@ -57,6 +57,38 @@ function collectMethodRanges(
   return methods;
 }
 
+function isRetryableError(error: unknown): boolean {
+  return (
+    error instanceof vscode.CancellationError ||
+    (error instanceof ResponseError &&
+      [
+        LSPErrorCodes.RequestCancelled,
+        LSPErrorCodes.ServerCancelled,
+        LSPErrorCodes.ContentModified,
+      ].includes(error.code))
+  );
+}
+
+function waitWithCancellation(
+  ms: number,
+  token: vscode.CancellationToken,
+): Promise<void> {
+  if (token.isCancellationRequested) {
+    return Promise.resolve();
+  }
+  return new Promise(resolve => {
+    const subscription = token.onCancellationRequested(() => {
+      clearTimeout(timer);
+      subscription.dispose();
+      resolve();
+    });
+    const timer = setTimeout(() => {
+      subscription.dispose();
+      resolve();
+    }, ms);
+  });
+}
+
 function singleTargetCommand(target: NavigationTarget): vscode.Command {
   return {
     title: '',
@@ -91,7 +123,6 @@ export class OverrideCodeLensProvider implements vscode.CodeLensProvider {
     version: number;
     lenses: vscode.CodeLens[];
   }>();
-  private readonly retries = new Map<string, number>();
   private readonly documentChangeSubscription: vscode.Disposable;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private refreshSubscription: vscode.Disposable | undefined;
@@ -104,6 +135,15 @@ export class OverrideCodeLensProvider implements vscode.CodeLensProvider {
     this.documentChangeSubscription = vscode.workspace.onDidChangeTextDocument(event => {
       const cached = this.cachedLenses.get(event.document);
       if (cached === undefined) {
+        return;
+      }
+      if (event.contentChanges.length === 0) {
+        if (cached.version !== event.document.version) {
+          this.cachedLenses.set(event.document, {
+            version: event.document.version,
+            lenses: cached.lenses,
+          });
+        }
         return;
       }
       // Each change uses positions from before the edit. Apply later changes first.
@@ -135,15 +175,18 @@ export class OverrideCodeLensProvider implements vscode.CodeLensProvider {
   public connectClient(client: LanguageClient): void {
     this.refreshSubscription?.dispose();
     this.refreshSubscription = client.onNotification(REFRESH_METHOD, () => this.refresh());
+    for (const request of this.requests.values()) {
+      request.cancel();
+    }
     this.cachedLenses = new WeakMap();
     this.refresh();
   }
 
   public refresh(): void {
-    for (const request of this.requests.values()) {
-      request.cancel();
-    }
-    this.retries.clear();
+    // Do not cancel in-flight requests while VS Code's own token is still active:
+    // resolving early while VS Code expects a result would replace displayed lenses
+    // with cached (possibly empty) lenses. VS Code cancels the previous token itself
+    // once onDidChangeCodeLenses triggers a fresh request.
     this.scheduleRefresh();
   }
 
@@ -165,7 +208,6 @@ export class OverrideCodeLensProvider implements vscode.CodeLensProvider {
     this.requests.clear();
     this.documentChangeSubscription.dispose();
     this.cachedLenses = new WeakMap();
-    this.retries.clear();
     this.refreshSubscription?.dispose();
     if (this.refreshTimer !== undefined) {
       clearTimeout(this.refreshTimer);
@@ -195,99 +237,106 @@ export class OverrideCodeLensProvider implements vscode.CodeLensProvider {
     if (token.isCancellationRequested) {
       cancellation.cancel();
     }
-    token = cancellation.token;
-    const version = document.version;
+    const requestToken = cancellation.token;
     try {
-      const rootSymbolsResult =
-        (await vscode.commands.executeCommand<
-          vscode.DocumentSymbol[] | vscode.SymbolInformation[]
-        >(
-          'vscode.executeDocumentSymbolProvider',
-          document.uri,
-        )) ?? [];
-      if (token.isCancellationRequested || document.version !== version) {
-        return this.getCachedLenses(document);
-      }
-      if (!hasHierarchicalSymbols(rootSymbolsResult) || rootSymbolsResult.length === 0) {
-        this.cachedLenses.delete(document);
-        return [];
-      }
-      const rootSymbols = rootSymbolsResult;
-
-      const methodRanges = collectMethodRanges(rootSymbols);
-      if (methodRanges.length === 0 || methodRanges.length > MAX_METHOD_SYMBOLS) {
-        this.cachedLenses.delete(document);
-        return [];
-      }
-      const client = this.getClient();
-      const result = await client.sendRequest<
-        {parents: NamedLocation[]; implementations: NamedLocation[]}[]
-      >(
-        'pyrefly/textDocument/overrideCodeLens',
-        {
-          textDocument:
-            client.code2ProtocolConverter.asVersionedTextDocumentIdentifier(document),
-          refreshSupport: true,
-          ranges: methodRanges.map(range =>
-            client.code2ProtocolConverter.asRange(range),
-          ),
-        },
-        token,
-      );
-      if (token.isCancellationRequested || document.version !== version) {
-        return this.getCachedLenses(document);
-      }
-      const toTarget = (location: NamedLocation): NavigationTarget => {
-        const target = client.protocol2CodeConverter.asLocation(location);
-        return {
-          name: location.name ??
-            `${path.basename(target.uri.fsPath)}:${target.range.start.line + 1}`,
-          uri: target.uri,
-          range: target.range,
-        };
-      };
-      const lenses = result.flatMap((targets, i) => {
-        const methodLenses: vscode.CodeLens[] = [];
-        for (const [locations, title] of [
-          [targets.parents, overrideLensTitle],
-          [targets.implementations, implementationLensTitle],
-        ] as const) {
-          if (locations.length === 0) {
+      for (let attempt = 0; attempt <= MAX_SERVER_RETRIES; attempt += 1) {
+        if (requestToken.isCancellationRequested) {
+          return this.getCachedLenses(document);
+        }
+        const version = document.version;
+        try {
+          const rootSymbolsResult =
+            (await vscode.commands.executeCommand<
+              vscode.DocumentSymbol[] | vscode.SymbolInformation[]
+            >(
+              'vscode.executeDocumentSymbolProvider',
+              document.uri,
+            )) ?? [];
+          if (requestToken.isCancellationRequested) {
+            return this.getCachedLenses(document);
+          }
+          if (document.version !== version) {
             continue;
           }
-          const navigationTargets = locations.map(toTarget);
-          const command =
-            navigationTargets.length === 1
-              ? singleTargetCommand(navigationTargets[0])
-              : multiTargetCommand(navigationTargets);
-          command.title = title(navigationTargets);
-          methodLenses.push(new vscode.CodeLens(methodRanges[i], command));
+          if (!hasHierarchicalSymbols(rootSymbolsResult) || rootSymbolsResult.length === 0) {
+            this.cachedLenses.delete(document);
+            return [];
+          }
+
+          const methodRanges = collectMethodRanges(rootSymbolsResult);
+          if (methodRanges.length === 0 || methodRanges.length > MAX_METHOD_SYMBOLS) {
+            this.cachedLenses.delete(document);
+            return [];
+          }
+          const client = this.getClient();
+          const result = await client.sendRequest<
+            {parents: NamedLocation[]; implementations: NamedLocation[]}[]
+          >(
+            'pyrefly/textDocument/overrideCodeLens',
+            {
+              textDocument:
+                client.code2ProtocolConverter.asVersionedTextDocumentIdentifier(document),
+              refreshSupport: true,
+              ranges: methodRanges.map(range =>
+                client.code2ProtocolConverter.asRange(range),
+              ),
+            },
+            requestToken,
+          );
+          if (requestToken.isCancellationRequested) {
+            return this.getCachedLenses(document);
+          }
+          if (document.version !== version) {
+            continue;
+          }
+          const toTarget = (location: NamedLocation): NavigationTarget => {
+            const target = client.protocol2CodeConverter.asLocation(location);
+            return {
+              name: location.name ??
+                `${path.basename(target.uri.fsPath)}:${target.range.start.line + 1}`,
+              uri: target.uri,
+              range: target.range,
+            };
+          };
+          const lenses = result.flatMap((targets, i) => {
+            const methodLenses: vscode.CodeLens[] = [];
+            for (const [locations, title] of [
+              [targets.parents, overrideLensTitle],
+              [targets.implementations, implementationLensTitle],
+            ] as const) {
+              if (locations.length === 0) {
+                continue;
+              }
+              const navigationTargets = locations.map(toTarget);
+              const command =
+                navigationTargets.length === 1
+                  ? singleTargetCommand(navigationTargets[0])
+                  : multiTargetCommand(navigationTargets);
+              command.title = title(navigationTargets);
+              methodLenses.push(new vscode.CodeLens(methodRanges[i], command));
+            }
+            return methodLenses;
+          });
+          this.cachedLenses.set(document, {version, lenses});
+          return lenses;
+        } catch (error) {
+          if (requestToken.isCancellationRequested) {
+            return this.getCachedLenses(document);
+          }
+          if (document.version !== version) {
+            continue;
+          }
+          if (isRetryableError(error)) {
+            if (attempt < MAX_SERVER_RETRIES) {
+              await waitWithCancellation(REFRESH_DELAY_MS, requestToken);
+              continue;
+            }
+            return this.getCachedLenses(document);
+          }
+          throw error;
         }
-        return methodLenses;
-      });
-      this.cachedLenses.set(document, {version, lenses});
-      this.retries.delete(key);
-      return lenses;
-    } catch (error) {
-      if (token.isCancellationRequested || document.version !== version) {
-        return this.getCachedLenses(document);
       }
-      if (
-        error instanceof ResponseError &&
-        [
-          LSPErrorCodes.RequestCancelled,
-          LSPErrorCodes.ServerCancelled,
-          LSPErrorCodes.ContentModified,
-        ].includes(error.code)
-      ) {
-        const attempts = this.retries.get(key) ?? 0;
-        if (attempts < MAX_SERVER_RETRIES) {
-          this.retries.set(key, attempts + 1);
-          this.scheduleRefresh();
-        }
-        return this.getCachedLenses(document);
-      }
-      throw error;
+      return this.getCachedLenses(document);
     } finally {
       subscription.dispose();
       cancellation.dispose();
