@@ -25,6 +25,7 @@ use lsp_types::CodeLensRequest;
 use lsp_types::CodeLensResolveRequest;
 use lsp_types::Location;
 use lsp_types::Position;
+use lsp_types::PublishDiagnosticsParams;
 use lsp_types::Range;
 use lsp_types::RenameRequest;
 use lsp_types::SymbolInformation;
@@ -635,6 +636,114 @@ fn test_override_code_lens_refresh_after_indexed_file_change() {
     interaction.shutdown().unwrap();
 }
 
+#[test]
+fn test_override_code_lens_skips_streaming_refresh() {
+    let root = get_test_files_root();
+    let root_path = root.path().join("streaming");
+    let mut interaction = LspInteraction::new();
+    interaction.set_root(root_path.clone());
+    interaction
+        .initialize(InitializeSettings {
+            configuration: Some(Some(
+                json!([{"pyrefly": {"displayTypeErrors": "force-on"}}]),
+            )),
+            workspace_folders: Some(vec![(
+                "streaming".to_owned(),
+                Uri::from_file_path(root_path.clone()).unwrap(),
+            )]),
+            ..Default::default()
+        })
+        .unwrap();
+    let d_path = root_path.join("d.py");
+    let b_path = root_path.join("b.py");
+    let b_contents = fs::read_to_string(&b_path).unwrap();
+    interaction.client.did_open("d.py");
+    interaction
+        .client
+        .expect_publish_diagnostics_eventual_error_count(d_path.clone(), 0)
+        .unwrap();
+    interaction.client.did_open("b.py");
+    interaction
+        .client
+        .expect_publish_diagnostics_eventual_error_count(b_path.clone(), 0)
+        .unwrap();
+    let d_uri = Uri::from_file_path(&d_path).unwrap();
+    interaction
+        .client
+        .send_request::<OverrideCodeLensRequest>(json!({
+            "textDocument": {"uri": d_uri.to_string(), "version": 1},
+            "refreshSupport": true,
+            "ranges": []
+        }))
+        .expect_response_with(|_: Vec<OverrideCodeLensTargets>| true)
+        .unwrap();
+
+    fs::write(&b_path, b_contents.replace("1", "''")).unwrap();
+    interaction.client.did_save("b.py");
+
+    // Streaming diagnostics publish mid-recheck before commit, so override CodeLens
+    // refresh must not arrive until after the committed diagnostic for `d.py`.
+    let mut saw_streaming = false;
+    interaction
+        .client
+        .expect_message(
+            "streaming and committed diagnostics without premature override CodeLens refresh",
+            |message| match message {
+                Message::Notification(notification)
+                    if notification.method == "pyrefly/overrideCodeLens/refresh" =>
+                {
+                    panic!("Unexpected override CodeLens refresh before committed diagnostics");
+                }
+                Message::Notification(notification)
+                    if notification.method == "textDocument/publishDiagnostics" =>
+                {
+                    let params: PublishDiagnosticsParams =
+                        serde_json::from_value(notification.params).ok()?;
+                    if params.uri != d_uri {
+                        return None;
+                    }
+                    if params
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.data.as_ref() == Some(&json!("streaming")))
+                    {
+                        saw_streaming = true;
+                        return None;
+                    }
+                    let is_committed = params
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.data.as_ref() == Some(&json!("committing-transaction")));
+                    if is_committed {
+                        assert!(
+                            saw_streaming,
+                            "Expected streaming diagnostic before committed diagnostic"
+                        );
+                        return Some(Ok(()));
+                    }
+                    None
+                }
+                _ => None,
+            },
+        )
+        .unwrap();
+    interaction
+        .client
+        .expect_message(
+            "override CodeLens refresh after recheck commits",
+            |message| match message {
+                Message::Notification(notification)
+                    if notification.method == "pyrefly/overrideCodeLens/refresh" =>
+                {
+                    Some(Ok(()))
+                }
+                _ => None,
+            },
+        )
+        .unwrap();
+    interaction.shutdown().unwrap();
+}
+
 // https://github.com/pyrefly-org/pyrefly/issues/5485
 #[test]
 fn test_override_code_lens_parent_after_defining_file_shifts() {
@@ -685,6 +794,72 @@ fn test_override_code_lens_parent_after_defining_file_shifts() {
             targets.len() == 1
                 && targets[0].parents.len() == 1
                 && targets[0].parents[0].location.range.start == Position::new(2, 8)
+        })
+        .unwrap();
+    interaction.shutdown().unwrap();
+}
+
+#[test]
+fn test_override_code_lens_implementations_after_unsaved_line_shift() {
+    let root = TempDir::new().unwrap();
+    fs::write(
+        root.path().join("pyrefly.toml"),
+        "project-includes = ['*.py']\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("base.py"),
+        "class Base:\n    def f(self): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("child.py"),
+        "from base import Base\nclass Child(Base):\n    def f(self): pass\n",
+    )
+    .unwrap();
+    let uri = Uri::from_file_path(root.path().join("base.py")).unwrap();
+    let scope = Uri::from_file_path(root.path()).unwrap();
+    let mut interaction = LspInteraction::new_with_args(LspInteractionArgs {
+        args: LspArgs {
+            indexing_mode: IndexingMode::LazyBlocking,
+            ..LspInteractionArgs::default().args
+        },
+        ..Default::default()
+    });
+    interaction.set_root(root.path().to_path_buf());
+    interaction
+        .initialize(InitializeSettings {
+            workspace_folders: Some(vec![("test".to_owned(), scope)]),
+            configuration: Some(None),
+            ..Default::default()
+        })
+        .unwrap();
+    interaction.client.did_open("base.py");
+    interaction
+        .client
+        .send_request::<OverrideCodeLensRequest>(json!({
+            "textDocument": {"uri": uri.to_string(), "version": 1},
+            "ranges": [{"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 9}}]
+        }))
+        .expect_response_with(|targets: Vec<OverrideCodeLensTargets>| {
+            targets.len() == 1 && targets[0].implementations.len() == 1
+        })
+        .unwrap();
+
+    // Shift `Base.f` down in memory without saving to disk; the indexed subclass on disk
+    // must still match before `did_save` rechecks the filesystem copy.
+    interaction.client.did_change(
+        "base.py",
+        "# header\n\nclass Base:\n    def f(self): pass\n",
+    );
+    interaction
+        .client
+        .send_request::<OverrideCodeLensRequest>(json!({
+            "textDocument": {"uri": uri.to_string(), "version": 2},
+            "ranges": [{"start": {"line": 3, "character": 8}, "end": {"line": 3, "character": 9}}]
+        }))
+        .expect_response_with(|targets: Vec<OverrideCodeLensTargets>| {
+            targets.len() == 1 && targets[0].implementations.len() == 1
         })
         .unwrap();
     interaction.shutdown().unwrap();

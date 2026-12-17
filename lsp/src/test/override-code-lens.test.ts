@@ -165,7 +165,7 @@ suite('OverrideCodeLensProvider', () => {
     }
   });
 
-  test('retains lenses and retries server cancellation', async () => {
+  test('retries server cancellation in place without returning empty lenses', async () => {
     const cls = symbol('Child', vscode.SymbolKind.Class, 0);
     cls.children = [symbol('f', vscode.SymbolKind.Method, 1)];
     symbols = [cls];
@@ -175,20 +175,23 @@ suite('OverrideCodeLensProvider', () => {
     const success = async () => [{parents: [target], implementations: []}];
     const token = new vscode.CancellationTokenSource();
     try {
-      respond = success;
-      const lenses = await provider.provideCodeLenses(document, token.token);
-      for (const code of [LSPErrorCodes.RequestCancelled, LSPErrorCodes.ServerCancelled,
-        LSPErrorCodes.ContentModified]) {
-        const refresh = new Promise<void>(resolve => {
-          const subscription = provider.onDidChangeCodeLenses(() => {
-            subscription.dispose(); resolve();
-          });
-        });
-        respond = async () => { throw new ResponseError(code, 'Analysis changed'); };
-        assert.deepStrictEqual(await provider.provideCodeLenses(document, token.token), lenses);
-        await refresh;
-        respond = success;
-        assert.deepStrictEqual(await provider.provideCodeLenses(document, token.token), lenses);
+      for (const error of [
+        new ResponseError(LSPErrorCodes.RequestCancelled, 'Analysis changed'),
+        new ResponseError(LSPErrorCodes.ServerCancelled, 'Analysis changed'),
+        new ResponseError(LSPErrorCodes.ContentModified, 'Analysis changed'),
+        new vscode.CancellationError(),
+      ]) {
+        let failedOnce = false;
+        respond = async () => {
+          if (!failedOnce) {
+            failedOnce = true;
+            throw error;
+          }
+          return success();
+        };
+        const lenses = await provider.provideCodeLenses(document, token.token);
+        assert.strictEqual(lenses.length, 1);
+        assert.strictEqual(lenses[0].command?.title, '$(arrow-up) Overrides Base.f');
       }
     } finally {
       token.dispose();
@@ -200,28 +203,22 @@ suite('OverrideCodeLensProvider', () => {
     cls.children = [symbol('f', vscode.SymbolKind.Method, 1)];
     symbols = [cls];
     respond = async () => { throw new ResponseError(LSPErrorCodes.ServerCancelled, 'Rechecking'); };
-    let refreshCount = 0;
-    const subscription = provider.onDidChangeCodeLenses(() => { refreshCount += 1; });
     const token = new vscode.CancellationTokenSource();
+    let refreshCount = 0;
+    let subscription: vscode.Disposable | undefined;
     try {
-      for (let i = 0; i < 3; i += 1) {
-        const refreshed = new Promise<void>(resolve => {
-          const event = provider.onDidChangeCodeLenses(() => { event.dispose(); resolve(); });
-        });
-        assert.deepStrictEqual(await provider.provideCodeLenses(document, token.token), []);
-        await refreshed;
-      }
       assert.deepStrictEqual(await provider.provideCodeLenses(document, token.token), []);
+      subscription = provider.onDidChangeCodeLenses(() => { refreshCount += 1; });
       await new Promise(resolve => setTimeout(resolve, 200));
       assert.strictEqual(requests.length, 4);
-      assert.strictEqual(refreshCount, 3);
+      assert.strictEqual(refreshCount, 0);
     } finally {
-      subscription.dispose();
+      subscription?.dispose();
       token.dispose();
     }
   });
 
-  test('retains lenses when a refresh cancels a pending batch', async () => {
+  test('retains lenses when a pending batch is canceled', async () => {
     const cls = symbol('Child', vscode.SymbolKind.Class, 0);
     cls.children = [symbol('f', vscode.SymbolKind.Method, 1)];
     symbols = [cls];
@@ -235,6 +232,7 @@ suite('OverrideCodeLensProvider', () => {
       const lenses = await provider.provideCodeLenses(document, token.token);
       assert.strictEqual(lenses.length, 2);
       for (const reject of [false, true]) {
+        const requestSource = new vscode.CancellationTokenSource();
         let started!: () => void;
         const entered = new Promise<void>(resolve => { started = resolve; });
         respond = async (_, requestToken) => {
@@ -247,12 +245,11 @@ suite('OverrideCodeLensProvider', () => {
             }
           }));
         };
-        const pending = provider.provideCodeLenses(document, token.token);
+        const pending = provider.provideCodeLenses(document, requestSource.token);
         await entered;
-        provider.refresh();
+        requestSource.cancel();
         assert.deepStrictEqual(await pending, lenses);
-        respond = success;
-        assert.deepStrictEqual(await provider.provideCodeLenses(document, token.token), lenses);
+        requestSource.dispose();
       }
       token.cancel();
       assert.deepStrictEqual(await provider.provideCodeLenses(document, token.token), lenses);
@@ -315,6 +312,90 @@ suite('OverrideCodeLensProvider', () => {
     }
   });
 
+  test('does not reinstate obsolete commands after an overlapping full-document edit', async () => {
+    const editable = await vscode.workspace.openTextDocument({
+      language: 'python',
+      content: 'class Base:\n    def f(self): pass\nclass Child(Base):\n    def f(self): pass\n',
+    });
+    const base = symbol('Base', vscode.SymbolKind.Class, 0);
+    const baseMethod = symbol('f', vscode.SymbolKind.Method, 1);
+    baseMethod.selectionRange = new vscode.Range(1, 8, 1, 9);
+    base.children = [baseMethod];
+    const child = symbol('Child', vscode.SymbolKind.Class, 2);
+    const childMethod = symbol('f', vscode.SymbolKind.Method, 3);
+    childMethod.selectionRange = new vscode.Range(3, 8, 3, 9);
+    child.children = [childMethod];
+    const editableSymbols = [base, child];
+    const symbolRegistration = vscode.languages.registerDocumentSymbolProvider(
+      {scheme: editable.uri.scheme, language: 'python'},
+      {provideDocumentSymbols: () => editableSymbols},
+    );
+    respond = async () => [
+      {parents: [], implementations: []},
+      {
+        parents: [Object.assign(
+          new vscode.Location(editable.uri, new vscode.Range(1, 8, 1, 9)),
+          {name: 'Base.f'},
+        )],
+        implementations: [],
+      },
+    ];
+    const token = new vscode.CancellationTokenSource();
+    try {
+      const lenses = await provider.provideCodeLenses(editable, token.token);
+      assert.strictEqual(lenses.length, 1);
+      // Apply a single full-buffer replacement like format-on-save; when the server
+      // cannot supply a fresh batch, do not reinstate the stale same-file target command.
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        editable.uri,
+        new vscode.Range(editable.positionAt(0), editable.positionAt(editable.getText().length)),
+        '"""doc"""\n\nclass Base:\n    def f(self): pass\nclass Child(Base):\n    def f(self): pass\n',
+      );
+      await vscode.workspace.applyEdit(edit);
+      baseMethod.selectionRange = new vscode.Range(3, 8, 3, 9);
+      childMethod.selectionRange = new vscode.Range(5, 8, 5, 9);
+      respond = async () => { throw new ResponseError(LSPErrorCodes.ServerCancelled, 'Rechecking'); };
+      assert.deepStrictEqual(await provider.provideCodeLenses(editable, token.token), []);
+    } finally {
+      symbolRegistration.dispose();
+      token.dispose();
+    }
+  });
+
+  test('keeps editor CodeLenses populated across server cancellation and refresh', async () => {
+    const cls = symbol('Child', vscode.SymbolKind.Class, 0);
+    cls.children = [symbol('f', vscode.SymbolKind.Method, 1)];
+    symbols = [cls];
+    const target = Object.assign(
+      new vscode.Location(document.uri, new vscode.Range(5, 0, 5, 1)), {name: 'Base.f'},
+    );
+    const registration = vscode.languages.registerCodeLensProvider(
+      {scheme: document.uri.scheme},
+      provider,
+    );
+    let attempts = 0;
+    respond = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        notifications.get('pyrefly/overrideCodeLens/refresh')!();
+        throw new ResponseError(LSPErrorCodes.RequestCancelled, 'Rechecking');
+      }
+      return [{parents: [target], implementations: []}];
+    };
+    try {
+      const lenses = await vscode.commands.executeCommand<vscode.CodeLens[]>(
+        'vscode.executeCodeLensProvider',
+        document.uri,
+      );
+      assert.strictEqual(lenses?.length, 1);
+      assert.strictEqual(lenses?.[0].command?.title, '$(arrow-up) Overrides Base.f');
+      assert.strictEqual(attempts, 2);
+    } finally {
+      registration.dispose();
+    }
+  });
+
   test('discards a renamed method lens and retains an unaffected method lens', async () => {
     await updateContent('class C:\n    def f(self): pass\n    def g(self): pass\n');
     const cls = symbol('C', vscode.SymbolKind.Class, 0);
@@ -362,10 +443,51 @@ suite('OverrideCodeLensProvider', () => {
       const pending = provider.provideCodeLenses(document, token.token);
       await entered;
       await updateContent('# heading\n' + content);
-      provider.refresh();
+      token.cancel();
       assert.deepStrictEqual(await pending, [new vscode.CodeLens(
         new vscode.Range(2, 0, 2, 1), lenses[0].command,
       )]);
+    } finally {
+      token.dispose();
+    }
+  });
+
+  test('re-fetches for the new version when an edit lands mid-request', async () => {
+    await updateContent('class C:\n    def f(self): pass\n');
+    const cls = symbol('C', vscode.SymbolKind.Class, 0);
+    const method = symbol('f', vscode.SymbolKind.Method, 1);
+    method.selectionRange = new vscode.Range(1, 8, 1, 9);
+    cls.children = [method];
+    symbols = [cls];
+    const target = Object.assign(
+      new vscode.Location(vscode.Uri.parse('file:///base.py'), new vscode.Range(0, 0, 0, 1)),
+      {name: 'Base.f'},
+    );
+    let started!: () => void;
+    let finishFirst!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    let callCount = 0;
+    respond = async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        started();
+        await new Promise<void>(resolve => { finishFirst = resolve; });
+        return [];
+      }
+      return [{parents: [target], implementations: []}];
+    };
+    const token = new vscode.CancellationTokenSource();
+    try {
+      const pending = provider.provideCodeLenses(document, token.token);
+      await entered;
+      await updateContent('# heading\n' + content);
+      method.selectionRange = new vscode.Range(2, 8, 2, 9);
+      finishFirst();
+      const lenses = await pending;
+      assert.strictEqual(lenses.length, 1);
+      assert.deepStrictEqual(lenses[0].range, new vscode.Range(2, 8, 2, 9));
+      assert.strictEqual(requests.length, 2);
+      assert.strictEqual(requests[1].textDocument.version, document.version);
     } finally {
       token.dispose();
     }
@@ -391,17 +513,21 @@ suite('OverrideCodeLensProvider', () => {
     }
   });
 
-  test('refreshes on server invalidation and reconnects the notification handler', async () => {
+  test('refreshes on server invalidation without prematurely canceling an active batch', async () => {
     const cls = symbol('C', vscode.SymbolKind.Class, 0);
     cls.children = [symbol('f', vscode.SymbolKind.Method, 1)];
     symbols = [cls];
+    const target = Object.assign(
+      new vscode.Location(document.uri, new vscode.Range(5, 0, 5, 1)), {name: 'Base.f'},
+    );
     let started!: () => void;
+    let finish!: (value: Targets[]) => void;
     const entered = new Promise<void>(resolve => { started = resolve; });
     let requestToken: vscode.CancellationToken | undefined;
     respond = async (_, token) => {
       requestToken = token;
       started();
-      return new Promise(resolve => token.onCancellationRequested(() => resolve([])));
+      return new Promise(resolve => { finish = resolve; });
     };
     provider.connectClient(client);
     assert.strictEqual(notifications.size, 1);
@@ -414,8 +540,10 @@ suite('OverrideCodeLensProvider', () => {
       });
     });
     notifications.get('pyrefly/overrideCodeLens/refresh')!();
-    assert.strictEqual(requestToken?.isCancellationRequested, true);
-    assert.deepStrictEqual(await pending, []);
+    assert.strictEqual(requestToken?.isCancellationRequested, false);
+    finish([{parents: [target], implementations: []}]);
+    const lenses = await pending;
+    assert.strictEqual(lenses.length, 1);
     await refreshed;
     token.dispose();
   });
@@ -424,7 +552,7 @@ suite('OverrideCodeLensProvider', () => {
     const cls = symbol('C', vscode.SymbolKind.Class, 0);
     cls.children = [symbol('f', vscode.SymbolKind.Method, 1)];
     symbols = [cls];
-    for (const cancel of ['token', 'refresh', 'supersede'] as const) {
+    for (const cancel of ['token', 'supersede'] as const) {
       let started!: () => void;
       const entered = new Promise<void>(resolve => { started = resolve; });
       let requestToken: vscode.CancellationToken | undefined;
@@ -438,8 +566,6 @@ suite('OverrideCodeLensProvider', () => {
       await entered;
       if (cancel === 'token') {
         token.cancel();
-      } else if (cancel === 'refresh') {
-        provider.refresh();
       } else {
         respond = async () => [];
         await provider.provideCodeLenses(document, token.token);
