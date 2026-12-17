@@ -105,6 +105,7 @@ pub(crate) fn django_model_metadata(
         }),
         foreign_key_like_fields: django_field_info.foreign_key_like_fields.clone(),
         fields_with_choices: django_field_info.fields_with_choices.clone(),
+        default_manager_name: django_field_info.default_manager_name.clone(),
     })
 }
 
@@ -1448,7 +1449,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Check manager replacements by nominal type, independently of their attribute names.
     pub(crate) fn is_django_manager_type(&self, ty: &Type) -> bool {
         matches!(ty, Type::ClassType(cls)
-            if self.django_known_base(cls, KnownClass::DjangoBaseManager).is_some())
+            if !matches!(
+                cls.django_specialization(),
+                Some(DjangoSpecialization::Field { .. } | DjangoSpecialization::Expression { .. })
+            ) && self.django_known_base(cls, KnownClass::DjangoBaseManager).is_some())
     }
 
     /// Return `cls` or its ancestor that is the known Django class, with `cls`'s type arguments
@@ -1465,7 +1469,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// The queryset whose methods instances of `cls` forward, if any. A model's manager carries it
     /// itself or on its effective base, and other instances find it on their `Manager` base.
-    pub(crate) fn django_forwarded_queryset(&self, cls: &ClassType) -> Option<ClassType> {
+    fn django_forwarded_queryset(&self, cls: &ClassType) -> Option<ClassType> {
         match cls.django_specialization() {
             Some(DjangoSpecialization::Queryset(queryset)) => Some(queryset.clone()),
             Some(DjangoSpecialization::EffectiveBase(base)) => base.django_queryset().cloned(),
@@ -1479,6 +1483,138 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .django_queryset()
                 .cloned(),
         }
+    }
+
+    /// Return the target model's default manager for a `RelatedManager` or `ManyRelatedManager`,
+    /// following Django's `Options.default_manager`: `Meta.default_manager_name` if set, otherwise
+    /// the first manager declared on the model, walking model ancestors in MRO order.
+    fn django_related_default_manager(&self, cls: &ClassType) -> Option<ClassType> {
+        if !cls.is(KnownClass::DjangoRelatedManager)
+            && !cls.is(KnownClass::DjangoManyRelatedManager)
+        {
+            return None;
+        }
+        let Type::ClassType(model) = cls.targs().as_slice().first()? else {
+            return None;
+        };
+        if model.is(KnownClass::DjangoModel)
+            || !self
+                .get_metadata_for_class(model.class_object())
+                .is_django_model()
+        {
+            return None;
+        }
+        let resolve = |name: &Name| {
+            let field = self.get_class_member(model.class_object(), name)?;
+            let mut ty = field.ty();
+            model
+                .targs()
+                .substitute_into_member(&mut ty, &self.heap.mk_class_type(model.clone()));
+            if self.is_django_manager_type(&ty)
+                && let Type::ClassType(manager) = ty
+            {
+                Some(manager)
+            } else {
+                None
+            }
+        };
+        let mro = self.get_mro_for_class(model.class_object());
+        for ancestor in iter::once(model.class_object()).chain(
+            mro.ancestors_no_object()
+                .iter()
+                .map(ClassType::class_object),
+        ) {
+            if ancestor.is(KnownClass::DjangoModel) {
+                break;
+            }
+            let Some(django_meta) = self
+                .get_metadata_for_class(ancestor)
+                .django_model_metadata()
+            else {
+                continue;
+            };
+            if let Some(name) = &django_meta.default_manager_name {
+                return resolve(name);
+            }
+            let Some(fields) = self.get_class_fields(ancestor) else {
+                continue;
+            };
+            for name in fields.class_body_fields() {
+                if fields.is_field_def(name) || name.as_str() == "Meta" {
+                    continue;
+                }
+                if let Some(field) =
+                    self.get_non_synthesized_field_from_current_class_only(ancestor, name)
+                    && self.is_django_manager_type(&field.ty())
+                {
+                    return resolve(name);
+                }
+            }
+        }
+        None
+    }
+
+    /// Classes beyond `cls`'s own MRO whose methods instances of `cls` forward, for completions.
+    pub(crate) fn django_forwarded_classes(&self, cls: &ClassType) -> Vec<Class> {
+        let mut classes = Vec::new();
+        if let Some(default_manager) = self.django_related_default_manager(cls) {
+            if !default_manager.is(KnownClass::DjangoManager)
+                && !default_manager.is(KnownClass::DjangoBaseManager)
+            {
+                classes.push(*default_manager.class_object());
+            }
+            if let Some(queryset) = self.django_forwarded_queryset(&default_manager) {
+                classes.push(*queryset.class_object());
+            }
+        } else if let Some(queryset) = self.django_forwarded_queryset(cls) {
+            classes.push(*queryset.class_object());
+        }
+        classes
+    }
+
+    /// Forward members of the target model's default manager and its queryset onto
+    /// `RelatedManager` and `ManyRelatedManager`, keeping members defined on the related
+    /// manager itself.
+    fn get_django_related_manager_attribute(
+        &self,
+        cls: &ClassType,
+        name: &Name,
+    ) -> Option<ClassAttribute> {
+        if !cls.is(KnownClass::DjangoRelatedManager)
+            && !cls.is(KnownClass::DjangoManyRelatedManager)
+        {
+            return None;
+        }
+        if self
+            .get_class_member_with_defining_class(cls.class_object(), name)
+            .is_some_and(|member| member.defining_class == *cls.class_object())
+        {
+            return None;
+        }
+        let default_manager = self.django_related_default_manager(cls)?;
+        // At runtime, `RelatedManager` and `ManyRelatedManager` subclass the target model's
+        // default manager, so custom methods on the manager itself take precedence over
+        // forwarded queryset methods.
+        if !default_manager.is(KnownClass::DjangoManager)
+            && !default_manager.is(KnownClass::DjangoBaseManager)
+            && let Some(member) =
+                self.get_class_member_with_defining_class(default_manager.class_object(), name)
+            && let Some(manager_base) = self
+                .django_known_base(&default_manager, KnownClass::DjangoManager)
+                .or_else(|| self.django_known_base(&default_manager, KnownClass::DjangoBaseManager))
+            && !self.has_superclass(manager_base.class_object(), &member.defining_class)
+        {
+            return Some(self.as_instance_attribute(
+                name,
+                member.value.as_ref(),
+                &Instance::of_protocol(&default_manager, self.heap.mk_class_type(cls.clone())),
+            ));
+        }
+        let queryset = self.django_forwarded_queryset(&default_manager)?;
+        let base = self
+            .django_known_base(cls, KnownClass::DjangoManager)?
+            .with_django_queryset(queryset);
+        self.get_django_instance_attribute(&base, name)
     }
 
     /// Find a queryset method on an instance of a class that inherits from a manager class that
@@ -1524,6 +1660,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 *read_type = self.union(self.instantiate(&user), self.instantiate(anonymous));
                 return Some(attribute);
             }
+        }
+        if let Some(attribute) = self.get_django_related_manager_attribute(cls, name) {
+            return Some(attribute);
         }
         match cls.django_specialization()? {
             DjangoSpecialization::Expression { .. } => None,

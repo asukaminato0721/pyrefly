@@ -765,6 +765,8 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) foreign_key_like_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
+    /// Explicit `Meta.default_manager_name` declared on this model, if any.
+    pub(crate) default_manager_name: Option<Name>,
 }
 
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq, Default)]
