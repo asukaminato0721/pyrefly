@@ -344,6 +344,32 @@ struct RestrictedAnswer {
 }
 
 impl Variable {
+    fn bounds(&self) -> Option<&Bounds> {
+        match self {
+            Self::Quantified { bounds, .. } | Self::Unwrap(bounds) => Some(bounds),
+            _ => None,
+        }
+    }
+
+    fn restriction<'a>(
+        &'a self,
+        env: &'a dyn TypeEnv,
+    ) -> Option<(&'a Quantified, &'a Restriction)> {
+        let (q, restriction) = match self {
+            Self::Quantified {
+                quantified,
+                bound_override,
+                ..
+            } => (
+                quantified,
+                effective_restriction(quantified, bound_override, env),
+            ),
+            Self::PartialQuantified(q) => (q, q.restriction(env)),
+            _ => return None,
+        };
+        restriction.is_restricted().then_some((q, restriction))
+    }
+
     fn answer(ty: Type) -> Self {
         Self::Answer {
             ty,
@@ -476,6 +502,14 @@ impl Variables {
             let mut y_node = self.get_node(y_root).borrow_mut();
             match (&mut *x_node, &mut *y_node) {
                 (VariableNode::Root(x, x_rank), VariableNode::Root(y, y_rank)) => {
+                    if let (
+                        Variable::Quantified { bounds: a, .. } | Variable::Unwrap(a),
+                        Variable::Quantified { bounds: b, .. } | Variable::Unwrap(b),
+                    ) = (&mut **x, &mut **y)
+                    {
+                        a.extend(mem::take(b));
+                        *b = mem::take(a);
+                    }
                     if x_rank > y_rank {
                         // X has higher rank, preserve the Variable data from Y
                         std::mem::swap(x, y);
@@ -1950,6 +1984,16 @@ impl Solver {
         let upper_bounds = bounds.upper.clone();
         drop(variable);
         drop(variables);
+        self.check_typevar_upper_bounds(name, restriction, upper_bounds, type_order)
+    }
+
+    fn check_typevar_upper_bounds<Ans: LookupAnswer>(
+        &self,
+        name: Name,
+        restriction: Restriction,
+        upper_bounds: Vec<Type>,
+        type_order: TypeOrder<Ans>,
+    ) -> Result<(), SubsetError> {
         // Unrelated classes can still have a common subclass, so only reject a
         // provably empty intersection rather than requiring assignability.
         let error_kind = match restriction {
@@ -3303,6 +3347,7 @@ impl Solver {
             type_order,
             gas: INITIAL_GAS,
             active_call_context: CallContext::outside(),
+            overload_param_vars: SmallSet::new(),
             subset_cache: SmallMap::new(),
             deferred_int_comparisons: None,
             class_protocol_assumptions: SmallSet::new(),
@@ -4301,6 +4346,8 @@ pub(crate) struct Subset<'solver, 'subset, Ans: LookupAnswer> {
     /// Nested work is recursive subset checking inside the same call, not a
     /// nested full call pipeline with independent call-scoped solving.
     pub(crate) active_call_context: CallContext<'subset>,
+    /// Pruning checks these parameters against the branch's bound once the call solves them.
+    pub(crate) overload_param_vars: SmallSet<Var>,
     /// Memoization cache for recursive subset checks (protocols and recursive type aliases).
     /// Doubles as a cycle detector: `InProgress` entries break cycles via coinductive
     /// reasoning by optimistically returning `Ok(())`.
@@ -4804,6 +4851,149 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 .is_shape_extension_binding_source(v)
     }
 
+    /// For L <: v1 <: v2 <: U, L must satisfy v2's restriction and v1's restriction
+    /// must admit a solution below U. Unification must preserve both obligations.
+    fn unify_vars(&mut self, v1: Var, v2: Var) -> Result<(), SubsetError> {
+        let variables = self.solver.variables.lock();
+        if variables.get_root(v1) == variables.get_root(v2) {
+            return Ok(());
+        }
+        let a = variables.get(v1);
+        let b = variables.get(v2);
+        let resolved = match (&*a, &*b) {
+            (Variable::Answer { ty: got, .. }, Variable::Answer { ty: want, .. }) => {
+                Some((got.clone(), want.clone()))
+            }
+            (Variable::Answer { ty, .. }, _) => Some((ty.clone(), Type::Var(v2))),
+            (_, Variable::Answer { ty, .. }) => Some((Type::Var(v1), ty.clone())),
+            _ => None,
+        };
+        if let Some((got, want)) = resolved {
+            drop(a);
+            drop(b);
+            drop(variables);
+            return self.is_subset_eq(&got, &want);
+        }
+
+        let r1 = a.restriction(&self.type_order);
+        let r2 = b.restriction(&self.type_order);
+        // Pruning checks a captured parameter against the branch's bound once the caller
+        // solves it. Rejecting the branch here would lose the solved type in the diagnostic.
+        let defer_bound = matches!(r2, Some((_, Restriction::Bound(_))))
+            && self.overload_param_vars.contains(&v1);
+        let lower = a
+            .bounds()
+            .filter(|bounds| !bounds.lower.is_empty() && r2.is_some() && !defer_bound)
+            .map(|bounds| bounds.lower.clone());
+        let upper = r1.and_then(|(q, restriction)| {
+            let bounds = b.bounds().filter(|bounds| !bounds.upper.is_empty())?;
+            let mut upper = bounds.upper.clone();
+            if let Some(bounds) = a.bounds() {
+                upper.extend_from_slice(&bounds.upper);
+            }
+            Some((q.name().clone(), restriction.clone(), upper))
+        });
+
+        // Unification preserves the second variable. Keep the stricter restriction for
+        // two quantified variables, and preserve partials across bindings.
+        enum UnificationOrder {
+            Known((Var, Var)),
+            Compare((Type, Type)),
+        }
+        let order = if let Some(order) = intvar_typevar_unify_order(v1, &a, v2, &b) {
+            UnificationOrder::Known(order)
+        } else {
+            match (&*a, &*b) {
+                (Variable::Quantified { .. }, Variable::Quantified { .. })
+                | (Variable::PartialQuantified(_), Variable::PartialQuantified(_)) => {
+                    match (r1, r2) {
+                        (Some(_), None) => UnificationOrder::Known((v2, v1)),
+                        (None, _) => UnificationOrder::Known((v1, v2)),
+                        (Some((q1, x)), Some((q2, y))) => UnificationOrder::Compare((
+                            x.as_type(&self.type_order, &self.solver.heap, q1.kind()),
+                            y.as_type(&self.type_order, &self.solver.heap, q2.kind()),
+                        )),
+                    }
+                }
+                // Empty containers supply no evidence for a shape-extension parameter.
+                (Variable::PartialContained(_), Variable::Quantified { quantified, .. })
+                    if quantified.uses_direct_value_source(&self.type_order) =>
+                {
+                    UnificationOrder::Known((v1, v2))
+                }
+                (Variable::Quantified { quantified, .. }, Variable::PartialContained(_))
+                    if quantified.uses_direct_value_source(&self.type_order) =>
+                {
+                    UnificationOrder::Known((v2, v1))
+                }
+                (_, Variable::Quantified { .. }) => UnificationOrder::Known((v2, v1)),
+                _ => UnificationOrder::Known((v1, v2)),
+            }
+        };
+        drop(a);
+        drop(b);
+        if let UnificationOrder::Known((x, y)) = order
+            && lower.is_none()
+            && upper.is_none()
+        {
+            variables.unify(x, y);
+            return Ok(());
+        }
+        let transfer = lower.map(|lower| {
+            let vars = Solver::reachable_vars(&variables, vec![v1, v2])
+                .into_iter()
+                .collect::<Vec<_>>();
+            (lower, vars)
+        });
+        drop(variables);
+
+        if let Some((name, restriction, upper)) = upper {
+            self.solver
+                .check_typevar_upper_bounds(name, restriction, upper, self.type_order)?;
+        }
+        let (x, y) = match order {
+            UnificationOrder::Known(order) => order,
+            UnificationOrder::Compare((b1, b2)) => {
+                let b1_subtype_of_b2 = self.is_subset_eq(&b1, &b2).is_ok();
+                if self.is_subset_eq(&b2, &b1).is_ok() {
+                    (v1, v2)
+                } else if b1_subtype_of_b2 {
+                    (v2, v1)
+                } else {
+                    return Err(SubsetError::Other);
+                }
+            }
+        };
+        if let Some((lower, vars)) = &transfer
+            && let SubsetWithSnapshotResult::Err(error) = self.with_snapshot(vars, |me| {
+                lower
+                    .iter()
+                    .try_for_each(|bound| me.is_subset_eq(bound, &Type::Var(v2)))
+            })
+        {
+            return Err(error);
+        }
+        let variables = self.solver.variables.lock();
+        if let Some((lower, _)) = transfer {
+            // A constraint can pin the target to a promoted type. Keep the source's
+            // original lower bounds when comparing it with that answer.
+            if matches!(&*variables.get(v2), Variable::Answer { .. }) {
+                drop(variables);
+                return self.is_subset_eq(&Type::Var(v1), &Type::Var(v2));
+            }
+            // The target owns the transferred bounds. A recursive check can add more
+            // evidence to the source, so remove only the bounds we transferred.
+            if let Variable::Quantified { bounds, .. } | Variable::Unwrap(bounds) =
+                &mut *variables.get_mut(v1)
+                && bounds.lower.starts_with(&lower)
+            {
+                bounds.lower.drain(..lower.len());
+            }
+        }
+        variables.unify(x, y);
+        Ok(())
+    }
+
     /// Implementation of Var subset cases, calling onward to solve non-Var cases.
     ///
     /// This function does two things: it checks that got <: want, and it solves free variables assuming that
@@ -4824,197 +5014,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         }
         match (got, want) {
             _ if got == want => Ok(()),
-            (Type::Var(v1), Type::Var(v2)) => {
-                let mut variables = self.solver.variables.lock();
-                // Variable unification is destructive, so we have to copy bounds first.
-                let root1 = variables.get_root(*v1);
-                let root2 = variables.get_root(*v2);
-                if root1 == root2 {
-                    // same variable after unification, nothing to do
-                } else {
-                    let lower_bounds = match (&*variables.get(*v1), &*variables.get(*v2)) {
-                        (
-                            Variable::Quantified { bounds, .. },
-                            Variable::Quantified { quantified, .. },
-                        ) if quantified.restriction(&self.type_order).is_restricted() => {
-                            bounds.lower.clone()
-                        }
-                        _ => Vec::new(),
-                    };
-                    if !lower_bounds.is_empty() {
-                        let vars = Solver::reachable_vars(&variables, vec![*v1, *v2])
-                            .into_iter()
-                            .collect::<Vec<_>>();
-                        drop(variables);
-                        // Since v1 <: v2, v1's lower bounds must satisfy v2's restriction.
-                        // Failed checks must restore specialization errors during overload probing.
-                        if let SubsetWithSnapshotResult::Err(error) =
-                            self.with_snapshot(&vars, |me| {
-                                lower_bounds
-                                    .iter()
-                                    .try_for_each(|bound| me.is_subset_eq(bound, want))
-                            })
-                        {
-                            return Err(error);
-                        }
-                        variables = self.solver.variables.lock();
-                        if variables.get_root(*v1) == variables.get_root(*v2) {
-                            return Ok(());
-                        }
-                    }
-                    // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): unifying vars in this
-                    // scenario is probably wrong. v1 <: v2 should mean that v2 gains v1 as a lower
-                    // bound and v1 gains v2 as an upper bound, not that the two are now equal.
-                    let mut v1_mut = variables.get_mut(*v1);
-                    let mut v2_mut = variables.get_mut(*v2);
-                    match (&mut *v1_mut, &mut *v2_mut) {
-                        (
-                            Variable::Quantified {
-                                bounds: v1_bounds, ..
-                            }
-                            | Variable::Unwrap(v1_bounds),
-                            Variable::Quantified {
-                                bounds: v2_bounds, ..
-                            }
-                            | Variable::Unwrap(v2_bounds),
-                        ) => {
-                            v1_bounds.extend(mem::take(v2_bounds));
-                            *v2_bounds = v1_bounds.clone();
-                        }
-                        _ => {}
-                    }
-                    drop(v1_mut);
-                    drop(v2_mut);
-                }
-
-                let variable1 = variables.get(*v1);
-                let variable2 = variables.get(*v2);
-                let solved1 = match &*variable1 {
-                    Variable::Answer { ty, .. } => Some(ty.clone()),
-                    _ => None,
-                };
-                let solved2 = match &*variable2 {
-                    Variable::Answer { ty, .. } => Some(ty.clone()),
-                    _ => None,
-                };
-                if let (Some(t1), Some(t2)) = (solved1.clone(), solved2.clone()) {
-                    drop(variable1);
-                    drop(variable2);
-                    drop(variables);
-                    self.is_subset_eq(&t1, &t2)
-                } else if let Some(t2) = solved2 {
-                    drop(variable1);
-                    drop(variable2);
-                    drop(variables);
-                    self.is_subset_eq(got, &t2)
-                } else if let Some(t1) = solved1 {
-                    drop(variable1);
-                    drop(variable2);
-                    drop(variables);
-                    self.is_subset_eq(&t1, want)
-                } else {
-                    if let Some((x, y)) =
-                        intvar_typevar_unify_order(*v1, &variable1, *v2, &variable2)
-                    {
-                        drop(variable1);
-                        drop(variable2);
-                        variables.unify(x, y);
-                        return Ok(());
-                    }
-
-                    match (&*variable1, &*variable2) {
-                        // When both variables are quantified, we need to preserve the stricter bound.
-                        // The `unify` function preserves the Variable data from its second argument,
-                        // so we call it with the stricter bound in the v2 position.
-                        (
-                            Variable::Quantified { quantified: q1, .. },
-                            Variable::Quantified { quantified: q2, .. },
-                        )
-                        | (Variable::PartialQuantified(q1), Variable::PartialQuantified(q2)) => {
-                            let r1_restricted = q1.restriction(&self.type_order).is_restricted();
-                            let r2_restricted = q2.restriction(&self.type_order).is_restricted();
-                            let b1 = q1.upper_bound(&self.type_order, &self.solver.heap);
-                            let b2 = q2.upper_bound(&self.type_order, &self.solver.heap);
-                            drop(variable1);
-                            drop(variable2);
-
-                            match (r1_restricted, r2_restricted) {
-                                (false, false) => {
-                                    variables.unify(*v1, *v2);
-                                }
-                                (true, false) => {
-                                    // Only v1 has a restriction, preserve v1's data
-                                    variables.unify(*v2, *v1);
-                                }
-                                (false, true) => {
-                                    // Only v2 has a restriction, preserve v2's data
-                                    variables.unify(*v1, *v2);
-                                }
-                                (true, true) => {
-                                    // Both have restrictions, need to compare bounds
-                                    drop(variables);
-
-                                    let b1_subtype_of_b2 = self.is_subset_eq(&b1, &b2).is_ok();
-                                    let b2_subtype_of_b1 = self.is_subset_eq(&b2, &b1).is_ok();
-
-                                    // Unify in the correct order to preserve the stricter bound.
-                                    // unify(x, y) preserves y's Variable data.
-                                    if b1_subtype_of_b2 && b2_subtype_of_b1 {
-                                        // Bounds are equivalent, order doesn't matter
-                                        self.solver.variables.lock().unify(*v1, *v2);
-                                    } else if b1_subtype_of_b2 {
-                                        // b1 is stricter (subtype of b2), preserve v1's data
-                                        self.solver.variables.lock().unify(*v2, *v1);
-                                    } else if b2_subtype_of_b1 {
-                                        // b2 is stricter (subtype of b1), preserve v2's data
-                                        self.solver.variables.lock().unify(*v1, *v2);
-                                    } else {
-                                        // Bounds are incompatible
-                                        return Err(SubsetError::Other);
-                                    }
-                                }
-                            }
-                            Ok(())
-                        }
-                        // An empty container contributes no evidence for a shape-extension
-                        // parameter. Keep its validated direct source authoritative instead of
-                        // preserving the partial.
-                        (
-                            Variable::PartialContained(_),
-                            Variable::Quantified { quantified: q2, .. },
-                        ) if q2.uses_direct_value_source(&self.type_order) => {
-                            drop(variable1);
-                            drop(variable2);
-                            variables.unify(*v1, *v2);
-                            Ok(())
-                        }
-                        (
-                            Variable::Quantified { quantified: q1, .. },
-                            Variable::PartialContained(_),
-                        ) if q1.uses_direct_value_source(&self.type_order) => {
-                            drop(variable1);
-                            drop(variable2);
-                            variables.unify(*v2, *v1);
-                            Ok(())
-                        }
-                        (_, Variable::Quantified { .. }) => {
-                            drop(variable1);
-                            drop(variable2);
-                            // `unify` preserves the Variable in its second argument. When a Quantified
-                            // and a non-Quantified are unified, we preserve the non-Quantified to
-                            // avoid leaking unsolved type parameters across bindings.
-                            variables.unify(*v2, *v1);
-                            Ok(())
-                        }
-                        (_, _) => {
-                            drop(variable1);
-                            drop(variable2);
-                            variables.unify(*v1, *v2);
-                            Ok(())
-                        }
-                    }
-                }
-            }
+            (Type::Var(v1), Type::Var(v2)) => self.unify_vars(*v1, *v2),
             (Type::Var(v1), t2) => {
                 let variables = self.solver.variables.lock();
                 let v1_ref = variables.get(*v1);
@@ -5430,6 +5430,7 @@ mod tests {
     use ruff_text_size::TextSize;
 
     use super::*;
+    use crate::test::util::mk_state;
 
     fn solver_with_answer(answer: Type) -> (Solver, Var) {
         let solver = Solver::new(SolverConfig {
@@ -6040,6 +6041,34 @@ mod tests {
             )
             .to_shape_arg_type()
         );
+    }
+
+    #[test]
+    fn unification_checks_unwrap_bounds_against_partial_restrictions() {
+        let (handle, state) = mk_state("pass");
+        state
+            .transaction()
+            .ad_hoc_solve(&handle, "partial_bounds", |answers| {
+                let solver = Solver::new(SolverConfig::default());
+                let uniques = UniqueFactory::new();
+                let order = answers.type_order();
+                let partial = Var::new(&uniques);
+                solver.variables.lock().insert_fresh(
+                    partial,
+                    Variable::PartialQuantified(receiver(order.stdlib().int().clone().to_type())),
+                );
+                let lower = solver.fresh_unwrap(&uniques);
+                let upper = solver.fresh_unwrap(&uniques);
+                let mut subset = solver.subset(order);
+                subset.is_subset_eq(&Type::None, &Type::Var(lower)).unwrap();
+                subset.is_subset_eq(&Type::Var(upper), &Type::None).unwrap();
+
+                assert!(subset.unify_vars(lower, partial).is_err());
+                assert!(subset.unify_vars(partial, upper).is_err());
+                assert!(solver.instantiation_errors.read().is_empty());
+                assert_eq!(solver.expand_unwrap(lower, &order), Type::None);
+            })
+            .expect("the test module has answers");
     }
 
     #[test]
