@@ -1626,6 +1626,107 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
+    fn has_concrete_tuple_member(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Tuple(Tuple::Concrete(_)) => true,
+            Type::Union(union) => union
+                .members
+                .iter()
+                .any(|m| self.has_concrete_tuple_member(m)),
+            Type::Overloaded(branches) => {
+                branches.iter().any(|b| self.has_concrete_tuple_member(b))
+            }
+            Type::Var(v) => self.recurse(*v).is_some_and(|_| {
+                self.has_concrete_tuple_member(&self.solver().force_var(*v, self))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Narrow a concrete tuple member by applying `op` to its element at `index`.
+    /// Returns `None` if `ty` is not a concrete tuple containing `index`.
+    /// When the narrowed element is `Never`, collapses the tuple to `Never` only if
+    /// `allow_never` is set; otherwise keeps `ty` unchanged.
+    #[inline(never)]
+    fn narrow_concrete_tuple_element(
+        &self,
+        ty: &Type,
+        index: i64,
+        op: &AtomicNarrowOp,
+        allow_never: bool,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        let Type::Tuple(Tuple::Concrete(elements)) = ty else {
+            return None;
+        };
+        let elem_idx = if index >= 0 {
+            usize::try_from(index).ok().filter(|&i| i < elements.len())
+        } else {
+            elements.len().checked_sub(index.unsigned_abs() as usize)
+        }?;
+        let elem = self.force_for_narrowing(&elements[elem_idx], range, errors);
+        let narrowed = self.atomic_narrow(&elem, op, range, errors);
+        Some(if narrowed.is_never() {
+            if allow_never { narrowed } else { ty.clone() }
+        } else if narrowed == elements[elem_idx] {
+            ty.clone()
+        } else {
+            let mut elements = elements.clone();
+            elements[elem_idx] = narrowed;
+            self.heap.mk_concrete_tuple(elements)
+        })
+    }
+
+    /// Narrow a type that contains at least one concrete tuple member by an index facet.
+    /// Concrete tuple members have their element refined in place (so element constraints
+    /// survive joins across match cases and unions), while non-tuple members fall back to
+    /// standard facet filtering.
+    #[inline(never)]
+    fn atomic_narrow_for_tuple_index_facet(
+        &self,
+        base: &Type,
+        index: i64,
+        op: &AtomicNarrowOp,
+        allow_never_collapse: bool,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Type {
+        let can_collapse_never =
+            base.is_union() || matches!(base, Type::Overloaded(_)) || allow_never_collapse;
+        let allow_never_for_tuple = match op {
+            AtomicNarrowOp::Is(v) => {
+                let right = self.expr_infer(v, errors);
+                Self::is_identity_literal(&right) || allow_never_collapse
+            }
+            AtomicNarrowOp::IsNot(_) | AtomicNarrowOp::Eq(_) | AtomicNarrowOp::NotEq(_) => true,
+            AtomicNarrowOp::In(v) | AtomicNarrowOp::NotIn(v)
+                if self.literal_membership_exprs(v, errors).is_some() =>
+            {
+                true
+            }
+            _ => can_collapse_never,
+        };
+        let suppress_errors = self.error_swallower();
+        let facet = FacetKind::Index(index);
+        self.distribute_over_facet_members(base, &|t| {
+            if matches!(t, Type::Tuple(Tuple::Concrete(_))) {
+                self.narrow_concrete_tuple_element(
+                    t,
+                    index,
+                    op,
+                    allow_never_for_tuple,
+                    range,
+                    &suppress_errors,
+                )
+                .unwrap_or_else(|| t.clone())
+            } else {
+                self.atomic_narrow_for_facet(t, &facet, op, can_collapse_never, range, errors)
+                    .unwrap_or_else(|| t.clone())
+            }
+        })
+    }
+
     // Try to narrow a type based on the type of its facet.
     // For example, if we have a `x.y == 0` check and `x` is some union,
     // we can eliminate cases from the union where `x.y` is some other
@@ -1653,6 +1754,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 _ => {}
             }
+        }
+        if let FacetKind::Index(index) = facet
+            && self.has_concrete_tuple_member(base)
+        {
+            return Some(self.atomic_narrow_for_tuple_index_facet(
+                base,
+                *index,
+                op,
+                allow_never_collapse,
+                range,
+                errors,
+            ));
         }
         // Removes the members of `base` whose facet type `op` narrows to `Never`.
         let drop_members_with_never_facet = |errors: &ErrorCollector| {
@@ -2662,29 +2775,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         return type_info.clone();
                     }
                     (FacetOrigin::MatchSubject, [FacetKind::Index(index)]) => {
-                        let index = usize::try_from(*index)
-                            .expect("Match subject indices are nonnegative tuple positions");
                         // Keep element constraints in the evaluated tuple's type so that
                         // joining alternatives preserves their correlation across cases.
                         // For example, excluding (None, None) leaves a union of tuples
                         // with either the first or the second element known to be present.
-                        let ty = self.distribute_over_union(type_info.ty(), |ty| match ty {
-                            Type::Tuple(Tuple::Concrete(elements)) if index < elements.len() => {
-                                match self.atomic_narrow(
-                                    &elements[index],
-                                    &op_for_narrow,
-                                    range,
-                                    errors,
-                                ) {
-                                    narrowed @ Type::Never(_) => narrowed,
-                                    narrowed => {
-                                        let mut elements = elements.clone();
-                                        elements[index] = narrowed;
-                                        self.heap.mk_concrete_tuple(elements)
-                                    }
-                                }
-                            }
-                            _ => ty.clone(),
+                        let ty = self.distribute_over_union(type_info.ty(), |ty| {
+                            self.narrow_concrete_tuple_element(
+                                ty,
+                                *index,
+                                &op_for_narrow,
+                                true,
+                                range,
+                                errors,
+                            )
+                            .unwrap_or_else(|| ty.clone())
                         });
                         return type_info.clone().with_ty(ty);
                     }
@@ -2760,6 +2864,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             Some(prefix_chain) => {
                                 narrowed.with_narrow(prefix_chain.facets(), narrowed_ty)
                             }
+                            None if narrowed_ty.is_never() => TypeInfo::of_ty(narrowed_ty),
                             None => narrowed.with_ty(narrowed_ty),
                         };
                     }
