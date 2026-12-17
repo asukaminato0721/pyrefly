@@ -3390,3 +3390,123 @@ def failed_class_pattern(flag: bool) -> int:  # E: missing an explicit `return`
             return 1
 "#,
 );
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5985.
+testcase!(
+    test_match_mapping_typed_dict_extra_items,
+    r#"
+from enum import StrEnum
+from typing import Literal, Never, ReadOnly, assert_type
+from typing_extensions import TypedDict
+
+class ExtraStr(TypedDict, extra_items=str):
+    pass
+
+class MixedExtra(TypedDict, extra_items=str):
+    a: int
+
+class ReadOnlyExtra(TypedDict, extra_items=ReadOnly[str]):
+    pass
+
+class GenericExtra[T](TypedDict, extra_items=T):
+    pass
+
+class ClosedTD(TypedDict, closed=True):
+    a: int
+
+class OpenTD(TypedDict):
+    a: int
+
+class OtherOpenTD(TypedDict):
+    a: str
+
+class KeyEnum(StrEnum):
+    A = "a"
+    FOO = "foo"
+
+class Keys:
+    str_key: str
+    lit_key: Literal["a", "foo"]
+
+def extra_only(d: ExtraStr) -> None:
+    assert_type(d["foo"], str)
+    match d:
+        case {"foo": x, **rest}:
+            assert_type(x, str)
+            assert_type(rest, dict[str, str])
+
+def mixed_fields_and_extra(d: MixedExtra) -> None:
+    match d:
+        case {"a": a, "foo": x}:
+            assert_type(a, int)
+            assert_type(x, str)
+
+def readonly_extra(d: ReadOnlyExtra) -> None:
+    match d:
+        case {"foo": x}:
+            assert_type(x, str)
+
+def generic_extra(d: GenericExtra[str], closed: GenericExtra[Never]) -> None:
+    match d:
+        case {"foo": x}:
+            assert_type(x, str)
+    match closed:
+        case {"foo": y}:
+            assert_type(y, Never)
+
+def closed_and_open(c: ClosedTD, o: OpenTD) -> None:
+    match c:
+        case {"a": a}:
+            assert_type(a, int)
+        case {"foo": x}:
+            assert_type(x, Never)
+    match o:
+        case {"a": a}:
+            assert_type(a, int)
+        case {"foo": x}:
+            assert_type(x, object)
+
+def union_typed_dicts(
+    u1: ClosedTD | ExtraStr,
+    u2: OpenTD | OtherOpenTD,
+    u3: ExtraStr | dict[str, int],
+) -> None:
+    match u1:
+        case {"foo": x}:
+            assert_type(x, str)
+    match u2:
+        case {"a": a}:
+            assert_type(a, int | str)
+    match u3:
+        case {"foo": x}:
+            assert_type(x, str | int)
+
+def value_pattern_keys(d: MixedExtra, c: ClosedTD, o: OpenTD) -> None:
+    match d:
+        case {KeyEnum.A: a, KeyEnum.FOO: x}:
+            assert_type(a, int)
+            assert_type(x, str)
+    match d:
+        case {Keys.str_key: v}:
+            assert_type(v, int | str)
+    match d:
+        case {Keys.lit_key: v}:
+            assert_type(v, int | str)
+    match c:
+        case {Keys.str_key: v}:
+            assert_type(v, int)
+    match o:
+        case {Keys.str_key: v}:
+            assert_type(v, object)
+
+def typevar_bounded[T: ExtraStr](d: T) -> None:
+    match d:
+        case {"foo": x}:
+            assert_type(x, str)
+
+def invalid_non_str_key(d: ExtraStr) -> None:
+    match d:
+        case {1: x}:  # E: Argument `Literal[1]` is not assignable to parameter `key` with type `str`
+            pass
+"#,
+);
