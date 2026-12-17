@@ -3238,6 +3238,49 @@ M.objects.
 }
 
 #[test]
+fn completion_django_reverse_relation_manager_methods() {
+    let code = r#"
+from django.db import models
+
+class BookQuerySet(models.QuerySet["Book"]):
+    def published(self) -> "BookQuerySet":
+        return self
+
+    def _private(self) -> int:
+        return 1
+
+class BookManager(models.Manager.from_queryset(BookQuerySet)):
+    def custom(self) -> int:
+        return 1
+
+class Author(models.Model): ...
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    objects = BookManager()
+
+Author().books.
+#              ^
+"#;
+    let mut env = django_env();
+    env.add("main", code);
+    let (state, handle) = env.with_default_require_level(Require::Exports).to_state();
+    let completions = state.transaction().completion(
+        &handle("main"),
+        extract_cursors_for_test(code)[0],
+        ImportFormat::Absolute,
+        true,
+        None,
+    );
+    assert!(completions.iter().any(|item| item.label == "published"));
+    assert!(completions.iter().any(|item| item.label == "custom"));
+    assert!(completions.iter().any(|item| item.label == "add"));
+    assert!(completions.iter().any(|item| item.label == "all"));
+    assert!(!completions.iter().any(|item| item.label == "_private"));
+    assert!(!completions.iter().any(|item| item.label == "delete"));
+}
+
+#[test]
 fn kwargs_completion_pydantic_constructor_ignores_inherited_unannotated_new() {
     let sqlmodel = r#"
 from typing import Any

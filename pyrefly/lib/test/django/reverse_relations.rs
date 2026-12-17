@@ -1344,3 +1344,366 @@ class Book(models.Model):
         state.commit_transaction(transaction, None);
     }
 }
+
+django_testcase!(
+    test_reverse_relation_custom_queryset_as_manager,
+    r#"
+from typing import assert_type
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+
+class BookQuerySet(models.QuerySet["Book"]):
+    def published(self) -> "BookQuerySet":
+        return self.filter(is_published=True)
+
+    def _private(self) -> int:
+        return 1
+
+    def qs_only(self) -> int:
+        return 1
+    qs_only.queryset_only = True  # type: ignore[missing-attribute]
+
+    def _exposed(self) -> int:
+        return 1
+    _exposed.queryset_only = False  # type: ignore[missing-attribute]
+
+class Author(models.Model):
+    name = models.CharField(max_length=10)
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    is_published = models.BooleanField(default=False)
+
+    objects = BookQuerySet.as_manager()
+
+def f(author: Author, books: RelatedManager[Book]) -> None:
+    assert_type(Book.objects.published(), BookQuerySet)
+    assert_type(author.books, RelatedManager[Book])
+    assert_type(author.books.published(), BookQuerySet)
+    assert_type(author.books.all(), BookQuerySet)
+    assert_type(author.books.get_queryset(), BookQuerySet)
+    assert_type(author.books.filter(is_published=True), BookQuerySet)
+    assert_type(author.books.all().published().get(), Book)
+    assert_type(author.books.db_manager(), RelatedManager[Book])
+    assert_type(author.books.db_manager().published(), BookQuerySet)
+    assert_type(author.books._exposed(), int)
+    assert_type(books.published(), BookQuerySet)
+    assert_type(books.all(), BookQuerySet)
+    author.books.add(Book())
+    author.books._private()  # E: Object of class `RelatedManager` has no attribute `_private`
+    author.books.qs_only()  # E: Object of class `RelatedManager` has no attribute `qs_only`
+    author.books.delete()  # E: Object of class `RelatedManager` has no attribute `delete`
+"#,
+);
+
+django_testcase!(
+    test_reverse_relation_from_queryset_and_custom_manager,
+    r#"
+from typing import Self, assert_type
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+
+class BookQuerySet(models.QuerySet["Book"]):
+    def published(self) -> "BookQuerySet":
+        return self.filter(is_published=True)
+
+    def shared(self) -> int:
+        return 1
+
+class SecondBookQuerySet(models.QuerySet["SecondBook"]):
+    def stale(self) -> int:
+        return 1
+
+class OtherQuerySet(models.QuerySet["SecondBook"]):
+    def other(self) -> int:
+        return 1
+
+class BookManager(models.Manager.from_queryset(BookQuerySet)):
+    def custom(self) -> str:
+        return "custom"
+
+    def shared(self) -> str:
+        return "manager"
+
+    def fluent(self) -> Self:
+        return self
+
+class SecondBookManager(models.Manager.from_queryset(SecondBookQuerySet)):
+    def custom(self) -> str:
+        return "custom"
+
+class PlainCustomManager(models.Manager["PlainBook"]):
+    def recent(self) -> int:
+        return 1
+
+class Author(models.Model):
+    name = models.CharField(max_length=10)
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    is_published = models.BooleanField(default=False)
+
+    objects = BookManager()
+
+class SecondBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="second_books")
+
+    objects = SecondBookManager.from_queryset(OtherQuerySet)()
+
+class PlainBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="plain_books")
+
+    objects = PlainCustomManager()
+
+author = Author()
+assert_type(author.books.published(), BookQuerySet)
+assert_type(author.books.all(), BookQuerySet)
+assert_type(author.books.custom(), str)
+assert_type(author.books.shared(), str)
+assert_type(author.books.fluent(), RelatedManager[Book])
+assert_type(author.books.fluent().published(), BookQuerySet)
+assert_type(author.books.db_manager(), RelatedManager[Book])
+
+assert_type(author.second_books.other(), int)
+assert_type(author.second_books.all(), OtherQuerySet)
+assert_type(author.second_books.custom(), str)
+author.second_books.stale()  # E: Object of class `RelatedManager` has no attribute `stale`
+
+assert_type(author.plain_books.recent(), int)
+assert_type(author.plain_books.all(), models.QuerySet[PlainBook, PlainBook])
+"#,
+);
+
+django_testcase!(
+    test_many_to_many_custom_queryset_and_uuid_pk,
+    r#"
+import uuid
+from typing import assert_type
+from django.db import models
+from django.db.models.fields.related_descriptors import ManyRelatedManager
+
+class TagQuerySet(models.QuerySet["Tag"]):
+    def popular(self) -> "TagQuerySet":
+        return self
+
+class ArticleQuerySet(models.QuerySet["Article"]):
+    def published(self) -> "ArticleQuerySet":
+        return self
+
+class Tag(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    objects = TagQuerySet.as_manager()
+
+class Article(models.Model):
+    tags = models.ManyToManyField(Tag, related_name="articles")
+    objects = ArticleQuerySet.as_manager()
+
+article = Article()
+tag = Tag()
+tag_id = uuid.uuid4()
+
+# Forward ManyRelatedManager preserves both TargetPkType and queryset methods
+assert_type(article.tags, ManyRelatedManager[Tag, models.Model])
+assert_type(article.tags.popular(), TagQuerySet)
+assert_type(article.tags.all(), TagQuerySet)
+assert_type(article.tags.db_manager().popular(), TagQuerySet)
+article.tags.add(tag_id)
+article.tags.add(42)  # E: Argument `Literal[42]` is not assignable to parameter `*objs` with type `Tag | UUID`
+article.tags.create(through_defaults={})
+article.tags.delete()  # E: Object of class `ManyRelatedManager` has no attribute `delete`
+
+# Reverse ManyRelatedManager also gets the source model's default manager queryset methods
+assert_type(tag.articles, ManyRelatedManager[Article, models.Model])
+assert_type(tag.articles.published(), ArticleQuerySet)
+assert_type(tag.articles.all(), ArticleQuerySet)
+tag.articles.create(through_defaults={})
+"#,
+);
+
+django_testcase!(
+    test_reverse_relation_default_manager_selection,
+    r#"
+from typing import Self, assert_type
+from django.db import models
+
+class Q[T: models.Model](models.QuerySet[T]):
+    def active(self) -> Self:
+        return self
+
+    def first_active(self) -> T:
+        return self.get()
+
+class Author(models.Model): ...
+
+# First declared manager (not named `objects`) becomes default manager
+class FirstCustom(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="first_custom")
+    active_objects = Q.as_manager()
+    objects = models.Manager()
+
+# Plain `objects` declared first takes precedence over a later custom manager
+class PlainFirst(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="plain_first")
+    objects = models.Manager()
+    active_objects = Q.as_manager()
+
+# Meta.default_manager_name overrides declaration order
+class ExplicitDefault(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="explicit_default")
+    objects = models.Manager()
+    active_objects = Q.as_manager()
+
+    class Meta:
+        default_manager_name = "active_objects"
+
+# Inherited generic queryset manager from abstract base model
+class AbstractBase(models.Model):
+    objects = Q.as_manager()
+
+    class Meta:
+        abstract = True
+
+class Inherited(AbstractBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="inherited")
+
+# Child overriding parent's custom manager with a plain manager resets default manager
+class ResetToPlain(AbstractBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="reset_to_plain")
+    objects = models.Manager()
+
+# Inherited Meta.default_manager_name from abstract base model
+class AbstractExplicitBase(models.Model):
+    objects = models.Manager()
+    active_objects = Q.as_manager()
+
+    class Meta:
+        abstract = True
+        default_manager_name = "active_objects"
+
+class InheritedExplicit(AbstractExplicitBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="inherited_explicit")
+
+author = Author()
+assert_type(author.first_custom.active(), Q[FirstCustom])
+assert_type(author.first_custom.first_active(), FirstCustom)
+assert_type(author.first_custom.all(), Q[FirstCustom])
+
+author.plain_first.active()  # E: Object of class `RelatedManager` has no attribute `active`
+assert_type(author.plain_first.all(), models.QuerySet[PlainFirst, PlainFirst])
+
+assert_type(author.explicit_default.active(), Q[ExplicitDefault])
+assert_type(author.explicit_default.all(), Q[ExplicitDefault])
+
+assert_type(author.inherited.active(), Q[Inherited])
+assert_type(author.inherited.first_active(), Inherited)
+assert_type(author.inherited.all(), Q[Inherited])
+
+author.reset_to_plain.active()  # E: Object of class `RelatedManager` has no attribute `active`
+assert_type(author.reset_to_plain.all(), models.QuerySet[ResetToPlain, ResetToPlain])
+
+assert_type(author.inherited_explicit.active(), Q[InheritedExplicit])
+assert_type(author.inherited_explicit.all(), Q[InheritedExplicit])
+"#,
+);
+
+django_testcase!(
+    test_reverse_relation_custom_queryset_annotate_aggregate_and_self_ref,
+    r#"
+from typing import assert_type
+from django.db import models
+from django.db.models import Count
+
+class NodeQuerySet(models.QuerySet["Node"]):
+    def roots(self) -> "NodeQuerySet":
+        return self.filter(parent__isnull=True)
+
+class Node(models.Model):
+    parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE, related_name="children")
+    objects = NodeQuerySet.as_manager()
+
+    def root_children(self) -> NodeQuerySet:
+        return self.children.roots()
+
+node = Node()
+assert_type(node.children.roots(), NodeQuerySet)
+assert_type(node.children.all(), NodeQuerySet)
+annotated = node.children.annotate(child_count=Count("children__id"))
+assert_type(annotated.roots(), NodeQuerySet)
+first = annotated.first()
+if first is not None:
+    assert_type(first.child_count, int)
+agg = node.children.aggregate(total=Count("id"))
+assert_type(agg["total"], int)
+"#,
+);
+
+#[test]
+fn test_reverse_relation_custom_manager_incremental() {
+    let mut env = django_env().with_django_model_modules(&["books"]);
+    env.add(
+        "author",
+        "from django.db.models import Model\nclass Author(Model): pass",
+    );
+    env.add("books", "");
+    env.add(
+        "main",
+        r#"
+from typing import assert_type
+from author import Author
+from books import BookQuerySet
+
+assert_type(Author().books.published(), BookQuerySet)
+assert_type(Author().books.all(), BookQuerySet)
+"#,
+    );
+    let main = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::memory(PathBuf::from("main.py")),
+        env.sys_info(),
+    );
+    let state = State::new(env.config_finder(), ThreadCount::Inline);
+    let variants = [
+        ("objects = BookQuerySet.as_manager()", 0),
+        ("objects = models.Manager()", 3),
+        (
+            "objects = models.Manager()\n    published_objects = BookQuerySet.as_manager()\n    class Meta:\n        default_manager_name = 'published_objects'",
+            0,
+        ),
+    ];
+    for (iteration, (manager_decl, expected_errors)) in variants.into_iter().enumerate() {
+        let mut transaction = state.new_committable_transaction(Require::Exports, None);
+        if iteration == 0 {
+            transaction.as_mut().set_memory(env.get_memory());
+        }
+        transaction.as_mut().set_memory(vec![(
+            PathBuf::from("books.py"),
+            Some(Arc::new(FileContents::from_source(format!(
+                r#"
+from django.db import models
+from author import Author
+
+class BookQuerySet(models.QuerySet["Book"]):
+    def published(self) -> "BookQuerySet":
+        return self
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    {manager_decl}
+"#
+            )))),
+        )]);
+        transaction
+            .as_mut()
+            .run(&[main.dupe()], Require::Everything, None);
+        let errors = transaction
+            .as_ref()
+            .get_errors([&main])
+            .collect_display_errors();
+        assert_eq!(
+            errors.len(),
+            expected_errors,
+            "iteration {iteration}: {errors:?}"
+        );
+        state.commit_transaction(transaction, None);
+    }
+}
