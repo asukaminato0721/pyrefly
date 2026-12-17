@@ -1385,6 +1385,7 @@ def wider_result[X: object](value: X, cb: Callable[[str], X]) -> None: ...
 
 bounded(identity)  # E: is not assignable
 bounded(bounded_identity)  # E: is not assignable
+bounded(lambda x: x)  # E: is not assignable
 assert_type(compatible(identity), str)
 assert_type(compatible(bounded_identity), str)
 wider_result("", int_result)
@@ -1417,7 +1418,7 @@ def normalize[N: int](value: N) -> N: ...
 @overload
 def normalize(value: bytes) -> bytes: ...
 def normalize(value: int | bytes) -> int | bytes: ...
-transform_all(["hello"], normalize)  # E: is not assignable to parameter `transform` with type `(str) -> str`
+transform_all(["hello"], normalize)  # E: While checking parameter `transform`: Overload type was not compatible with solved type variables: T = str
 assert_type(transform_all([1], normalize), list[int])
     "#,
 );
@@ -1436,6 +1437,49 @@ def normalize(value: int | str) -> int | str: ...
 
 assert_type(transform_all(["hello"], normalize), list[str])
 assert_type(transform_all([1], normalize), list[int])
+    "#,
+);
+
+testcase!(
+    test_overloaded_add_rejects_incompatible_bound,
+    r#"
+import operator
+from datetime import datetime, timedelta
+from typing import assert_type, overload
+
+class Hour:
+    @overload
+    def __add__[D: datetime](self, other: D, /) -> D: ...
+    @overload
+    def __add__[T: timedelta](self, other: T, /) -> T: ...
+    def __add__(self, other: datetime | timedelta, /) -> datetime | timedelta: ...
+    __radd__ = __add__
+
+class Timedelta(timedelta): ...
+
+def check(td: Timedelta, hour: Hour) -> None:
+    assert_type(hour + td, Timedelta)
+    assert_type(operator.add(td, hour), Timedelta)
+    "#,
+);
+
+testcase!(
+    test_generic_callback_respects_inferred_upper_bound,
+    r#"
+from typing import Callable, final
+
+@final
+class A: ...
+@final
+class B: ...
+
+def accept_a(x: A) -> None: ...
+def accept_b(x: B) -> None: ...
+def produce[X: A]() -> X: ...
+def link[T](consume: Callable[[T], None], produce: Callable[[], T]) -> None: ...
+
+link(accept_a, produce)
+link(accept_b, produce)  # E: is not assignable to parameter `produce`
     "#,
 );
 
