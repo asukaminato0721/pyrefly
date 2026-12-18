@@ -581,4 +581,106 @@ class A:
             actual.trim(),
         );
     }
+
+    /// Annotated `self.x: T` instance attributes preserve the written source annotation rather
+    /// than re-rendering the inferred type (which degrades to `Incomplete` for bare generics or
+    /// callables inside unions). See <https://github.com/pyrefly-org/pyrefly/issues/5320>.
+    #[test]
+    fn test_stubgen_annotated_instance_fields_preserve_source_annotation() {
+        let actual = run_stubgen(
+            r#"
+import asyncio
+from collections.abc import Callable
+
+
+class S:
+    rows_cls: list[dict] = []
+
+    def __init__(self) -> None:
+        self.task: asyncio.Task | None = None
+        self.rows: list[dict] = []
+        self.cb: Callable[[str], None] | None = None
+"#,
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+import asyncio
+from collections.abc import Callable
+
+
+class S:
+    rows_cls: list[dict]
+    cb: Callable[[str], None] | None
+    rows: list[dict]
+    task: asyncio.Task | None
+
+    def __init__(self) -> None: ...
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
+
+    /// Edge cases for source-annotated `self.x: T` attributes: bare `Final` falls back to the
+    /// inferred type, string forward refs (including concatenated strings) keep their original
+    /// source span, multi-line parenthesized annotations stay valid, and helper-method /
+    /// declaration-only / mixed annotations work consistently.
+    #[test]
+    fn test_stubgen_annotated_instance_fields_edge_cases() {
+        let actual = run_stubgen(
+            r#"
+from typing import Final
+
+
+class S:
+    def __init__(self, label: str) -> None:
+        self.bare_final: Final = 1
+        self.typed_final: Final[int] = 1
+        self.forward: "Other | None" = None
+        self.concat: "Other" " | None" = None
+        self.multi: (
+            int
+            | str
+        ) = 1
+        self.declared_only: list[dict]
+        self.inferred = label
+
+    def setup(self) -> None:
+        self.from_helper: list[dict] = []
+
+
+class Other:
+    pass
+"#,
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+from typing import Literal
+
+from typing import Final
+
+
+class S:
+    bare_final: Literal[1]
+    concat: "Other" " | None"
+    declared_only: list[dict]
+    forward: "Other | None"
+    from_helper: list[dict]
+    inferred: str
+    multi: (int
+            | str)
+    typed_final: Final[int]
+
+    def __init__(self, label: str) -> None: ...
+
+    def setup(self) -> None: ...
+
+
+class Other:
+    ...
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
 }
