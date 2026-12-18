@@ -2157,10 +2157,11 @@ impl<'a> BindingsBuilder<'a> {
                 Expr::Attribute(attr) => {
                     let mut attr = attr;
                     let attr_name = attr.attr.id.clone();
+                    let ann_range = x.annotation.range();
                     self.ensure_type(&mut x.annotation, self.annotation_evaluation());
                     self.check_final_in_loop(&x.annotation);
                     let ann_key = self.insert_binding(
-                        KeyAnnotation::AttrAnnotation(x.annotation.range()),
+                        KeyAnnotation::AttrAnnotation(ann_range),
                         BindingAnnotation::AnnotateExpr(
                             AnnotationTarget::AttrAssign(attr_name.clone()),
                             *x.annotation,
