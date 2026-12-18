@@ -6934,3 +6934,228 @@ Required._getitem  # E: Object of class `_SpecialForm` has no attribute `_getite
 TypeIs._getitem  # E: Object of class `_SpecialForm` has no attribute `_getitem`
     "#,
 );
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/369.
+testcase!(
+    test_weakref_in_init_subclass,
+    r#"
+from types import GetSetDescriptorType
+from typing import assert_type
+
+class Base:
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        assert_type(cls.__name__, str)
+        assert_type(cls.__qualname__, str)
+        assert_type(cls.__weakref__, GetSetDescriptorType)
+        print(cls.__type_params__)
+
+class Sub(Base):
+    pass
+
+assert_type(Base.__weakref__, GetSetDescriptorType)
+assert_type(Sub.__weakref__, GetSetDescriptorType)
+"#,
+);
+
+testcase!(
+    test_weakref_class_and_instance_access,
+    r#"
+from types import GetSetDescriptorType
+from typing import Any, assert_type
+
+class Base:
+    def check(self) -> None:
+        assert_type(self.__weakref__, Any)
+        assert_type(type(self).__weakref__, GetSetDescriptorType)
+
+b = Base()
+assert_type(Base.__weakref__, GetSetDescriptorType)
+assert_type(b.__weakref__, Any)
+b.__weakref__ = None  # E: Cannot set field `__weakref__`
+del b.__weakref__  # E: Cannot delete field `__weakref__`
+
+class ExplicitOverride:
+    __weakref__: int = 1
+
+assert_type(ExplicitOverride.__weakref__, int)
+assert_type(ExplicitOverride().__weakref__, int)
+"#,
+);
+
+testcase!(
+    test_weakref_slots_and_inheritance,
+    r#"
+from types import GetSetDescriptorType
+from typing import Any, assert_type
+
+class Unslotted:
+    pass
+
+class Slotted:
+    __slots__ = ("x",)
+
+class SlottedWithWeakref:
+    __slots__ = ("x", "__weakref__")
+
+class UnslottedSubOfSlotted(Slotted):
+    pass
+
+class SlottedSubOfSlotted(Slotted):
+    __slots__ = ("y",)
+
+class SlottedSubOfUnslotted(Unslotted):
+    __slots__ = ("y",)
+
+class SlottedSubOfWeakref(SlottedWithWeakref):
+    __slots__ = ("y",)
+
+Slotted.__weakref__  # E: Class `Slotted` has no class attribute `__weakref__`
+Slotted().__weakref__  # E: Object of class `Slotted` has no attribute `__weakref__`
+SlottedSubOfSlotted.__weakref__  # E: Class `SlottedSubOfSlotted` has no class attribute `__weakref__`
+SlottedSubOfSlotted().__weakref__  # E: Object of class `SlottedSubOfSlotted` has no attribute `__weakref__`
+
+assert_type(SlottedWithWeakref.__weakref__, GetSetDescriptorType)
+assert_type(SlottedWithWeakref().__weakref__, Any)
+SlottedWithWeakref().__weakref__ = None  # E: Cannot set field `__weakref__`
+
+assert_type(UnslottedSubOfSlotted.__weakref__, GetSetDescriptorType)
+assert_type(UnslottedSubOfSlotted().__weakref__, Any)
+assert_type(SlottedSubOfUnslotted.__weakref__, GetSetDescriptorType)
+assert_type(SlottedSubOfUnslotted().__weakref__, Any)
+assert_type(SlottedSubOfWeakref.__weakref__, GetSetDescriptorType)
+assert_type(SlottedSubOfWeakref().__weakref__, Any)
+"#,
+);
+
+testcase!(
+    test_weakref_builtins_and_special_classes,
+    r#"
+import enum
+from types import FunctionType, GetSetDescriptorType
+from typing import Any, NamedTuple, Protocol, TypedDict, assert_type
+
+# Builtins and C types in `types` do not have `__weakref__`.
+object.__weakref__  # E: Class `object` has no class attribute `__weakref__`
+type.__weakref__  # E: Class `type` has no class attribute `__weakref__`
+int.__weakref__  # E: Class `int` has no class attribute `__weakref__`
+str.__weakref__  # E: Class `str` has no class attribute `__weakref__`
+list.__weakref__  # E: Class `list` has no class attribute `__weakref__`
+dict.__weakref__  # E: Class `dict` has no class attribute `__weakref__`
+FunctionType.__weakref__  # E: Class `FunctionType` has no class attribute `__weakref__`
+
+# Subclasses of variable-size or weakref-in-C builtins do not get `__weakref__`.
+class IntSub(int):
+    pass
+
+class TupleSub(tuple[int, ...]):
+    pass
+
+class BytesSub(bytes):
+    pass
+
+class SetSub(set[int]):
+    pass
+
+class FrozensetSub(frozenset[int]):
+    pass
+
+class Meta(type):
+    pass
+
+class NT(NamedTuple):
+    x: int
+
+IntSub.__weakref__  # E: Class `IntSub` has no class attribute `__weakref__`
+TupleSub.__weakref__  # E: Class `TupleSub` has no class attribute `__weakref__`
+BytesSub.__weakref__  # E: Class `BytesSub` has no class attribute `__weakref__`
+SetSub.__weakref__  # E: Class `SetSub` has no class attribute `__weakref__`
+FrozensetSub.__weakref__  # E: Class `FrozensetSub` has no class attribute `__weakref__`
+Meta.__weakref__  # E: Class `Meta` has no class attribute `__weakref__`
+NT.__weakref__  # E: Class `NT` has no class attribute `__weakref__`
+
+# Subclasses of other builtins, classes with custom metaclasses, and enums do get `__weakref__`.
+class StrSub(str):
+    pass
+
+class SlottedStrSub(str):
+    __slots__ = ("x",)
+
+class DictSub(dict[str, int]):
+    pass
+
+class UsingMeta(metaclass=Meta):
+    pass
+
+class Color(enum.Enum):
+    RED = 1
+
+class IntColor(enum.IntEnum):
+    RED = 1
+
+assert_type(StrSub.__weakref__, GetSetDescriptorType)
+SlottedStrSub.__weakref__  # E: Class `SlottedStrSub` has no class attribute `__weakref__`
+assert_type(DictSub.__weakref__, GetSetDescriptorType)
+assert_type(UsingMeta.__weakref__, GetSetDescriptorType)
+assert_type(Color.__weakref__, GetSetDescriptorType)
+assert_type(IntColor.__weakref__, GetSetDescriptorType)
+
+# TypedDict has `__weakref__` on the class, but not on runtime `dict` instances.
+class TD(TypedDict):
+    x: int
+
+assert_type(TD.__weakref__, GetSetDescriptorType)
+td: TD = {"x": 1}
+td.__weakref__  # E: Object of class `TD` has no attribute `__weakref__`
+
+# Protocol class itself and nominal subclasses have `__weakref__`, but structural
+# `P` instances / `type[P]` values might be slotted classes.
+class P(Protocol):
+    x: int
+    def __init_subclass__(cls) -> None:
+        assert_type(cls.__weakref__, GetSetDescriptorType)
+    def method(self) -> None:
+        assert_type(self.__weakref__, Any)
+
+assert_type(P.__weakref__, GetSetDescriptorType)
+
+def f(p: P, cls: type[P]) -> None:
+    p.__weakref__  # E: Object of class `P` has no attribute `__weakref__`
+    cls.__weakref__  # E: Class `P` has no class attribute `__weakref__`
+"#,
+);
+
+testcase!(
+    test_weakref_typevar_and_super,
+    r#"
+from types import GetSetDescriptorType
+from typing import Any, assert_type
+
+class Base:
+    def bad_super(self) -> None:
+        super().__weakref__  # E: Object of class `object` has no attribute `__weakref__`
+
+class Sub(Base):
+    def ok_super(self) -> None:
+        assert_type(super().__weakref__, Any)
+        assert_type(super(Sub, Sub).__weakref__, GetSetDescriptorType)
+
+class Slotted:
+    __slots__ = ("x",)
+
+class SubOfSlotted(Slotted):
+    def bad_super(self) -> None:
+        super().__weakref__  # E: Object of class `Slotted` has no attribute `__weakref__`
+
+class TupleSubWithSuper(tuple[int, ...]):
+    def bad_super(self) -> None:
+        super().__weakref__  # E: Object of class `tuple` has no attribute `__weakref__`
+
+def f[T: Base](cls: type[T], x: T) -> None:
+    assert_type(cls.__weakref__, GetSetDescriptorType)
+    assert_type(x.__weakref__, Any)
+
+def g[T: Slotted](cls: type[T], x: T) -> None:
+    cls.__weakref__  # E: Class `Slotted` has no class attribute `__weakref__`
+    x.__weakref__  # E: Object of class `Slotted` has no attribute `__weakref__`
+"#,
+);
