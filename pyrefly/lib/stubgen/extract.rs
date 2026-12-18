@@ -40,7 +40,9 @@ use starlark_map::Hashed;
 use crate::alt::answers::Answers;
 use crate::annotation::format_annotation;
 use crate::binding::binding::Binding;
+use crate::binding::binding::ClassFieldDefinition;
 use crate::binding::binding::Key;
+use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClassField;
 use crate::binding::binding::KeyClassMetadata;
 use crate::binding::binding::KeyClassSynthesizedFields;
@@ -565,7 +567,24 @@ fn extract_instance_attr_stubs_from_class_fields(
         if !field.is_simple_instance_attribute() {
             continue;
         }
-        let Some(ann) = format_type(&field.ty(), ctx) else {
+        // Prefer the written source annotation (matching class-level and parameter
+        // annotations) unless it is a bare qualifier like `Final` without a type argument.
+        let ann = match &bindings.get(field_idx).definition {
+            ClassFieldDefinition::DefinedInMethod {
+                annotation: Some(ann_idx),
+                ..
+            } if answers
+                .get_idx(*ann_idx)
+                .is_some_and(|a| a.annotation.ty.is_some()) =>
+            {
+                let KeyAnnotation::AttrAnnotation(range) = bindings.idx_to_key(*ann_idx) else {
+                    unreachable!("DefinedInMethod annotations always use AttrAnnotation keys");
+                };
+                Some(expr_source_text(ctx.module_info, *range))
+            }
+            _ => format_type(&field.ty(), ctx),
+        };
+        let Some(ann) = ann else {
             continue;
         };
         out.push(StubVariable {
