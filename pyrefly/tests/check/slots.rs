@@ -1030,3 +1030,39 @@ class D:
     x = 1  # E: `x` in `__slots__` conflicts with a class variable
 "#,
 );
+
+testcase!(
+    test_slots_dataclass_weakref_slot,
+    r#"
+from dataclasses import dataclass
+from types import GetSetDescriptorType
+from typing import Any, Literal, assert_type
+
+@dataclass(slots=True)
+class NoWeakref:
+    x: int
+
+@dataclass(slots=True, weakref_slot=True)
+class WithWeakref:
+    x: int
+
+@dataclass
+class UnslottedDC:
+    x: int
+
+@dataclass(slots=True)
+class SlottedSubOfUnslotted(UnslottedDC):
+    y: int
+
+NoWeakref.__weakref__  # E: Class `NoWeakref` has no class attribute `__weakref__`
+NoWeakref(1).__weakref__  # E: Object of class `NoWeakref` has no attribute `__weakref__`
+
+assert_type(WithWeakref.__slots__, tuple[Literal["x"], Literal["__weakref__"]])
+assert_type(WithWeakref.__weakref__, GetSetDescriptorType)
+assert_type(WithWeakref(1).__weakref__, Any)
+WithWeakref(1).__weakref__ = None  # E: Cannot set field `__weakref__`
+
+assert_type(UnslottedDC.__weakref__, GetSetDescriptorType)
+assert_type(SlottedSubOfUnslotted.__weakref__, GetSetDescriptorType)
+"#,
+);
