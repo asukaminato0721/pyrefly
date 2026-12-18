@@ -1509,10 +1509,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         kw_only_by_class: &SmallMap<Class, SmallSet<Name>>,
     ) -> ClassSynthesizedField {
         let filtered_fields = self.iter_fields(cls, dataclass, false, kw_only_by_class);
-        let ts = filtered_fields
+        let mut ts: Vec<Type> = filtered_fields
             .iter()
             .map(|(name, _, _)| Lit::Str(name.as_str().into()).to_implicit_type())
             .collect();
+        if dataclass.kws.weakref_slot {
+            ts.push(Lit::Str(dunder::WEAKREF.as_str().into()).to_implicit_type());
+        }
         let ty = self.heap.mk_concrete_tuple(ts);
         ClassSynthesizedField::new(ty)
     }

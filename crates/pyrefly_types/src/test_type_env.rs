@@ -898,6 +898,7 @@ mod tests {
         stdlib.sentinel();
         stdlib.traceback_type();
         stdlib.function_type();
+        stdlib.getset_descriptor_type();
         stdlib.method_type();
         stdlib.module_type();
         stdlib.property();

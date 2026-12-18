@@ -175,6 +175,7 @@ pub const SETATTR: Name = Name::new_static("__setattr__");
 pub const SETITEM: Name = Name::new_static("__setitem__");
 pub const SLOTS: Name = Name::new_static("__slots__");
 pub const STR: Name = Name::new_static("__str__");
+pub const WEAKREF: Name = Name::new_static("__weakref__");
 
 pub const CONSTRUCTORS: &[Name] = &[NEW, INIT, INIT_SUBCLASS];
 

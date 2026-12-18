@@ -48,6 +48,8 @@ pub enum ReadOnlyReason {
     EnumMemberValue,
     /// Field is only reachable through `__getattr__`, and the class has no `__setattr__`
     Getattr,
+    /// Field is the implicit `__weakref__` descriptor on an instance
+    Weakref,
 }
 
 impl ReadOnlyReason {
@@ -86,6 +88,7 @@ impl ReadOnlyReason {
             ReadOnlyReason::Getattr => {
                 "This field is only accessible through `__getattr__`, and the class has no `__setattr__`".to_owned()
             }
+            ReadOnlyReason::Weakref => "The `__weakref__` attribute is read-only".to_owned(),
         }
     }
 }
