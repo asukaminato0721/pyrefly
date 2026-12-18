@@ -5,7 +5,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use pyrefly_derive::TypeEq;
 use ruff_python_ast::Expr;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::name::Name;
@@ -22,9 +21,105 @@ const FOREIGN_KEY: Name = Name::new_static("ForeignKey");
 const ONE_TO_ONE_FIELD: Name = Name::new_static("OneToOneField");
 const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
 const CHOICES: Name = Name::new_static("choices");
-const ABSTRACT: Name = Name::new_static("abstract");
-const APP_LABEL: Name = Name::new_static("app_label");
-const DEFAULT_RELATED_NAME: Name = Name::new_static("default_related_name");
+
+/// Direct `Meta.default_related_name` extracted from a model's class body.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum DjangoDefaultRelatedName {
+    /// No direct `Meta.default_related_name` (or explicitly `None`/`""`), so use the
+    /// usual `<model>_set` / `<model>` fallback.
+    #[default]
+    Implicit,
+    /// Direct `Meta.default_related_name` set to a non-empty string literal.
+    Literal(Box<str>),
+    /// Direct `Meta.default_related_name` disables or obscures the reverse accessor
+    /// (for example, a non-literal expression or a direct `abstract` assignment other than `False`).
+    Suppressed,
+}
+
+/// Read `Meta.default_related_name` from a `class Meta` declared directly in `body`.
+pub(crate) fn collect_django_default_related_name(body: &[Stmt]) -> DjangoDefaultRelatedName {
+    let mut meta_def = None;
+    for stmt in body {
+        match stmt {
+            Stmt::ClassDef(class_def) if class_def.name.id.as_str() == "Meta" => {
+                meta_def = Some(class_def);
+            }
+            Stmt::Assign(assign)
+                if assign
+                    .targets
+                    .iter()
+                    .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "Meta")) =>
+            {
+                meta_def = None;
+            }
+            Stmt::AnnAssign(ann)
+                if ann.value.is_some()
+                    && matches!(ann.target.as_ref(), Expr::Name(n) if n.id.as_str() == "Meta") =>
+            {
+                meta_def = None;
+            }
+            _ => {}
+        }
+    }
+    let Some(meta_def) = meta_def else {
+        return DjangoDefaultRelatedName::Implicit;
+    };
+
+    let classify_value = |value: &Expr| match value {
+        Expr::NoneLiteral(_) => DjangoDefaultRelatedName::Implicit,
+        Expr::StringLiteral(lit) if lit.value.is_empty() => DjangoDefaultRelatedName::Implicit,
+        Expr::StringLiteral(lit) => DjangoDefaultRelatedName::Literal(lit.value.to_str().into()),
+        _ => DjangoDefaultRelatedName::Suppressed,
+    };
+
+    let mut default_related_name = None;
+    let mut abstract_blocks_default = false;
+    for stmt in &meta_def.body {
+        match stmt {
+            Stmt::Assign(assign) => {
+                for target in &assign.targets {
+                    if let Expr::Name(name) = target {
+                        match name.id.as_str() {
+                            "default_related_name" => {
+                                default_related_name = Some(classify_value(&assign.value));
+                            }
+                            "abstract" => {
+                                abstract_blocks_default = !matches!(
+                                    assign.value.as_ref(),
+                                    Expr::BooleanLiteral(bl) if !bl.value
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Stmt::AnnAssign(ann) => {
+                if let Some(value) = &ann.value
+                    && let Expr::Name(name) = ann.target.as_ref()
+                {
+                    match name.id.as_str() {
+                        "default_related_name" => {
+                            default_related_name = Some(classify_value(value));
+                        }
+                        "abstract" => {
+                            abstract_blocks_default =
+                                !matches!(value.as_ref(), Expr::BooleanLiteral(bl) if !bl.value);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match default_related_name {
+        None | Some(DjangoDefaultRelatedName::Implicit) => DjangoDefaultRelatedName::Implicit,
+        Some(_) if abstract_blocks_default => DjangoDefaultRelatedName::Suppressed,
+        Some(default) => default,
+    }
+}
 
 /// Read explicit method-copy flags once, before class statements are consumed.
 pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
@@ -46,29 +141,6 @@ pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool
     flags
 }
 
-/// Value of a string-typed Django `Meta` option (`default_related_name` or `app_label`)
-/// extracted from a class body.
-#[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
-pub(crate) enum DjangoMetaString {
-    /// Explicitly unset (`None`, or `""` when empty string is treated as unset).
-    None,
-    /// Explicitly set to a string literal.
-    Literal(String),
-    /// Defined with a non-literal value; resolve from the `Meta` class member type.
-    Dynamic,
-}
-
-/// Django `Meta` options directly defined on a class.
-#[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
-pub(crate) struct DjangoMetaOptions {
-    /// Whether this class directly defines `abstract = True`.
-    pub(crate) is_abstract: bool,
-    /// The `default_related_name` option directly defined on this class, if any.
-    pub(crate) default_related_name: Option<DjangoMetaString>,
-    /// The `app_label` option directly defined on this class, if any.
-    pub(crate) app_label: Option<DjangoMetaString>,
-}
-
 /// Django-specific field information detected during binding phase.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DjangoFieldInfo {
@@ -80,38 +152,12 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) relation_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
-    /// Django `Meta` options (`abstract`, `default_related_name`, `app_label`) defined directly on this class.
-    pub(crate) meta_options: Option<Box<DjangoMetaOptions>>,
-}
-
-/// Extract a string-valued Django `Meta` option from a class field definition.
-/// Bare annotations (`DeclaredByAnnotation`) make no runtime assignment, so they return `None`
-/// and do not shadow inherited `Meta` options.
-fn extract_django_meta_string(
-    definition: &ClassFieldDefinition,
-    treat_empty_as_none: bool,
-) -> Option<DjangoMetaString> {
-    match definition {
-        ClassFieldDefinition::AssignedInBody { value, .. } => Some(match value.as_ref() {
-            ExprOrBinding::Expr(Expr::StringLiteral(lit)) => {
-                if treat_empty_as_none && lit.value.is_empty() {
-                    DjangoMetaString::None
-                } else {
-                    DjangoMetaString::Literal(lit.value.to_str().to_owned())
-                }
-            }
-            ExprOrBinding::Expr(Expr::NoneLiteral(_)) => DjangoMetaString::None,
-            _ => DjangoMetaString::Dynamic,
-        }),
-        ClassFieldDefinition::DefinedWithoutAssign { .. } => Some(DjangoMetaString::Dynamic),
-        _ => None,
-    }
 }
 
 impl<'a> BindingsBuilder<'a> {
     /// Extract Django field information from class body field definitions.
     /// Scans all fields assigned in the class body for Django-specific patterns
-    /// (primary_key, ForeignKey, choices, and `Meta` options).
+    /// (primary_key, ForeignKey, choices).
     pub(crate) fn extract_django_fields_from_class_body(
         &self,
         field_definitions: &SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
@@ -120,22 +166,7 @@ impl<'a> BindingsBuilder<'a> {
         let mut foreign_key_like_fields = Vec::new();
         let mut relation_fields = Vec::new();
         let mut fields_with_choices = Vec::new();
-        let mut meta_is_abstract = false;
-        let mut meta_default_related_name = None;
-        let mut meta_app_label = None;
         for (name, (definition, _range, _initialized)) in field_definitions.iter() {
-            if *name == ABSTRACT
-                && let ClassFieldDefinition::AssignedInBody { value, .. } = definition
-                && let ExprOrBinding::Expr(Expr::BooleanLiteral(bl)) = value.as_ref()
-            {
-                meta_is_abstract = bl.value;
-            }
-            if *name == DEFAULT_RELATED_NAME {
-                meta_default_related_name = extract_django_meta_string(definition, true);
-            }
-            if *name == APP_LABEL {
-                meta_app_label = extract_django_meta_string(definition, false);
-            }
             if let ClassFieldDefinition::AssignedInBody { value, .. } = definition
                 && let ExprOrBinding::Expr(e) = value.as_ref()
                 && let Some(call) = e.as_call_expr()
@@ -171,21 +202,11 @@ impl<'a> BindingsBuilder<'a> {
                 }
             }
         }
-        let meta_options =
-            (meta_is_abstract || meta_default_related_name.is_some() || meta_app_label.is_some())
-                .then(|| {
-                    Box::new(DjangoMetaOptions {
-                        is_abstract: meta_is_abstract,
-                        default_related_name: meta_default_related_name,
-                        app_label: meta_app_label,
-                    })
-                });
         DjangoFieldInfo {
             primary_key_field,
             foreign_key_like_fields,
             relation_fields,
             fields_with_choices,
-            meta_options,
         }
     }
 }

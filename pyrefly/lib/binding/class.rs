@@ -85,6 +85,7 @@ use crate::binding::binding::MethodSelfKind;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::CurrentIdx;
 use crate::binding::bindings::InitializedInClass;
+use crate::binding::django::collect_django_default_related_name;
 use crate::binding::django::collect_django_queryset_only;
 use crate::binding::expr::Evaluation;
 use crate::binding::expr::StaticUsage;
@@ -512,6 +513,7 @@ impl<'a> BindingsBuilder<'a> {
         }
         self.record_body_scope(&body, Some(class_indices.class_idx), legacy_tparams);
         let django_queryset_only = collect_django_queryset_only(&body);
+        let django_default_related_name = collect_django_default_related_name(&body);
         self.init_static_scope(&body, false);
         self.stmts(
             body,
@@ -671,7 +673,11 @@ impl<'a> BindingsBuilder<'a> {
                 django_relation_fields.push(field_idx);
             }
         }
-        self.record_django_relation_class(class_indices.class_idx, django_relation_fields);
+        self.record_django_relation_class(
+            class_indices.class_idx,
+            django_relation_fields,
+            django_default_related_name,
+        );
 
         // The decorators are applied once the class is created, before its name is bound.
         if !decorators.is_empty() {

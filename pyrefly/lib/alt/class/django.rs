@@ -59,9 +59,8 @@ use crate::alt::types::instance::Instance;
 use crate::binding::binding::BindingDjangoRelations;
 use crate::binding::binding::ClassFieldDefinition;
 use crate::binding::binding::ExprOrBinding;
+use crate::binding::django::DjangoDefaultRelatedName;
 use crate::binding::django::DjangoFieldInfo;
-use crate::binding::django::DjangoMetaOptions;
-use crate::binding::django::DjangoMetaString;
 use crate::error::collector::ErrorCollector;
 
 /// Django stubs use this attribute to specify the Python type that a field should infer to
@@ -175,9 +174,6 @@ fn has_keyword_true(call_expr: &ExprCall, name: &Name) -> bool {
 }
 
 const RELATED_NAME: Name = Name::new_static("related_name");
-const DEFAULT_RELATED_NAME: Name = Name::new_static("default_related_name");
-const APP_LABEL: Name = Name::new_static("app_label");
-const META: Name = Name::new_static("Meta");
 
 const RELATED_MANAGER: Name = Name::new_static("RelatedManager");
 
@@ -186,24 +182,6 @@ enum DjangoRelationKind {
     ForeignKey,
     OneToOne,
     ManyToMany,
-}
-
-enum MetaStringOption {
-    /// Option is unset (or `None`, or `""` when empty string is treated as unset).
-    Unset,
-    /// Option resolved to a concrete string value.
-    Literal(String),
-    /// Option is set to a dynamic or non-string value that cannot be statically resolved.
-    Unknown,
-}
-
-enum MetaDefaultRelatedName {
-    /// `Meta.default_related_name` is unset (or `None`/`""`); fall back to `<model>_set`/`<model>`.
-    Unset,
-    /// `Meta.default_related_name` resolved to a valid reverse accessor name.
-    Name(Name),
-    /// `Meta.default_related_name` disables reverse accessors (`"+"`), is invalid, or is dynamic.
-    Suppressed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2108,31 +2086,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if !self.get_metadata_for_class(source_class).is_django_model() {
                 continue;
             }
-            let direct_meta = self.django_direct_meta(source_class);
-            if direct_meta.as_ref().is_some_and(|meta_cls| {
-                self.get_metadata_for_class(meta_cls)
-                    .django_meta_options()
-                    .is_some_and(|opts| opts.is_abstract)
-            }) {
-                // Abstract models do not register reverse relations pointing to themselves.
-                continue;
-            }
-            let effective_meta = direct_meta.or_else(|| {
-                let mro = self.get_mro_for_class(source_class);
-                mro.ancestors_no_object().iter().find_map(|ancestor| {
-                    let ancestor_cls = ancestor.class_object();
-                    let meta_cls = self.django_direct_meta(ancestor_cls)?;
-                    let inherits_meta =
-                        !self.get_metadata_for_class(ancestor_cls).is_django_model()
-                            || self
-                                .get_metadata_for_class(&meta_cls)
-                                .django_meta_options()
-                                .is_some_and(|opts| opts.is_abstract);
-                    inherits_meta.then_some(meta_cls)
-                })
-            });
 
-            let mut meta_default_related_name = None;
             for field_idx in &candidate_class.fields {
                 let binding = self.bindings().get(*field_idx);
                 let ClassFieldDefinition::AssignedInBody { value, .. } = &binding.definition else {
@@ -2169,8 +2123,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     call_expr,
                     source_class,
                     relation_kind,
-                    effective_meta.as_ref(),
-                    &mut meta_default_related_name,
+                    &candidate_class.default_related_name,
                 ) else {
                     continue;
                 };
@@ -2227,111 +2180,49 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn django_direct_meta(&self, cls: &Class) -> Option<Class> {
-        let meta_field = self.get_non_synthesized_field_from_current_class_only(cls, &META)?;
-        match meta_field.ty() {
-            Type::ClassDef(meta_cls) => Some(meta_cls),
-            _ => None,
-        }
-    }
-
     fn django_related_name(
         &self,
         call_expr: &ExprCall,
         source_class: &Class,
         relation_kind: DjangoRelationKind,
-        effective_meta: Option<&Class>,
-        meta_default_related_name: &mut Option<MetaDefaultRelatedName>,
+        default_related_name: &DjangoDefaultRelatedName,
     ) -> Option<Name> {
-        match find_keyword(call_expr, &RELATED_NAME) {
+        let explicit_keyword = find_keyword(call_expr, &RELATED_NAME);
+        match explicit_keyword {
             Some(Expr::StringLiteral(lit)) if !lit.value.is_empty() => {
-                self.format_related_name(lit.value.to_str(), source_class, effective_meta)
+                return self.format_related_name(lit.value.to_str(), source_class, false);
             }
-            None | Some(Expr::NoneLiteral(_)) | Some(Expr::StringLiteral(_)) => {
-                let meta_default = meta_default_related_name.get_or_insert_with(|| {
-                    let Some(meta_class) = effective_meta else {
-                        return MetaDefaultRelatedName::Unset;
-                    };
-                    match self.resolve_django_meta_string(
-                        meta_class,
-                        &DEFAULT_RELATED_NAME,
-                        |opts| opts.default_related_name.as_ref(),
-                        true,
-                    ) {
-                        MetaStringOption::Unset => MetaDefaultRelatedName::Unset,
-                        MetaStringOption::Literal(raw) => {
-                            match self.format_related_name(&raw, source_class, effective_meta) {
-                                Some(name) => MetaDefaultRelatedName::Name(name),
-                                None => MetaDefaultRelatedName::Suppressed,
-                            }
-                        }
-                        MetaStringOption::Unknown => MetaDefaultRelatedName::Suppressed,
-                    }
-                });
-                match meta_default {
-                    MetaDefaultRelatedName::Name(name) => Some(name.clone()),
-                    MetaDefaultRelatedName::Suppressed => None,
-                    MetaDefaultRelatedName::Unset => {
-                        Some(self.django_default_related_name(source_class, relation_kind))
-                    }
-                }
-            }
-            _ => None,
+            None | Some(Expr::NoneLiteral(_) | Expr::StringLiteral(_)) => {}
+            _ => return None,
         }
-    }
-
-    /// Resolve a string option (`default_related_name` or `app_label`) along `meta_class`'s MRO.
-    fn resolve_django_meta_string(
-        &self,
-        meta_class: &Class,
-        attr_name: &Name,
-        extract: impl Fn(&DjangoMetaOptions) -> Option<&DjangoMetaString>,
-        treat_empty_as_unset: bool,
-    ) -> MetaStringOption {
-        let meta_mro = self.get_mro_for_class(meta_class);
-        let Some((defining_class, value)) = iter::once(meta_class)
-            .chain(
-                meta_mro
-                    .ancestors_no_object()
-                    .iter()
-                    .map(|a| a.class_object()),
-            )
-            .find_map(|cls| {
-                self.get_metadata_for_class(cls)
-                    .django_meta_options()
-                    .and_then(&extract)
-                    .map(|val| (*cls, val.clone()))
-            })
-        else {
-            return MetaStringOption::Unset;
-        };
-        match value {
-            DjangoMetaString::None => MetaStringOption::Unset,
-            DjangoMetaString::Literal(s) => {
-                if treat_empty_as_unset && s.is_empty() {
-                    MetaStringOption::Unset
-                } else {
-                    MetaStringOption::Literal(s)
-                }
+        match default_related_name {
+            DjangoDefaultRelatedName::Implicit => {
+                Some(self.django_default_related_name(source_class, relation_kind))
             }
-            DjangoMetaString::Dynamic => {
-                let Some(member) = self
-                    .get_non_synthesized_field_from_current_class_only(&defining_class, attr_name)
-                else {
-                    return MetaStringOption::Unknown;
-                };
-                match member.ty() {
-                    Type::None => MetaStringOption::Unset,
-                    Type::Literal(lit) => match &lit.value {
-                        Lit::Str(s) if treat_empty_as_unset && s.is_empty() => {
-                            MetaStringOption::Unset
-                        }
-                        Lit::Str(s) => MetaStringOption::Literal(s.as_str().to_owned()),
-                        _ => MetaStringOption::Unknown,
-                    },
-                    _ => MetaStringOption::Unknown,
+            DjangoDefaultRelatedName::Literal(raw) => {
+                if explicit_keyword.is_none() {
+                    let has_unpacked_kwargs = call_expr
+                        .arguments
+                        .keywords
+                        .iter()
+                        .any(|kw| kw.arg.is_none());
+                    let has_starred_args = call_expr
+                        .arguments
+                        .args
+                        .iter()
+                        .any(|arg| arg.is_starred_expr());
+                    let has_positional_related_name = match relation_kind {
+                        DjangoRelationKind::ForeignKey => call_expr.arguments.args.len() > 2,
+                        DjangoRelationKind::ManyToMany => call_expr.arguments.args.len() > 1,
+                        DjangoRelationKind::OneToOne => false,
+                    };
+                    if has_unpacked_kwargs || has_starred_args || has_positional_related_name {
+                        return None;
+                    }
                 }
+                self.format_related_name(raw, source_class, true)
             }
+            DjangoDefaultRelatedName::Suppressed => None,
         }
     }
 
@@ -2354,44 +2245,30 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         raw: &str,
         source_class: &Class,
-        effective_meta: Option<&Class>,
+        is_default_related_name: bool,
     ) -> Option<Name> {
         if raw.ends_with('+') {
             return None;
         }
 
         let class_name = source_class.name(self).as_str().to_lowercase();
-        let mut substituted = raw
-            .replace("%(class)s", &class_name)
-            .replace("%(model_name)s", &class_name);
-        if substituted.contains("%(app_label)s") {
-            let app_label = match effective_meta.map(|meta_cls| {
-                self.resolve_django_meta_string(
-                    meta_cls,
-                    &APP_LABEL,
-                    |opts| opts.app_label.as_ref(),
-                    false,
-                )
-            }) {
-                Some(MetaStringOption::Literal(label)) => Some(label),
-                Some(MetaStringOption::Unknown) => return None,
-                None | Some(MetaStringOption::Unset) => {
-                    let module_name = source_class.module_name();
-                    let mut module_parts = module_name.as_str().rsplit('.');
-                    let mut child = module_parts
-                        .next()
-                        .expect("rsplit always yields at least one element");
-                    let mut guessed = None;
-                    for parent in module_parts {
-                        if child == "models" {
-                            guessed = Some(parent.to_owned());
-                            break;
-                        }
-                        child = parent;
-                    }
-                    guessed
+        let mut substituted = raw.replace("%(class)s", &class_name);
+        if is_default_related_name {
+            substituted = substituted.replace("%(model_name)s", &class_name);
+        } else if substituted.contains("%(app_label)s") {
+            let module_name = source_class.module_name();
+            let mut module_parts = module_name.as_str().rsplit('.');
+            let mut child = module_parts
+                .next()
+                .expect("rsplit always yields at least one element");
+            let mut app_label = None;
+            for parent in module_parts {
+                if child == "models" {
+                    app_label = Some(parent);
+                    break;
                 }
-            };
+                child = parent;
+            }
             substituted = substituted.replace("%(app_label)s", &app_label?.to_lowercase());
         }
 

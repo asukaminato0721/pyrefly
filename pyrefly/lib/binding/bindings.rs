@@ -139,6 +139,7 @@ use crate::binding::binding::TypeLevelLambdaParameter;
 use crate::binding::binding::TypeParameter;
 use crate::binding::binding::WrittenFacetsId;
 use crate::binding::def_paths::DefPaths;
+use crate::binding::django::DjangoDefaultRelatedName;
 use crate::binding::expr::Evaluation;
 use crate::binding::expr::StaticUsage;
 use crate::binding::expr::TypeExpressionContext;
@@ -2083,11 +2084,13 @@ impl<'a> BindingsBuilder<'a> {
         &mut self,
         class_idx: Idx<KeyClass>,
         fields: Vec<Idx<KeyClassField>>,
+        default_related_name: DjangoDefaultRelatedName,
     ) {
         if !fields.is_empty() {
             self.django_relation_classes.push(DjangoRelationClass {
                 class_idx,
                 fields: fields.into_boxed_slice(),
+                default_related_name,
             });
         }
     }

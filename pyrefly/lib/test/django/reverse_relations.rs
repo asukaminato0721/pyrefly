@@ -939,11 +939,11 @@ assert_type(Editor().edited_books, RelatedManager[Book])
 );
 
 django_testcase!(
-    test_meta_default_related_name_unset_or_invalid,
+    test_meta_default_related_name_unset_annotated_or_invalid,
     r#"
 from django.db import models
 from django.db.models.fields.related_descriptors import RelatedManager
-from typing import Final, assert_type
+from typing import ClassVar, assert_type
 
 class Author(models.Model):
     pass
@@ -960,6 +960,24 @@ class EmptyBook(models.Model):
     class Meta:
         default_related_name = ""
 
+class BareAnnotatedBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name: str
+
+class BareClassVarBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name: ClassVar[str]
+
+class AnnotatedLiteralBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name: str = "typed_books"
+
 class InvalidBook(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
 
@@ -974,28 +992,21 @@ class DynamicBook(models.Model):
     class Meta:
         default_related_name = dynamic_name
 
-FINAL_NAME: Final = "final_books"
-
-class FinalBook(models.Model):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta:
-        default_related_name: Final = FINAL_NAME
-
 author = Author()
 assert_type(author.nonebook_set, RelatedManager[NoneBook])
 assert_type(author.emptybook_set, RelatedManager[EmptyBook])
+assert_type(author.bareannotatedbook_set, RelatedManager[BareAnnotatedBook])
+assert_type(author.bareclassvarbook_set, RelatedManager[BareClassVarBook])
+assert_type(author.typed_books, RelatedManager[AnnotatedLiteralBook])
+author.annotatedliteralbook_set  # E: `Author` has no attribute `annotatedliteralbook_set`
 author.invalidbook_set  # E: `Author` has no attribute `invalidbook_set`
 author.dynamicbook_set  # E: `Author` has no attribute `dynamicbook_set`
-assert_type(author.final_books, RelatedManager[FinalBook])
 "#,
 );
 
-testcase!(
+django_testcase!(
     test_meta_default_related_name_placeholders,
-    django_env_with_module(
-        "myapp.models",
-        r#"
+    r#"
 from django.db import models
 from django.db.models.fields.related_descriptors import RelatedManager
 from typing import assert_type
@@ -1007,7 +1018,7 @@ class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
 
     class Meta:
-        default_related_name = "%(app_label)s_%(model_name)s_related"
+        default_related_name = "%(model_name)s_items"
 
 class Article(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
@@ -1016,84 +1027,59 @@ class Article(models.Model):
         default_related_name = "%(class)s_items"
 
 author = Author()
-assert_type(author.myapp_book_related, RelatedManager[Book])
+assert_type(author.book_items, RelatedManager[Book])
 author.book_set  # E: `Author` has no attribute `book_set`
 assert_type(author.article_items, RelatedManager[Article])
 author.article_set  # E: `Author` has no attribute `article_set`
+"#,
+);
+
+// `%(app_label)s` in `Meta.default_related_name` is intentionally left unsupported rather than
+// guessing from the module name, since `AppConfig.label` or `Meta.app_label` can differ.
+testcase!(
+    bug = "%(app_label)s in Meta.default_related_name is not resolved",
+    test_meta_default_related_name_app_label_not_guessed,
+    django_env_with_module(
+        "catalog.models",
+        r#"
+from django.db import models
+
+class Author(models.Model):
+    pass
+
+class LabeledBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "store"
+        default_related_name = "%(app_label)s_%(model_name)s_items"
+
+class PackageBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        default_related_name = "%(app_label)s_%(model_name)s_items"
+
+author = Author()
+author.store_labeledbook_items  # E: `Author` has no attribute `store_labeledbook_items`
+author.catalog_labeledbook_items  # E: `Author` has no attribute `catalog_labeledbook_items`
+author.labeledbook_set  # E: `Author` has no attribute `labeledbook_set`
+author.catalog_packagebook_items  # E: `Author` has no attribute `catalog_packagebook_items`
+author.packagebook_set  # E: `Author` has no attribute `packagebook_set`
 "#,
     ),
     "",
 );
 
 django_testcase!(
-    test_meta_default_related_name_inheritance,
+    test_meta_default_related_name_abstract,
     r#"
 from django.db import models
 from django.db.models.fields.related_descriptors import RelatedManager
 from typing import assert_type
 
-class Author(models.Model):
-    pass
-
-class AbstractBase(models.Model):
-    class Meta:
-        abstract = True
-        default_related_name = "%(model_name)s_items"
-
-# Concrete child without Meta inherits abstract parent's Meta.
-class InheritedBook(AbstractBase):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-# Concrete child with its own Meta (not subclassing parent Meta) does not inherit it.
-class OwnMetaBook(AbstractBase):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta:
-        ordering = ["id"]
-
-# Concrete child whose Meta explicitly subclasses parent Meta inherits default_related_name.
-class SubclassMetaBook(AbstractBase):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta(AbstractBase.Meta):
-        ordering = ["id"]
-
-# Explicitly setting default_related_name = None overrides an inherited Meta option.
-class NullableBaseMeta:
-    default_related_name: str | None = "%(model_name)s_items"
-
-class ResetMetaBook(models.Model):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta(NullableBaseMeta):
-        default_related_name = None
-
-# Concrete parent Meta is popped by Django and not inherited by concrete subclasses.
-class ConcreteParent(models.Model):
-    class Meta:
-        default_related_name = "parent_books"
-
-class ConcreteChild(ConcreteParent):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-author = Author()
-assert_type(author.inheritedbook_items, RelatedManager[InheritedBook])
-author.inheritedbook_set  # E: `Author` has no attribute `inheritedbook_set`
-assert_type(author.ownmetabook_set, RelatedManager[OwnMetaBook])
-author.ownmetabook_items  # E: `Author` has no attribute `ownmetabook_items`
-assert_type(author.subclassmetabook_items, RelatedManager[SubclassMetaBook])
-author.subclassmetabook_set  # E: `Author` has no attribute `subclassmetabook_set`
-assert_type(author.resetmetabook_set, RelatedManager[ResetMetaBook])
-author.resetmetabook_items  # E: `Author` has no attribute `resetmetabook_items`
-assert_type(author.concretechild_set, RelatedManager[ConcreteChild])
-author.parent_books  # E: `Author` has no attribute `parent_books`
-"#,
-);
-
-django_testcase!(
-    test_meta_default_related_name_abstract_model_skipped,
-    r#"
-from django.db import models
+def abstract_flag() -> bool:
+    return True
 
 class Author(models.Model):
     pass
@@ -1105,56 +1091,108 @@ class AbstractSource(models.Model):
         abstract = True
         default_related_name = "%(model_name)s_items"
 
-class AbstractDefault(models.Model):
+class UnknownAbstract(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
 
     class Meta:
-        abstract = True
+        abstract = abstract_flag()
+        default_related_name = "unknown_abstract_books"
 
-class Volume(AbstractSource):
-    pass
+class ExplicitConcrete(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        abstract = False
+        default_related_name = "concrete_books"
+
+class AbstractFixed(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="fixed_items")
+
+    class Meta:
+        abstract = True
+        default_related_name = "ignored_default"
 
 author = Author()
 author.abstractsource_items  # E: `Author` has no attribute `abstractsource_items`
 author.abstractsource_set  # E: `Author` has no attribute `abstractsource_set`
-author.abstractdefault_set  # E: `Author` has no attribute `abstractdefault_set`
+author.unknown_abstract_books  # E: `Author` has no attribute `unknown_abstract_books`
+author.unknownabstract_set  # E: `Author` has no attribute `unknownabstract_set`
+assert_type(author.concrete_books, RelatedManager[ExplicitConcrete])
+author.explicitconcrete_set  # E: `Author` has no attribute `explicitconcrete_set`
+assert_type(author.fixed_items, RelatedManager[AbstractFixed])
 "#,
 );
 
+// Unrelated kwargs unpacked on a model with no `Meta.default_related_name` keep the existing
+// `<model>_set` fallback.
 django_testcase!(
-    test_meta_default_related_name_annotation_only_does_not_shadow,
+    test_unrelated_kwargs_without_meta_keeps_fallback,
     r#"
 from django.db import models
 from django.db.models.fields.related_descriptors import RelatedManager
-from typing import assert_type
+from typing import Any, assert_type
 
 class Author(models.Model):
     pass
 
-class BaseMeta:
-    default_related_name: str = "essays"
-
-class Essay(models.Model):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta(BaseMeta):
-        default_related_name: str
+opts: dict[str, Any] = {"null": True}
 
 class Note(models.Model):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, **opts)
 
-    class Meta:
-        default_related_name: str
-
-author = Author()
-assert_type(author.essays, RelatedManager[Essay])
-author.essay_set  # E: `Author` has no attribute `essay_set`
-assert_type(author.note_set, RelatedManager[Note])
+assert_type(Author().note_set, RelatedManager[Note])
 "#,
 );
 
+// Positional and unpacked `related_name` arguments are not statically extracted,
+// but they suppress synthesizing a replacement name from `Meta.default_related_name`.
 django_testcase!(
-    test_meta_app_label_standalone_module,
+    bug = "Positional and unpacked related_name arguments suppress synthesis instead of inferring",
+    test_meta_default_related_name_positional_and_unpacked_args,
+    r#"
+from django.db import models
+from typing import Any
+
+class Author(models.Model):
+    pass
+
+class Tag(models.Model):
+    pass
+
+opts: dict[str, Any] = {"related_name": "unpacked_books"}
+
+class PositionalBook(models.Model):
+    author = models.ForeignKey(Author, models.CASCADE, "other_books")
+    tags = models.ManyToManyField(Tag, "other_tag_books")
+
+    class Meta:
+        default_related_name = "books"
+
+class UnpackedBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, **opts)
+
+    class Meta:
+        default_related_name = "unpacked_default"
+
+author = Author()
+author.books  # E: `Author` has no attribute `books`
+author.positionalbook_set  # E: `Author` has no attribute `positionalbook_set`
+author.other_books  # E: `Author` has no attribute `other_books`
+author.unpacked_default  # E: `Author` has no attribute `unpacked_default`
+author.unpackedbook_set  # E: `Author` has no attribute `unpackedbook_set`
+author.unpacked_books  # E: `Author` has no attribute `unpacked_books`
+tag = Tag()
+tag.books  # E: `Tag` has no attribute `books`
+tag.positionalbook_set  # E: `Tag` has no attribute `positionalbook_set`
+tag.other_tag_books  # E: `Tag` has no attribute `other_tag_books`
+"#,
+);
+
+// Inherited `Meta.default_related_name` is not resolved; only a `class Meta` declared directly
+// on the source model is read.
+django_testcase!(
+    bug = "Inherited Meta.default_related_name is not resolved",
+    test_meta_default_related_name_inherited_meta_not_resolved,
     r#"
 from django.db import models
 from django.db.models.fields.related_descriptors import RelatedManager
@@ -1163,111 +1201,47 @@ from typing import assert_type
 class Author(models.Model):
     pass
 
-class Article(models.Model):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-    coauthor = models.ForeignKey(
-        Author,
-        on_delete=models.CASCADE,
-        related_name="%(app_label)s_%(model_name)s_coauthored",
-    )
-
+class AbstractBase(models.Model):
     class Meta:
-        app_label = "Library"
-        default_related_name = "%(app_label)s_%(model_name)s_items"
+        abstract = True
+        default_related_name = "%(model_name)s_items"
+
+class InheritedBook(AbstractBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+class SubclassMetaBook(AbstractBase):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta(AbstractBase.Meta):
+        ordering = ["id"]
 
 author = Author()
-assert_type(author.library_article_items, RelatedManager[Article])
-assert_type(author.library_article_coauthored, RelatedManager[Article])
-author.article_set  # E: `Author` has no attribute `article_set`
+assert_type(author.inheritedbook_set, RelatedManager[InheritedBook])
+author.inheritedbook_items  # E: `Author` has no attribute `inheritedbook_items`
+assert_type(author.subclassmetabook_set, RelatedManager[SubclassMetaBook])
+author.subclassmetabook_items  # E: `Author` has no attribute `subclassmetabook_items`
 "#,
 );
 
-testcase!(
-    test_meta_app_label_overrides_module_name,
-    django_env_with_module(
-        "catalog.models",
-        r#"
-from django.db import models
-from django.db.models.fields.related_descriptors import RelatedManager
-from typing import assert_type
-
-class Author(models.Model):
-    pass
-
-class Article(models.Model):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta:
-        app_label = "library"
-        default_related_name = "%(app_label)s_%(model_name)s_items"
-
-dynamic_app: str = "library"
-
-class DynamicAppArticle(models.Model):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta:
-        app_label = dynamic_app
-        default_related_name = "%(app_label)s_%(model_name)s_items"
-
-class NoneAppArticle(models.Model):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta:
-        app_label = None
-        default_related_name = "%(app_label)s_%(model_name)s_items"
-
-author = Author()
-assert_type(author.library_article_items, RelatedManager[Article])
-author.catalog_article_items  # E: `Author` has no attribute `catalog_article_items`
-author.catalog_dynamicapparticle_items  # E: `Author` has no attribute `catalog_dynamicapparticle_items`
-author.dynamicapparticle_set  # E: `Author` has no attribute `dynamicapparticle_set`
-assert_type(author.catalog_noneapparticle_items, RelatedManager[NoneAppArticle])
-"#,
-    ),
-    "",
-);
-
+// Consumer imports only the target model (`Author`) and discovers `Book` solely via
+// `django_model_modules`, verifying incremental propagation of renames, `"+"`, and `None` resets.
 #[test]
-fn test_meta_default_related_name_cross_module_and_incremental() {
+fn test_meta_default_related_name_incremental_without_source_import() {
     let mut env = django_env().with_django_model_modules(&["books"]);
     env.add(
         "author",
         "from django.db.models import Model\nclass Author(Model): pass",
     );
-    env.add(
-        "base",
-        r#"
-from django.db import models
-
-class AbstractBase(models.Model):
-    class Meta:
-        abstract = True
-        default_related_name = "books"
-"#,
-    );
-    env.add(
-        "books",
-        r#"
-from django.db import models
-from author import Author
-from base import AbstractBase
-
-class Book(AbstractBase):
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-"#,
-    );
+    env.add("books", "");
     env.add(
         "main",
         r#"
-from typing import assert_type
-from django.db.models.fields.related_descriptors import RelatedManager
 from author import Author
-from books import Book
 
-assert_type(Author().books, RelatedManager[Book])
-assert_type(Author().works, RelatedManager[Book])
-assert_type(Author().book_set, RelatedManager[Book])
+a = Author()
+a.books.all()
+a.works.all()
+a.book_set.all()
 "#,
     );
     let main = Handle::new(
@@ -1289,14 +1263,16 @@ assert_type(Author().book_set, RelatedManager[Book])
             transaction.as_mut().set_memory(env.get_memory());
         }
         transaction.as_mut().set_memory(vec![(
-            PathBuf::from("base.py"),
+            PathBuf::from("books.py"),
             Some(Arc::new(FileContents::from_source(format!(
                 r#"
 from django.db import models
+from author import Author
 
-class AbstractBase(models.Model):
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
     class Meta:
-        abstract = True
         default_related_name = {default_name}
 "#
             )))),
@@ -1312,31 +1288,18 @@ class AbstractBase(models.Model):
             .into_iter()
             .filter(|attr| Some(*attr) != active_attr)
             .collect();
-        let mut actual_missing = Vec::new();
-        let mut assert_type_errors = 0;
-        for error in &errors {
-            match error.error_kind() {
-                ErrorKind::MissingAttribute => {
-                    for attr in ["books", "works", "book_set"] {
-                        if error.msg().contains(&format!("has no attribute `{attr}`")) {
-                            actual_missing.push(attr);
-                        }
-                    }
-                }
-                ErrorKind::AssertType => {
-                    assert!(error.msg().contains("assert_type(Unknown,"), "{error:?}");
-                    assert_type_errors += 1;
-                }
-                _ => panic!("unexpected diagnostic: {error:?}"),
-            }
-        }
+        let actual_missing: Vec<&str> = errors
+            .iter()
+            .map(|error| {
+                assert_eq!(error.error_kind(), ErrorKind::MissingAttribute, "{error:?}");
+                ["books", "works", "book_set"]
+                    .into_iter()
+                    .find(|attr| error.msg().contains(&format!("has no attribute `{attr}`")))
+                    .unwrap_or_else(|| panic!("unexpected missing attribute: {error:?}"))
+            })
+            .collect();
         assert_eq!(
             actual_missing, expected_missing,
-            "iteration {iteration} ({default_name}): {errors:?}"
-        );
-        assert_eq!(
-            assert_type_errors,
-            expected_missing.len(),
             "iteration {iteration} ({default_name}): {errors:?}"
         );
         state.commit_transaction(transaction, None);
