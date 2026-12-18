@@ -5955,12 +5955,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ) {
             return Some(FoundClassAttribute::synthesized(attribute));
         }
-        member.map(|member| {
-            FoundClassAttribute::declared(
-                self.as_instance_attribute(name, member.value.as_ref(), instance),
-                member.defining_class,
-            )
-        })
+        member
+            .map(|member| {
+                FoundClassAttribute::declared(
+                    self.as_instance_attribute(name, member.value.as_ref(), instance),
+                    member.defining_class,
+                )
+            })
+            .or_else(|| {
+                if !matches!(instance.kind, InstanceKind::SelfType)
+                    && self
+                        .get_metadata_for_class(cls.class_object())
+                        .is_protocol()
+                {
+                    return None;
+                }
+                self.get_implicit_weakref_attribute(cls.class_object(), name, false)
+            })
     }
 
     pub(crate) fn get_protocol_attribute(
@@ -6131,6 +6142,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     member.defining_class,
                 )
             })
+            .or_else(|| {
+                if self
+                    .get_metadata_for_class(upper_bound.class_object())
+                    .is_protocol()
+                {
+                    return None;
+                }
+                self.get_implicit_weakref_attribute(upper_bound.class_object(), name, false)
+            })
     }
 
     /// Get a non-field attribute of a TypedDict instance. TypedDict fields are dict key
@@ -6229,8 +6249,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let obj = match super_obj {
             SuperObj::Instance(obj, _) | SuperObj::Class(obj, _) => obj,
         };
-        let member =
-            self.get_super_class_member(obj.class_object(), Some(start_lookup_cls), name)?;
+        let Some(member) =
+            self.get_super_class_member(obj.class_object(), Some(start_lookup_cls), name)
+        else {
+            if name != &dunder::WEAKREF {
+                return None;
+            }
+            let runtime_ancestors = self.runtime_non_builtin_ancestors(obj.class_object());
+            let has_weakref = self
+                .get_mro_for_class(obj.class_object())
+                .ancestors_no_object()
+                .iter()
+                .skip_while(|ancestor| *ancestor != start_lookup_cls)
+                .any(|ancestor| {
+                    runtime_ancestors.contains(ancestor.class_object())
+                        && self.class_defines_implicit_weakref(ancestor.class_object())
+                });
+            return has_weakref.then(|| {
+                self.implicit_weakref_found_attribute(matches!(super_obj, SuperObj::Class(..)))
+            });
+        };
         let attr = if let Some(reason) = self.super_method_needs_impl_reason(&member) {
             ClassAttribute::no_access(reason)
         } else {
@@ -6324,6 +6362,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     member.defining_class,
                 )
             })
+            .or_else(|| {
+                // `type[P]` for a protocol `P` may hold a structural implementor that does not
+                // define `__weakref__`, whereas `P` itself (`ClassDef`) and nominal subclasses
+                // (`SelfType`) do.
+                if matches!(cls, ClassBase::ClassType(_) | ClassBase::Quantified(..))
+                    && self
+                        .get_metadata_for_class(cls.class_object())
+                        .is_protocol()
+                {
+                    return None;
+                }
+                self.get_implicit_weakref_attribute(cls.class_object(), name, true)
+            })
     }
 
     pub(crate) fn get_bounded_quantified_class_attribute(
@@ -6343,6 +6394,113 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     member.defining_class,
                 )
             })
+            .or_else(|| {
+                if self
+                    .get_metadata_for_class(class.class_object())
+                    .is_protocol()
+                {
+                    return None;
+                }
+                self.get_implicit_weakref_attribute(class.class_object(), name, true)
+            })
+    }
+
+    /// Whether `cls` lives in a built-in/C type module whose typeshed base classes (such as
+    /// `typing.Sequence` on `builtins.tuple`) are structural typing stubs rather than runtime
+    /// superclasses.
+    fn is_builtin_without_weakref(cls: &Class) -> bool {
+        let module_name = cls.module_name();
+        module_name == ModuleName::builtins() || module_name == ModuleName::types()
+    }
+
+    /// Collects `cls` and all of its runtime ancestors by walking direct base classes and
+    /// stopping at `builtins`/`types` classes, so typeshed's virtual ABC bases on built-in
+    /// types (e.g., `Sequence` on `tuple`) are not treated as runtime superclasses.
+    fn runtime_non_builtin_ancestors(&self, cls: &Class) -> SmallSet<Class> {
+        let mut visited = SmallSet::new();
+        let mut stack = vec![cls.dupe()];
+        while let Some(c) = stack.pop() {
+            if Self::is_builtin_without_weakref(&c) || !visited.insert(c.dupe()) {
+                continue;
+            }
+            for base in self.get_metadata_for_class(&c).base_class_objects() {
+                stack.push(base.dupe());
+            }
+        }
+        visited
+    }
+
+    /// Whether `cls` itself synthesizes CPython's implicit `__weakref__` descriptor.
+    ///
+    /// CPython adds `__weakref__` to a Python class unless it is a built-in/C type,
+    /// inherits from a C base that forbids a Python `__weakref__` descriptor (`int`,
+    /// `tuple`, `bytes`, `type`, `set`, `frozenset`), or defines `__slots__` (explicitly
+    /// or via `@dataclass(slots=True)`) without including `__weakref__`.
+    fn class_defines_implicit_weakref(&self, cls: &Class) -> bool {
+        if Self::is_builtin_without_weakref(cls) {
+            return false;
+        }
+        let metadata = self.get_metadata_for_class(cls);
+        if metadata.named_tuple_metadata().is_some()
+            || metadata.is_new_type()
+            || metadata.is_metaclass()
+        {
+            return false;
+        }
+        let mro = self.get_mro_for_class(cls);
+        if mro.ancestors_no_object().iter().any(|ancestor| {
+            matches!(
+                ancestor.class_object().known(),
+                Some(
+                    KnownClass::Int
+                        | KnownClass::Tuple
+                        | KnownClass::Bytes
+                        | KnownClass::Type
+                        | KnownClass::Set
+                        | KnownClass::FrozenSet
+                )
+            )
+        }) {
+            return false;
+        }
+        if metadata.has_local_dataclass_slots_request()
+            && !metadata.has_explicit_slots()
+            && let Some(dc) = metadata.dataclass_metadata()
+        {
+            return dc.kws.weakref_slot || dc.fields.contains_key(&dunder::WEAKREF);
+        }
+        match metadata.slots_info() {
+            Some(slots) => slots.names.contains(&dunder::WEAKREF),
+            None => true,
+        }
+    }
+
+    fn implicit_weakref_found_attribute(&self, is_class_access: bool) -> FoundClassAttribute {
+        let attr = if is_class_access {
+            ClassAttribute::read_write(
+                self.heap
+                    .mk_class_type(self.stdlib.getset_descriptor_type().clone()),
+            )
+        } else {
+            ClassAttribute::read_only(self.heap.mk_any_explicit(), ReadOnlyReason::Weakref)
+        };
+        FoundClassAttribute::synthesized(attr)
+    }
+
+    fn get_implicit_weakref_attribute(
+        &self,
+        cls: &Class,
+        name: &Name,
+        is_class_access: bool,
+    ) -> Option<FoundClassAttribute> {
+        if name != &dunder::WEAKREF {
+            return None;
+        }
+        let has_weakref = self
+            .runtime_non_builtin_ancestors(cls)
+            .iter()
+            .any(|ancestor| self.class_defines_implicit_weakref(ancestor));
+        has_weakref.then(|| self.implicit_weakref_found_attribute(is_class_access))
     }
 
     pub(crate) fn field_is_inherited_from(

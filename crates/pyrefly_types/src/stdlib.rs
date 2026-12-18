@@ -122,6 +122,7 @@ pub struct Stdlib {
     /// Moved from `_typeshed` to `types` in 3.10.
     none_type: StdlibResult<ClassType>,
     function_type: StdlibResult<ClassType>,
+    getset_descriptor_type: StdlibResult<ClassType>,
     /// The class of the values that `typing.NewType` returns.
     new_type: StdlibResult<ClassType>,
     method_type: StdlibResult<ClassType>,
@@ -312,6 +313,7 @@ impl Stdlib {
             },
             traceback_type: lookup_concrete(types, "TracebackType"),
             function_type: lookup_concrete(types, "FunctionType"),
+            getset_descriptor_type: lookup_concrete(types, "GetSetDescriptorType"),
             new_type: lookup_concrete(typing, "NewType"),
             method_type: lookup_concrete(types, "MethodType"),
             module_type: lookup_concrete(types, "ModuleType"),
@@ -691,6 +693,10 @@ impl Stdlib {
 
     pub fn function_type(&self) -> &ClassType {
         Self::primitive(&self.function_type)
+    }
+
+    pub fn getset_descriptor_type(&self) -> &ClassType {
+        Self::primitive(&self.getset_descriptor_type)
     }
 
     pub fn new_type(&self) -> &ClassType {

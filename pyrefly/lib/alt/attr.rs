@@ -1454,6 +1454,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             for name in dc.fields.keys() {
                 names.insert(name.clone());
             }
+            if dc.kws.weakref_slot {
+                names.insert(dunder::WEAKREF);
+            }
             return Some((names, has_dict));
         }
         let slots = metadata.slots_info()?;

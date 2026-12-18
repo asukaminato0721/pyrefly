@@ -319,6 +319,7 @@ pub struct DataclassKeywords {
     pub eq: bool,
     pub unsafe_hash: bool,
     pub slots: bool,
+    pub weakref_slot: bool,
     /// are extra fields allowed? appears as an actual keyword in pydantic models, while implicitly false in dataclasses
     pub extra: bool,
     /// Are field types strictly enforced? Pydantic models have "lax" and "strict" modes that determine whether type
@@ -344,6 +345,7 @@ impl DataclassKeywords {
     const UNSAFE_HASH: Name = Name::new_static("unsafe_hash");
     const HASH: Name = Name::new_static("hash");
     const SLOTS: Name = Name::new_static("slots");
+    const WEAKREF_SLOT: Name = Name::new_static("weakref_slot");
     const STRICT: Name = Name::new_static("strict");
     const AUTO_ATTRIBS: Name = Name::new_static("auto_attribs");
 
@@ -380,6 +382,7 @@ impl DataclassKeywords {
                 .unwrap_or(defaults.eq_default),
             unsafe_hash: map.get_bool(&Self::UNSAFE_HASH).unwrap_or(false),
             slots: map.get_bool(&Self::SLOTS).unwrap_or(false),
+            weakref_slot: map.get_bool(&Self::WEAKREF_SLOT).unwrap_or(false),
             extra: false,
             strict: map.get_bool(&Self::STRICT).unwrap_or(strict_default),
             // Explicit value only; the per-decorator default is resolved in
