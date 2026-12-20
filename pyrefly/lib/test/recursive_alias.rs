@@ -326,14 +326,76 @@ not x
 testcase!(
     test_cyclic_no_base_case,
     r#"
-# These have no base case — they are either uninhabited or inhabited only by nestings of empty containers.
-type A = list[A]  # E: cyclic self-reference in `A`
-type B = dict[B, B]  # E: cyclic self-reference in `B`
+# Fixed-length tuple cycles with no base case are uninhabited.
 type C = tuple[int, C]  # E: cyclic self-reference in `C`
-type D = tuple[D, ...]  # E: cyclic self-reference in `D`
-type E = list[list[E]]  # E: cyclic self-reference in `E`
-type F = tuple[list[F]]  # E: cyclic self-reference in `F`
-type G = list[G] | tuple[G, ...]  # E: cyclic self-reference in `G`
+type D = tuple[tuple[D]]  # E: cyclic self-reference in `D`
+type E = tuple[E] | tuple[tuple[E]]  # E: cyclic self-reference in `E`
+type F = tuple[int, *F]  # E: cyclic self-reference in `F`
+type G = tuple[*G]  # E: cyclic self-reference in `G`
+    "#,
+);
+
+testcase!(
+    test_emptyable_container_recursive_aliases_not_cyclic,
+    r#"
+# Variable-length containers can be empty, so these recursive aliases are inhabited.
+type A = list[A]
+type B = dict[B, B]
+type D = tuple[D, ...]
+type E = list[list[E]]
+type F = tuple[list[F]]
+type G = list[G] | tuple[G, ...]
+type H = tuple[int, *tuple[H, ...]]
+
+a1: A = []
+a2: A = [[], [[]]]
+a3: A = [1]  # E: not assignable
+b1: B = {}
+d1: D = ()
+d2: D = ((), ((),))
+d3: D = (1,)  # E: not assignable
+f1: F = ([],)
+f2: F = ([([],)],)
+f3: F = (1,)  # E: not assignable
+h1: H = (1,)
+h2: H = (1, (2,))
+    "#,
+);
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/6058
+testcase!(
+    test_quoted_recursive_type_alias_containers,
+    r#"
+from typing import TypeAlias
+
+Nested: TypeAlias = "list[Nested]"
+First: TypeAlias = "list[Second]"
+Second: TypeAlias = "tuple[First]"
+
+def f(a: Nested, b: First) -> None:
+    pass
+
+n1: Nested = []
+n2: Nested = [[]]
+n3: Nested = [1]  # E: not assignable
+
+f1: First = []
+f2: First = [([],)]
+f3: First = [([([],)],)]
+f4: First = [(1,)]  # E: not assignable
+
+s1: Second = ([],)
+s2: Second = ([([],)],)
+s3: Second = (1,)  # E: not assignable
+    "#,
+);
+
+testcase!(
+    test_quoted_recursive_type_alias_illegal_subscript,
+    r#"
+from typing import TypeAlias
+
+A: TypeAlias = "list[A[int]]"  # E: `type[A]` is not subscriptable
     "#,
 );
 

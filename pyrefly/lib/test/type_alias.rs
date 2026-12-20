@@ -1466,8 +1466,11 @@ BadAlias5 = TypeAliasType("BadAlias5", T | "BadAlias5[str]", type_params=(T,))  
 BadAlias6 = TypeAliasType("BadAlias6", "BadAlias7")  # E: cyclic self-reference in `BadAlias6`
 BadAlias7 = TypeAliasType("BadAlias7", BadAlias6)  # E: cyclic self-reference in `BadAlias7`
 
-# Self-reference via list
-BadAlias21 = TypeAliasType("BadAlias21", list["BadAlias21"])  # E: cyclic self-reference in `BadAlias21`
+# Unquoted self-reference in eager TypeAliasType call
+BadAlias21 = TypeAliasType("BadAlias21", list[BadAlias21])  # E: `BadAlias21` is uninitialized
+
+# Quoted self-reference via list is valid (inhabited by empty lists)
+GoodAlias21 = TypeAliasType("GoodAlias21", list["GoodAlias21"])
 "#,
 );
 
