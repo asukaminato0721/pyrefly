@@ -239,27 +239,56 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // avoids leaking Intersect types to downstream consumers that don't
             // handle them.
             self.heap.mk_self_type(cls.clone())
-        } else if left.is_scalar() || right.is_scalar() {
-            // The only inhabited intersections of literals are things like
-            // `Literal[0] & Literal[0]` or `Literal[0] & int` that would have already been
-            // intercepted by the is_subset_eq checks above. type(None) cannot be subclassed.
-            self.heap.mk_never()
         } else {
-            let fallback = match fallback {
+            let fallback_ty = match fallback {
                 IntersectFallback::Never => return self.heap.mk_never(),
                 IntersectFallback::Right if right.is_never() => return right.clone(),
                 IntersectFallback::Right => right,
             };
-            let is_empty = match (left, right) {
-                (Type::Quantified(q), other) | (other, Type::Quantified(q)) if q.is_type_var() => {
-                    // Every value of a type variable is a value of its bound or of one of its
-                    // constraints.
-                    self.intersect_with_fallback(
-                        &q.upper_bound(self, self.heap),
-                        other,
-                        IntersectFallback::Right,
+            if let Some((q, current_narrow, other, is_left_q)) =
+                match (left.as_quantified(), right.as_quantified()) {
+                    (Some((q, n)), _) if q.is_type_var() => Some((q, n, right, true)),
+                    (_, Some((q, n))) if q.is_type_var() => Some((q, n, left, false)),
+                    _ => None,
+                }
+            {
+                // Every value of a type variable is a value of its bound or of one of its
+                // constraints.
+                let bound = current_narrow
+                    .cloned()
+                    .unwrap_or_else(|| q.upper_bound(self, self.heap));
+                let bound_intersection = if is_left_q {
+                    self.intersect_with_fallback(&bound, other, IntersectFallback::Right)
+                } else {
+                    self.intersect_with_fallback(other, &bound, IntersectFallback::Right)
+                };
+                return if bound_intersection.is_never() {
+                    self.heap.mk_never()
+                } else if current_narrow.is_some() {
+                    let q_ty = q.clone().to_type(self.heap);
+                    self.distribute_over_union(&bound_intersection, |n| {
+                        intersect(
+                            vec![q_ty.clone(), n.clone()],
+                            fallback_ty.clone(),
+                            self,
+                            self.heap,
+                        )
+                    })
+                } else {
+                    intersect(
+                        vec![left.clone(), right.clone()],
+                        fallback_ty.clone(),
+                        self,
+                        self.heap,
                     )
-                    .is_never()
+                };
+            }
+            let is_empty = match (left, right) {
+                _ if left.is_scalar() || right.is_scalar() => {
+                    // The only inhabited intersections of literals are things like
+                    // `Literal[0] & Literal[0]` or `Literal[0] & int` that would have already been
+                    // intercepted by the is_subset_eq checks above. type(None) cannot be subclassed.
+                    true
                 }
                 (Type::ClassType(left_cls), Type::ClassType(right_cls))
                     if !self.is_subclassable(left_cls.class_object())
@@ -284,7 +313,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } else {
                 intersect(
                     vec![left.clone(), right.clone()],
-                    fallback.clone(),
+                    fallback_ty.clone(),
                     self,
                     self.heap,
                 )
@@ -322,6 +351,67 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.intersect_with_fallback(left, right, IntersectFallback::Never)
     }
 
+    /// Intersect `left` and `right` for narrowing, looking through (possibly already-narrowed)
+    /// TypeVars by intersecting against their concrete bounds and re-intersecting each resulting
+    /// member back with the TypeVar so it remains assignable to it.
+    fn narrow_intersect(&self, left: &Type, right: &Type) -> Type {
+        self.distribute_over_union(left, |l| {
+            self.distribute_over_union(right, |r| {
+                let direct = self.intersect(l, r);
+                if !direct.is_never() {
+                    direct
+                } else if let Some((q, current_narrow)) = l.as_quantified()
+                    && q.is_type_var()
+                {
+                    let bound = current_narrow
+                        .cloned()
+                        .unwrap_or_else(|| q.upper_bound(self, self.heap));
+                    let narrowed = self.narrow_intersect(&bound, r);
+                    let q_ty = q.clone().to_type(self.heap);
+                    self.distribute_over_union(&narrowed, |n| {
+                        intersect(vec![q_ty.clone(), n.clone()], n.clone(), self, self.heap)
+                    })
+                } else if let Some((q, current_narrow)) = r.as_quantified()
+                    && q.is_type_var()
+                {
+                    let bound = current_narrow
+                        .cloned()
+                        .unwrap_or_else(|| q.upper_bound(self, self.heap));
+                    let narrowed = self.narrow_intersect(l, &bound);
+                    let q_ty = q.clone().to_type(self.heap);
+                    self.distribute_over_union(&narrowed, |n| {
+                        intersect(vec![q_ty.clone(), n.clone()], n.clone(), self, self.heap)
+                    })
+                } else {
+                    direct
+                }
+            })
+        })
+    }
+
+    /// Narrow each member of `ty` with `narrow_member`. For a (possibly already-narrowed)
+    /// TypeVar, narrow its concrete bound and intersect each resulting member back with the
+    /// TypeVar so the narrowed type remains assignable to it.
+    fn narrow_through_typevar(&self, ty: &Type, narrow_member: impl Fn(&Type) -> Type) -> Type {
+        self.distribute_over_union(ty, |t| match t.as_quantified() {
+            Some((q, current_narrow)) if q.is_type_var() => {
+                let bound = current_narrow
+                    .cloned()
+                    .unwrap_or_else(|| q.upper_bound(self, self.heap));
+                let narrowed = self.distribute_over_union(&bound, &narrow_member);
+                if narrowed == bound {
+                    t.clone()
+                } else {
+                    let q_ty = q.clone().to_type(self.heap);
+                    self.distribute_over_union(&narrowed, |n| {
+                        intersect(vec![q_ty.clone(), n.clone()], n.clone(), self, self.heap)
+                    })
+                }
+            }
+            _ => narrow_member(t),
+        })
+    }
+
     fn narrow_enum_after_equality_match(&self, left: &Type, right: &Type) -> Option<Type> {
         let Type::ClassType(class) = left else {
             return None;
@@ -356,7 +446,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.narrow_enum_after_equality_match(left, right)
                         .unwrap_or_else(|| left.clone())
                 } else {
-                    self.intersect(left, right)
+                    self.narrow_intersect(left, right)
                 };
                 if !narrowed.is_never() {
                     matches.push(narrowed);
@@ -711,7 +801,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Narrow a type by removing values identity-equal to `right` (`is not` semantics).
     fn narrow_is_not(&self, ty: &Type, right: &Type) -> Type {
-        self.distribute_over_union(ty, |t| match (t, right) {
+        self.narrow_through_typevar(ty, |t| match (t, right) {
             (_, right) if Self::is_identity_literal(right) && Self::literal_equal(t, right) => {
                 self.heap.mk_never()
             }
@@ -1078,15 +1168,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     // member, so the hack would narrow the whole union to `Never`; overlap
                     // with the TypeVar's bound is still checked when intersecting. Likewise,
                     // a type variable member can be solved to a subclass of the target.
-                    let fallback = if left.is_union()
+                    if left.is_union()
                         && !matches!(&right, Type::Quantified(q) if q.is_type_var())
                         && !matches!(l, Type::Quantified(q) if q.is_type_var())
                     {
-                        IntersectFallback::Never
+                        self.narrow_intersect(l, &right)
                     } else {
-                        IntersectFallback::Right
-                    };
-                    self.intersect_with_fallback(l, &right, fallback)
+                        self.intersect_with_fallback(l, &right, IntersectFallback::Right)
+                    }
                 }
             })
             .unwrap_or_else(|| l.clone())
@@ -1141,13 +1230,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // intersection instead of dropping it.
             let is_union = left.is_union();
             self.distribute_over_union(left, |member| {
-                let fallback =
-                    if is_union && !matches!(member, Type::Quantified(q) if q.is_type_var()) {
-                        IntersectFallback::Never
-                    } else {
-                        IntersectFallback::Right
-                    };
-                self.intersect_with_fallback(member, right, fallback)
+                if is_union && !matches!(member, Type::Quantified(q) if q.is_type_var()) {
+                    self.narrow_intersect(member, right)
+                } else {
+                    self.intersect_with_fallback(member, right, IntersectFallback::Right)
+                }
             })
         }
     }
@@ -1592,7 +1679,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 &FacetChain::new(Vec1::new(facet.clone())),
                 range,
             );
-            if Self::is_identity_literal(right) && self.intersect(&facet_ty, right).is_never() {
+            if Self::is_identity_literal(right) && self.narrow_intersect(&facet_ty, right).is_never() {
                 self.heap.mk_never()
             } else {
                 t.clone()
@@ -2010,7 +2097,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let Some(literal_types) = self.literal_membership_types(&exprs, errors) else {
                         return ty.clone();
                     };
-                    return self.intersect(ty, &self.unions(literal_types));
+                    return self.narrow_intersect(ty, &self.unions(literal_types));
                 }
 
                 // Check if the right operand is a TypedDict.
@@ -2019,7 +2106,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if let Type::Tuple(tuple) = &right_ty
                     && let Some(member_ty) = self.tuple_membership_type(tuple, range, errors)
                 {
-                    return self.intersect(ty, &member_ty);
+                    return self.narrow_intersect(ty, &member_ty);
                 }
                 if let Some(fields) = self.typed_dict_key_names(&right_ty) {
                     if fields.is_empty() {
@@ -2030,7 +2117,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .iter()
                         .map(|name| Lit::Str(name.as_str().into()).to_implicit_type())
                         .collect();
-                    return self.intersect(ty, &self.unions(key_types));
+                    return self.narrow_intersect(ty, &self.unions(key_types));
                 }
 
                 // Check if the right operand is a mapping (e.g. dict[str, int]).
@@ -2040,7 +2127,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     // Preserve an operand already assignable to the key type, including nested Any.
                     && !self.is_subset_eq(ty, &key_ty)
                 {
-                    return self.intersect(ty, &key_ty);
+                    return self.narrow_intersect(ty, &key_ty);
                 }
 
                 // Membership against a named container narrows like a positive equality check.
@@ -2065,7 +2152,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let Some(literal_types) = self.literal_membership_types(&exprs, errors) else {
                         return ty.clone();
                     };
-                    return self.distribute_over_union(ty, |t| {
+                    return self.narrow_through_typevar(ty, |t| {
                         let mut result = t.clone();
                         for right in &literal_types {
                             match (t, right) {
@@ -2109,7 +2196,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .iter()
                         .map(|name| Lit::Str(name.as_str().into()).to_implicit_type())
                         .collect();
-                    return self.distribute_over_union(ty, |t| {
+                    return self.narrow_through_typevar(ty, |t| {
                         for key_type in &key_types {
                             if Self::literal_equal(t, key_type) {
                                 return self.heap.mk_never();
@@ -2127,7 +2214,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.distribute_over_union(ty, |l| {
                     self.distribute_over_union(&right, |r| {
                         self.refine_gradual_intersection(l, r)
-                            .unwrap_or_else(|| self.intersect(l, r))
+                            .unwrap_or_else(|| self.narrow_intersect(l, r))
                     })
                 })
             }
@@ -2217,26 +2304,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
                     t.clone()
                 };
-                self.distribute_over_union(ty, |t| match t.as_quantified() {
-                    Some((q, current_narrow)) if q.is_type_var() => {
-                        // Narrow the TypeVar's concrete bound and intersect each resulting
-                        // union member back with the TypeVar so the narrowed type remains
-                        // assignable to `T`.
-                        let bound = current_narrow
-                            .cloned()
-                            .unwrap_or_else(|| q.upper_bound(self, self.heap));
-                        let narrowed = self.distribute_over_union(&bound, &narrow_member);
-                        if narrowed == bound {
-                            t.clone()
-                        } else {
-                            let q_ty = q.clone().to_type(self.heap);
-                            self.distribute_over_union(&narrowed, |n| {
-                                intersect(vec![q_ty.clone(), n.clone()], n.clone(), self, self.heap)
-                            })
-                        }
-                    }
-                    _ => narrow_member(t),
-                })
+                self.narrow_through_typevar(ty, narrow_member)
             }
             AtomicNarrowOp::PolarsColumnMutation(kind) => {
                 polars_degrade_for_mutation(ty, kind, |callee| {
@@ -2258,7 +2326,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AtomicNarrowOp::NotEq(v) => {
                 let right = self.expr_infer(v, errors);
                 if Self::is_literal(&right) {
-                    self.distribute_over_union(ty, |t| match (t, &right) {
+                    self.narrow_through_typevar(ty, |t| match (t, &right) {
                         (_, _) if Self::literal_equal(t, &right) => self.heap.mk_never(),
                         (Type::ClassType(cls), Type::Literal(lit))
                             if cls.is(KnownClass::Bool)
