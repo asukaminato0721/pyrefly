@@ -2336,25 +2336,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         TypeAlias::new(name.clone(), stored_ty, style)
     }
 
-    /// Check whether a type alias body contains a cyclic self-reference.
+    /// Check whether a type alias body contains an invalid cyclic self-reference.
     ///
     /// Two kinds of invalid self-reference are detected:
-    /// 1. Direct top-level member of a union or tuple:
+    /// 1. Direct top-level union or fixed-length tuple member:
+    ///    * `type X = X` - circular definition
     ///    * `type X = int | X` - produces `int | int | ...` which is just `int`
     ///    * `type X = tuple[int, X]` - uninhabitable infinite type
-    ///    * `type X = tuple[X, ...]` - inhabited only by arbitrarily nested empty tuples
-    /// 2. Reference nested inside a union or builtin class containing no non-self-reference:
-    ///    * `type X = list[X]` - inhabited only by arbitrarily nested empty lists
+    /// 2. Reference nested inside unions and fixed-length tuples with no non-self-reference:
+    ///    * `type X = tuple[tuple[X]]` - uninhabitable infinite type
     ///
-    /// We only check for invalid self-references inside builtin classes,
-    /// `type[...]`, and tuples, not user-defined generic classes. A
-    /// user-defined `class C[T]: x: T | None` makes `type A = C[A]`
-    /// inhabitable (e.g. `C(x=C(x=None))`), so we can't assume all generic
-    /// containers require their type parameter.
+    /// Variable-length containers (`list`, `dict`, `set`, `frozenset`, `tuple[T, ...]`)
+    /// can be empty and therefore inhabit recursive aliases like `type X = list[X]` or
+    /// mutually recursive aliases like `type A = list[B]; type B = tuple[A]`.
+    /// User-defined generic classes may likewise have optional fields providing a base
+    /// case, so we do not flag references inside them either.
     /// `names` holds the alias being resolved plus any alias left as a
     /// recursive reference while expanding its body, so a cycle that is merely
     /// reachable is caught as well as one the alias belongs to.
-    /// Returns `true` if a cyclic self-reference was found.
+    /// Returns `true` if an invalid cyclic self-reference was found.
     fn type_alias_has_cyclic_reference(&self, names: &SmallSet<Name>, ta: &TypeAlias) -> bool {
         // Unwrap the type[body] wrapper. We operate on the inner body because
         // map_over_union wraps inner union members in type[...] when traversing
@@ -2372,55 +2372,51 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     && names.contains(ta.name()))
         };
 
-        fn collect_tuple_members(tuple: &Tuple) -> Vec<&Type> {
+        // Collect required element types of fixed-length tuples. Unbounded tuples
+        // (`tuple[T, ...]`) can be empty, so they contribute no required elements.
+        fn collect_fixed_tuple_members(tuple: &Tuple) -> Vec<&Type> {
             match tuple {
                 Tuple::Concrete(ts) => ts.iter().collect(),
-                Tuple::Unbounded(t) => vec![t],
+                Tuple::Unbounded(_) => Vec::new(),
                 Tuple::Unpacked(ts) => ts
                     .prefix()
                     .iter()
-                    .chain(if let Type::Tuple(inner) = ts.middle() {
-                        collect_tuple_members(inner)
-                    } else {
-                        Vec::new()
+                    .chain(match ts.middle() {
+                        Type::Tuple(inner) => collect_fixed_tuple_members(inner),
+                        middle => vec![middle],
                     })
                     .chain(ts.suffix().iter())
                     .collect(),
             }
         }
 
-        // Check 1: Direct top-level union or tuple member (e.g. `int | X`).
+        // Check 1: Direct top-level union or fixed-length tuple member
+        // (e.g. `type X = int | X`, `type X = tuple[int, X]`).
         let has_direct_self_ref = {
             let mut has_self_ref = false;
             self.map_over_union(body, |t| {
                 has_self_ref |= is_self_ref(t);
             });
-            has_self_ref |= matches!(body, Type::Tuple(tuple) if collect_tuple_members(tuple).into_iter().any(is_self_ref));
+            has_self_ref |= matches!(body, Type::Tuple(tuple) if collect_fixed_tuple_members(tuple).into_iter().any(is_self_ref));
             has_self_ref
         };
 
-        // Check 2: nested self-reference without a non-self-reference (e.g. `list[X]`).
+        // Check 2: Nested self-reference through unions and fixed-length tuples only
+        // (e.g. `type X = tuple[tuple[X]]`).
         fn contains_only_self_ref(ty: &Type, is_self_ref: &dyn Fn(&Type) -> bool) -> bool {
             if is_self_ref(ty) {
                 return true;
             }
             match ty {
-                Type::Union(union) => union
-                    .members
-                    .iter()
-                    .all(|t| contains_only_self_ref(t, is_self_ref)),
-                Type::ClassType(cls)
-                    if cls.class_object().module_name().as_str() == "builtins"
-                        && !cls.targs().is_empty() =>
-                {
-                    cls.targs()
-                        .as_slice()
-                        .iter()
-                        .all(|t| contains_only_self_ref(t, is_self_ref))
+                Type::Union(union) => {
+                    !union.members.is_empty()
+                        && union
+                            .members
+                            .iter()
+                            .all(|t| contains_only_self_ref(t, is_self_ref))
                 }
-                Type::Type(t) => contains_only_self_ref(t, is_self_ref),
                 Type::Tuple(tuple) => {
-                    let members = collect_tuple_members(tuple);
+                    let members = collect_fixed_tuple_members(tuple);
                     !members.is_empty()
                         && members
                             .into_iter()
