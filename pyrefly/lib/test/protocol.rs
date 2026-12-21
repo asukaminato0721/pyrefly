@@ -3062,3 +3062,220 @@ c: Proto = Narrow()  # E: `Narrow` is not assignable to `Proto`
 d: Proto = Wide()
     "#,
 );
+
+testcase!(
+    test_nested_protocol_member,
+    r#"
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class Outer(Protocol):
+    name: str
+
+    class Inner(Protocol):
+        def foo(self) -> int: ...
+
+    def get_inner(self) -> Inner: ...
+
+class MyOuter:
+    name: str = "test"
+
+    class Inner:
+        def foo(self) -> int:
+            return 1
+
+    def get_inner(self) -> Inner:
+        return MyOuter.Inner()
+
+class BadInnerReturn:
+    name: str = "test"
+
+    class Inner:
+        def foo(self) -> str:
+            return "bad"
+
+    def get_inner(self) -> MyOuter.Inner:
+        return MyOuter.Inner()
+
+class MissingInner:
+    name: str = "test"
+
+    def get_inner(self) -> MyOuter.Inner:
+        return MyOuter.Inner()
+
+def use_outer(o: Outer) -> None:
+    pass
+
+use_outer(MyOuter())
+use_outer(BadInnerReturn())  # E: Argument `BadInnerReturn` is not assignable to parameter `o` with type `Outer`
+use_outer(MissingInner())  # E: Argument `MissingInner` is not assignable to parameter `o` with type `Outer`
+
+isinstance(MyOuter(), Outer)
+isinstance(BadInnerReturn(), Outer)  # E: Runtime checkable protocol `Outer` has an unsafe overlap with type `BadInnerReturn`
+"#,
+);
+
+testcase!(
+    test_nested_protocol_subtyping_variants,
+    r#"
+from typing import ClassVar, NewType, Protocol
+
+class Outer(Protocol):
+    class Inner(Protocol):
+        def foo(self) -> int: ...
+
+class OuterSub(Protocol):
+    class Inner(Protocol):
+        def foo(self) -> int: ...
+        def bar(self) -> str: ...
+
+class OuterBad(Protocol):
+    class Inner(Protocol):
+        def foo(self) -> str: ...
+
+class MyInner:
+    def foo(self) -> int:
+        return 1
+
+class MyInner2:
+    def foo(self) -> int:
+        return 2
+
+class BadInner:
+    def foo(self) -> str:
+        return "bad"
+
+MyInnerNewType = NewType("MyInnerNewType", MyInner)
+
+class ViaClassVar:
+    Inner: ClassVar[type[MyInner]] = MyInner
+
+class ViaBadClassVar:
+    Inner: ClassVar[type[BadInner]] = BadInner
+
+class ViaUnionClassVar:
+    Inner: ClassVar[type[MyInner | MyInner2]] = MyInner
+
+class ViaBadUnionClassVar:
+    Inner: ClassVar[type[MyInner | BadInner]] = MyInner
+
+class ViaNewType:
+    Inner: ClassVar = MyInnerNewType
+
+class ExplicitChild(Outer):
+    class Inner:
+        def foo(self) -> int:
+            return 1
+
+class ExplicitBadChild(Outer):
+    class Inner:  # E: Class member `ExplicitBadChild.Inner` overrides parent class `Outer` in an inconsistent manner
+        def foo(self) -> str:
+            return "bad"
+
+def use_outer(o: Outer) -> None:
+    pass
+
+def f(sub: OuterSub, bad: OuterBad) -> None:
+    use_outer(sub)
+    use_outer(bad)  # E: Argument `OuterBad` is not assignable to parameter `o` with type `Outer`
+    use_outer(ViaClassVar())
+    use_outer(ViaBadClassVar())  # E: Argument `ViaBadClassVar` is not assignable to parameter `o` with type `Outer`
+    use_outer(ViaUnionClassVar())
+    use_outer(ViaBadUnionClassVar())  # E: Argument `ViaBadUnionClassVar` is not assignable to parameter `o` with type `Outer`
+    use_outer(ViaNewType())  # E: Argument `ViaNewType` is not assignable to parameter `o` with type `Outer`
+    use_outer(ExplicitChild())
+"#,
+);
+
+testcase!(
+    test_nested_non_protocol_in_protocol_remains_nominal,
+    r#"
+from typing import ClassVar, Protocol
+
+class Outer(Protocol):
+    class Inner:
+        def foo(self) -> int:
+            return 1
+
+class SubInner(Outer.Inner):
+    pass
+
+class UnrelatedInner:
+    def foo(self) -> int:
+        return 1
+
+class GoodOuter:
+    class Inner(Outer.Inner):
+        pass
+
+class GoodOuterClassVar:
+    Inner: ClassVar[type[SubInner]] = SubInner
+
+class BadOuter:
+    class Inner:
+        def foo(self) -> int:
+            return 1
+
+class BadOuterClassVar:
+    Inner: ClassVar[type[UnrelatedInner]] = UnrelatedInner
+
+def use_outer(o: Outer) -> None:
+    pass
+
+use_outer(GoodOuter())
+use_outer(GoodOuterClassVar())
+use_outer(BadOuter())  # E: Argument `BadOuter` is not assignable to parameter `o` with type `Outer`
+use_outer(BadOuterClassVar())  # E: Argument `BadOuterClassVar` is not assignable to parameter `o` with type `Outer`
+"#,
+);
+
+testcase!(
+    test_deeply_nested_and_recursive_protocols,
+    r#"
+from typing import Protocol
+
+class DeepOuter(Protocol):
+    class Middle(Protocol):
+        class Deep(Protocol):
+            def baz(self) -> int: ...
+        def get_deep(self) -> Deep: ...
+    def get_middle(self) -> Middle: ...
+
+class MyDeepOuter:
+    class Middle:
+        class Deep:
+            def baz(self) -> int:
+                return 1
+        def get_deep(self) -> Deep:
+            return MyDeepOuter.Middle.Deep()
+    def get_middle(self) -> Middle:
+        return MyDeepOuter.Middle()
+
+class RecOuter(Protocol):
+    class Inner(Protocol):
+        def get_outer(self) -> "RecOuter": ...
+    def get_inner(self) -> Inner: ...
+
+class MyRecOuter:
+    class Inner:
+        def get_outer(self) -> "MyRecOuter":
+            return MyRecOuter()
+    def get_inner(self) -> Inner:
+        return MyRecOuter.Inner()
+
+class GenericOuter(Protocol):
+    class Inner[T](Protocol):
+        def foo(self) -> T: ...
+    def get_inner(self) -> Inner[int]: ...
+
+class MyGenericOuter:
+    class Inner[T]:
+        def foo(self) -> T: ...
+    def get_inner(self) -> Inner[int]:
+        return MyGenericOuter.Inner()
+
+d: DeepOuter = MyDeepOuter()
+r: RecOuter = MyRecOuter()
+g: GenericOuter = MyGenericOuter()
+"#,
+);
