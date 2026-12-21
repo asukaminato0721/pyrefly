@@ -3490,10 +3490,20 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 let constructor = self.type_order.constructor_to_callable_for_class_def(got);
                 self.is_subset_eq(&constructor, want)
             }
-            (Type::ClassDef(got), Type::ClassDef(want)) => ok_or(
-                self.type_order.has_superclass(got, want),
-                SubsetError::Other,
-            ),
+            (Type::ClassDef(got), Type::ClassDef(want)) => {
+                // Nominal subclassing suffices for all classes; when `want` is a protocol (e.g. a
+                // nested protocol member), also allow structural subtyping for real classes.
+                if self.type_order.has_superclass(got, want) {
+                    Ok(())
+                } else if self.type_order.is_protocol(want) && !self.type_order.is_new_type(got) {
+                    self.is_subset_eq(
+                        &self.type_order.promote_silently(got),
+                        &self.type_order.promote_silently(want),
+                    )
+                } else {
+                    Err(SubsetError::Other)
+                }
+            }
             // Annotated[T, ...] is not a class object; it cannot be assigned to type[T].
             (Type::Annotated(_, _), Type::Type(_)) => Err(SubsetError::Other),
             // type[X | Y] <: types.UnionType — union expressions create UnionType at runtime.
@@ -3572,13 +3582,25 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 }
                 res
             }
-            (Type::Type(inner), Type::ClassDef(want))
-                if let Type::ClassType(got_cls) = &**inner =>
-            {
-                ok_or(
-                    self.type_order.has_superclass(got_cls.class_object(), want),
-                    SubsetError::Other,
-                )
+            // Unions inside `type[...]` fall through to the general `Type::Type(Union)` split below.
+            (Type::Type(inner), Type::ClassDef(want)) if !matches!(&**inner, Type::Union(_)) => {
+                match &**inner {
+                    Type::ClassType(got_cls) => {
+                        if self.type_order.has_superclass(got_cls.class_object(), want) {
+                            Ok(())
+                        } else if self.type_order.is_protocol(want) {
+                            self.is_subset_eq(inner, &self.type_order.promote_silently(want))
+                        } else {
+                            Err(SubsetError::Other)
+                        }
+                    }
+                    Type::Any(_) => Ok(()),
+                    Type::SpecialForm(sf) => Err(SubsetError::TypeCannotAcceptSpecialForms(*sf)),
+                    Type::Callable(_) => Err(SubsetError::TypeCannotAcceptSpecialForms(
+                        SpecialForm::Callable,
+                    )),
+                    _ => self.is_subset_eq(inner, &self.type_order.promote_silently(want)),
+                }
             }
             (Type::ClassDef(got), Type::ClassType(want)) => {
                 ok_or(self.type_order.has_metaclass(got, want), SubsetError::Other)
@@ -3604,7 +3626,6 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     SubsetError::Other,
                 )
             }
-            (Type::Type(inner), Type::ClassDef(_)) if inner.is_any() => Ok(()),
             (Type::ClassType(cls), want @ Type::Tuple(_))
                 if let Some(got) = self.type_order.as_tuple_type(cls) =>
             {
