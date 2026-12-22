@@ -52,6 +52,7 @@ use vec1::Vec1;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BranchInfo;
 use crate::binding::binding::Key;
+use crate::binding::binding::KeyDecorator;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::polars::PolarsMutationKind;
 use crate::binding::scope::FlowIdx;
@@ -68,6 +69,13 @@ pub(crate) enum NarrowSource {
     Call,
     /// From a match pattern - needs validation during narrowing.
     Pattern,
+}
+
+/// Indicates where a `unittest.mock._patch[T]` value comes from when narrowing a patched target.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PatchSource {
+    ContextExpr(Idx<Key>),
+    Decorator(Idx<KeyDecorator>),
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +165,15 @@ pub(crate) enum AtomicNarrowOp {
     IsFalsy,
     /// An unconditional in-place DataFrame schema mutation.
     PolarsColumnMutation(PolarsMutationKind),
+    /// Replace a patched target with the replacement value type from a `unittest.mock._patch[T]`.
+    /// A no-op if the source expression does not resolve to `unittest.mock._patch`.
+    PatchApply(PatchSource),
+    /// Restore a patched target to its pre-`with` binding after exiting a `with` block.
+    /// A no-op if the context manager expression does not resolve to `unittest.mock._patch`.
+    PatchRestore {
+        patch: Idx<Key>,
+        pre: Idx<Key>,
+    },
     /// An operation that might be true or false, but does not narrow the name
     /// currently under consideration (for example, if we are modeling the
     /// narrowing for name `x` from `x is None or y is None`). We need to
@@ -311,6 +328,10 @@ impl DisplayWith<Module> for AtomicNarrowOp {
             AtomicNarrowOp::PolarsColumnMutation(kind) => {
                 write!(f, "PolarsColumnMutation({kind:?})")
             }
+            AtomicNarrowOp::PatchApply(source) => write!(f, "PatchApply({source:?})"),
+            AtomicNarrowOp::PatchRestore { patch, pre } => {
+                write!(f, "PatchRestore({patch:?}, {pre:?})")
+            }
             AtomicNarrowOp::Placeholder => write!(f, "Placeholder"),
             AtomicNarrowOp::ClassCoverageGate(ks) => write!(f, "ClassCoverageGate({ks:?})"),
             AtomicNarrowOp::ClassCoverageGateNeg(ks) => write!(f, "ClassCoverageGateNeg({ks:?})"),
@@ -430,6 +451,7 @@ impl AtomicNarrowOp {
             Self::IsTruthy => Some(subject.to_owned()),
             Self::IsFalsy => Some(format!("not {subject}")),
             Self::PolarsColumnMutation(_) => None,
+            Self::PatchApply(_) | Self::PatchRestore { .. } => None,
             Self::TypeGuard(_, arguments) => Some(format!(
                 "TypeGuard{}",
                 snippet(arguments.range()).unwrap_or_default()
@@ -503,6 +525,7 @@ impl AtomicNarrowOp {
             Self::IsTruthy => Self::IsFalsy,
             Self::IsFalsy => Self::IsTruthy,
             Self::PolarsColumnMutation(kind) => Self::PolarsColumnMutation(kind.clone()),
+            Self::PatchApply(_) | Self::PatchRestore { .. } => Self::Placeholder,
             Self::Placeholder => Self::Placeholder,
             // Element projections apply only within the current case.
             Self::MatchSubjectElement(_, _) => Self::Placeholder,
@@ -1172,7 +1195,7 @@ impl NarrowOps {
 
     /// Adds the atomic `op` on `subject`, which narrows the facets of the subject if it has any,
     /// combined with `and` with any operation already on the name of the subject.
-    fn and_atomic_for_subject(
+    pub(crate) fn and_atomic_for_subject(
         &mut self,
         subject: NarrowingSubject,
         op: AtomicNarrowOp,

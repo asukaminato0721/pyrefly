@@ -39,6 +39,8 @@ use pyrefly_types::declaration::DeclarationId;
 use pyrefly_types::declaration::DeclarationKind;
 use pyrefly_types::declaration::DeclarationRow;
 use pyrefly_types::def_path::DefPath;
+use pyrefly_types::facet::UnresolvedFacetChain;
+use pyrefly_types::facet::UnresolvedFacetKind;
 use pyrefly_types::function::FuncDef;
 use pyrefly_types::function::FuncDefIndex;
 use pyrefly_types::globals::ImplicitGlobal;
@@ -83,6 +85,7 @@ use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use thin_vec::ThinVec;
+use vec1::Vec1;
 
 use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::Binding;
@@ -146,8 +149,14 @@ use crate::binding::expr::Usage;
 use crate::binding::function::LastPathExpr;
 use crate::binding::function::function_last_expressions;
 use crate::binding::metadata::BindingsMetadata;
+use crate::binding::narrow::AtomicNarrowOp;
+use crate::binding::narrow::FacetOrigin;
+use crate::binding::narrow::FacetSubject;
 use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowOps;
+use crate::binding::narrow::NarrowingSubject;
+use crate::binding::narrow::PatchSource;
+use crate::binding::narrow::identifier_and_chain_for_expr;
 use crate::binding::pytest::PytestBindingInfo;
 use crate::binding::pytest::is_pytest_fixture_function;
 use crate::binding::raises::Op;
@@ -4312,6 +4321,187 @@ impl<'a> BindingsBuilder<'a> {
                 self.narrow_in_current_flow(name, narrowed_idx);
             }
         }
+    }
+
+    /// Extract candidate narrowing subjects from a `unittest.mock.patch(...)` or
+    /// `unittest.mock.patch.object(...)` call expression.
+    ///
+    /// A dotted string target like `"other.C.method"` can resolve to multiple in-scope bindings
+    /// (for example both `import other` and `from other import C`). This performs only syntactic
+    /// and lexical-scope resolution; the solver verifies that the call actually evaluates to
+    /// `unittest.mock._patch` before applying any narrowing.
+    pub(crate) fn extract_unittest_patch_subjects(&self, expr: &Expr) -> Vec<NarrowingSubject> {
+        let Expr::Call(call) = expr else {
+            return Vec::new();
+        };
+        if call
+            .arguments
+            .args
+            .iter()
+            .any(|arg| matches!(arg, Expr::Starred(_)))
+            || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+        {
+            return Vec::new();
+        }
+        let Some(target) = call.arguments.find_argument_value("target", 0) else {
+            return Vec::new();
+        };
+        if let Expr::StringLiteral(lit) = target {
+            return self.patch_target_string_to_subjects(lit.value.to_str());
+        }
+        let Some(Expr::StringLiteral(attr_lit)) =
+            call.arguments.find_argument_value("attribute", 1)
+        else {
+            return Vec::new();
+        };
+        let attr = attr_lit.value.to_str();
+        if attr.is_empty() || attr.contains('.') {
+            return Vec::new();
+        }
+        let base_subject = match target {
+            Expr::Name(name) => NarrowingSubject::Name(name.id.clone()),
+            Expr::Attribute(_) | Expr::Subscript(_) => {
+                let Some((ident, facets)) = identifier_and_chain_for_expr(target) else {
+                    return Vec::new();
+                };
+                NarrowingSubject::Facets(
+                    ident.id,
+                    FacetSubject {
+                        chain: facets,
+                        origin: FacetOrigin::Direct,
+                        allow_never_collapse: false,
+                    },
+                )
+            }
+            _ => return Vec::new(),
+        };
+        vec![base_subject.with_facet(UnresolvedFacetKind::Attribute(Name::new(attr)))]
+    }
+
+    fn patch_target_string_to_subjects(&self, target: &str) -> Vec<NarrowingSubject> {
+        let parts: Vec<&str> = target.split('.').collect();
+        if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+            return Vec::new();
+        }
+        let mut subjects = Vec::new();
+        let mut seen_roots = SmallSet::new();
+        let mut push_target = |root: Name, rest: &[&str]| {
+            if !seen_roots.insert(root.clone()) {
+                return;
+            }
+            if rest.is_empty() {
+                subjects.push(NarrowingSubject::Name(root));
+            } else if let Ok(facets) = Vec1::try_from_vec(
+                rest.iter()
+                    .map(|attr| UnresolvedFacetKind::Attribute(Name::new(*attr)))
+                    .collect(),
+            ) {
+                subjects.push(NarrowingSubject::Facets(
+                    root,
+                    FacetSubject {
+                        chain: UnresolvedFacetChain::new(facets),
+                        origin: FacetOrigin::Direct,
+                        allow_never_collapse: false,
+                    },
+                ));
+            }
+        };
+
+        let read_only = |name: &Name| {
+            self.scopes.look_up_name_for_read(
+                Hashed::new(name),
+                &Usage::Narrow,
+                self.lookup,
+                self.module_info.name(),
+            )
+        };
+        let underlying_binding = |name: &Name| -> Option<&Binding> {
+            let NameReadInfo::Flow { idx, value_idx, .. } = read_only(name) else {
+                return None;
+            };
+            let FlowIdx::Key(mut key_idx) = value_idx.unwrap_or(idx) else {
+                return None;
+            };
+            while let Some(Binding::Forward(next)) = self.idx_to_binding(key_idx) {
+                key_idx = *next;
+            }
+            self.idx_to_binding(key_idx)
+        };
+
+        // 1. Target in the current module: `patch("current_mod.name")` or `patch("current_mod.Cls.attr")`.
+        let mod_name = self.module_info.name();
+        let mod_parts: Vec<&str> = mod_name.as_str().split('.').collect();
+        if parts.len() > mod_parts.len() && parts[..mod_parts.len()] == mod_parts[..] {
+            let candidate = Name::new(parts[mod_parts.len()]);
+            if matches!(
+                read_only(&candidate),
+                NameReadInfo::Flow { .. } | NameReadInfo::Anywhere { .. }
+            ) {
+                push_target(candidate, &parts[mod_parts.len() + 1..]);
+            }
+        }
+
+        // 2. Imported top-level module: `import pkg` / `import pkg.sub` + `patch("pkg.sub.func")`.
+        let first = Name::new(parts[0]);
+        if let Some(Binding::Module(m)) = underlying_binding(&first)
+            && m.1.len() == 1
+            && m.1[0].as_str() == parts[0]
+        {
+            push_target(first, &parts[1..]);
+        }
+
+        // 3. Imported submodule or attribute whose own attribute is patched:
+        //    `from pkg import sub` + `patch("pkg.sub.func")`, or
+        //    `from pkg.sub import Cls` + `patch("pkg.sub.Cls.method")`.
+        //    A bare imported binding (`rest` empty) is excluded because patching the source module
+        //    does not rebind the importing module's local name.
+        for i in 1..parts.len() - 1 {
+            let candidate = Name::new(parts[i]);
+            let Some(binding) = underlying_binding(&candidate) else {
+                continue;
+            };
+            let matches = match binding {
+                Binding::Import(imp) => {
+                    imp.name.as_str() == parts[i] && imp.module.as_str() == parts[..i].join(".")
+                }
+                Binding::Module(m) => {
+                    m.1.len() == i + 1
+                        && m.1
+                            .iter()
+                            .zip(&parts[..=i])
+                            .all(|(comp, part)| comp.as_str() == *part)
+                }
+                _ => false,
+            };
+            if matches {
+                push_target(candidate, &parts[i + 1..]);
+            }
+        }
+
+        subjects
+    }
+
+    /// Apply a `PatchApply` narrow for `subject` and return the target name's pre-patch binding
+    /// and flow value so a `with` statement can restore it on exit.
+    pub(crate) fn apply_unittest_patch_narrow(
+        &mut self,
+        subject: &NarrowingSubject,
+        source: PatchSource,
+        range: TextRange,
+    ) -> Option<(Idx<Key>, Option<FlowIdx>)> {
+        let name = subject.name();
+        let pre_value = self.scopes.current_flow_value_idx(Hashed::new(name));
+        let pre_idx = self
+            .lookup_name(Hashed::new(name), &mut Usage::Narrow)
+            .found()?;
+        let mut narrow_ops = NarrowOps::new();
+        narrow_ops.and_atomic_for_subject(
+            subject.clone(),
+            AtomicNarrowOp::PatchApply(source),
+            range,
+        );
+        self.bind_narrow_ops(&narrow_ops, NarrowUseLocation::Span(range));
+        Some((pre_idx, pre_value))
     }
 
     /// Paths that merge into the same entry share its checkpoint and the links to the

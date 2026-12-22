@@ -4888,6 +4888,11 @@ impl Scopes {
         matches!(self.current().kind, ScopeKind::Comprehension)
     }
 
+    /// Return the most recent value binding for `name` in the current scope's flow, if any.
+    pub(crate) fn current_flow_value_idx(&self, name: Hashed<&Name>) -> Option<FlowIdx> {
+        self.current().flow_value(name).map(|v| v.idx)
+    }
+
     /// The entry of `name` in the current flow after its narrow `idx`. A narrow should result from
     /// an operation that only narrows an existing value, not one that assigns a new value at
     /// runtime.

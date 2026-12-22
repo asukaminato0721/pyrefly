@@ -152,6 +152,7 @@ known_classes! {
     TypingPattern => ("typing", "Pattern"),
     TypingSequence => ("typing", "Sequence"),
     UnittestTestCase => ("unittest.case", "TestCase"),
+    UnittestMockPatch => ("unittest.mock", "_patch"),
     UnittestMockPatcher => ("unittest.mock", "_patcher"),
     WarningsDeprecated => ("warnings", "deprecated"),
 

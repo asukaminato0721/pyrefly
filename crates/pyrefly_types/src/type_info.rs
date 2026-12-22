@@ -251,6 +251,24 @@ impl TypeInfo {
         }
     }
 
+    /// Return the explicitly narrowed type at the end of `facets`, if any.
+    pub fn narrowed_type_at_facets(&self, facets: &[FacetKind]) -> Option<Type> {
+        let mut current = self.facets.as_ref()?;
+        let (last, prefix) = facets.split_last()?;
+        for facet in prefix {
+            current = match current.get(facet)? {
+                NarrowedFacet::WithoutRoot { facets, .. } | NarrowedFacet::WithRoot(_, facets) => {
+                    facets
+                }
+                NarrowedFacet::Leaf(_) => return None,
+            };
+        }
+        match current.get(last)? {
+            NarrowedFacet::Leaf(ty) | NarrowedFacet::WithRoot(ty, _) => Some(ty.clone()),
+            NarrowedFacet::WithoutRoot { .. } => None,
+        }
+    }
+
     /// Whether `facet` has a presence marker but no narrowed value of its own.
     ///
     /// Value narrows also imply presence, but callers should use the stored value directly instead

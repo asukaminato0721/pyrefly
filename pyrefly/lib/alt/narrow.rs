@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::iter;
+
 use dupe::Dupe;
 use num_traits::ToPrimitive;
 use pyrefly_config::error_kind::ErrorKind;
@@ -69,6 +71,7 @@ use crate::binding::narrow::FacetSubject;
 use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowSource;
 use crate::binding::narrow::NarrowingSubject;
+use crate::binding::narrow::PatchSource;
 use crate::error::collector::ErrorCollector;
 use crate::error::style::ErrorStyle;
 
@@ -2244,6 +2247,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.polars_series_constructor(callee)
                 })
             }
+            AtomicNarrowOp::PatchApply(_) | AtomicNarrowOp::PatchRestore { .. } => {
+                unreachable!("PatchApply and PatchRestore are handled in narrow")
+            }
             AtomicNarrowOp::Eq(v) => {
                 let right = self.expr_infer(v, errors);
                 if Self::is_literal(&right) {
@@ -2613,6 +2619,47 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         &suppress_errors,
                     );
                     type_info.with_narrow(&facets, narrowed_ty)
+                }
+            }
+            NarrowOp::Atomic(subject, AtomicNarrowOp::PatchApply(source)) => {
+                let Some(patch_ty) = self.unittest_mock_patch_value_type(*source) else {
+                    return type_info.clone();
+                };
+                match subject {
+                    Some(facet_subject) => {
+                        let Some(resolved_chain) =
+                            self.resolve_facet_chain(facet_subject.chain.clone())
+                        else {
+                            return type_info.clone();
+                        };
+                        let mut narrowed = type_info.clone();
+                        narrowed.update_for_assignment(resolved_chain.facets(), Some(patch_ty));
+                        narrowed
+                    }
+                    None => TypeInfo::of_ty(patch_ty),
+                }
+            }
+            NarrowOp::Atomic(subject, AtomicNarrowOp::PatchRestore { patch, pre }) => {
+                if self
+                    .unittest_mock_patch_value_type(PatchSource::ContextExpr(*patch))
+                    .is_none()
+                {
+                    return type_info.clone();
+                }
+                let pre_info = self.get_idx(*pre);
+                match subject {
+                    Some(facet_subject) => {
+                        let Some(resolved_chain) =
+                            self.resolve_facet_chain(facet_subject.chain.clone())
+                        else {
+                            return type_info.clone();
+                        };
+                        let pre_narrow = pre_info.narrowed_type_at_facets(resolved_chain.facets());
+                        let mut restored = type_info.clone();
+                        restored.update_for_assignment(resolved_chain.facets(), pre_narrow);
+                        restored
+                    }
+                    None => pre_info.clone(),
                 }
             }
             NarrowOp::Atomic(None, op) => {
@@ -3160,6 +3207,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             (Type::Literal(left), Type::Literal(right)) => left.value == right.value,
             _ => false,
         }
+    }
+
+    /// If `source` resolves to `unittest.mock._patch[T]` (or a subclass such as
+    /// `_patch_pass_arg[T]`), return the replacement value type `T`.
+    fn unittest_mock_patch_value_type(&self, source: PatchSource) -> Option<Type> {
+        let ty = match source {
+            PatchSource::ContextExpr(idx) => self.get_idx(idx).ty().clone(),
+            PatchSource::Decorator(idx) => self.get_idx(idx).ty.clone(),
+        };
+        let Type::ClassType(cls) = &ty else {
+            return None;
+        };
+        let patch_base = iter::once(cls)
+            .chain(
+                self.get_mro_for_class(cls.class_object())
+                    .ancestors(self.stdlib),
+            )
+            .find(|base| base.is(KnownClass::UnittestMockPatch))
+            .map(|base| base.substitute_with(&cls.substitution(), self))?;
+        patch_base.targs().as_slice().first().cloned()
     }
 }
 

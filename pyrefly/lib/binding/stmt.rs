@@ -63,6 +63,7 @@ use ruff_python_ast::visitor::walk_stmt;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
+use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use starlark_map::unordered_map::UnorderedMap;
@@ -115,6 +116,7 @@ use crate::binding::expr::Usage;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowOps;
+use crate::binding::narrow::PatchSource;
 use crate::binding::narrow::identifier_and_chain_prefix_for_expr;
 use crate::binding::polars::polars_column_mutation;
 use crate::binding::raises::Op;
@@ -2574,6 +2576,7 @@ impl<'a> BindingsBuilder<'a> {
                 let mut entry = None;
                 let mut context_ranges = Vec::with_capacity(x.items.len());
                 let mut item_ranges = Vec::with_capacity(x.items.len());
+                let mut active_patches = Vec::new();
                 let in_class_body = self.scopes.in_class_body();
                 for mut item in x.items {
                     let item_range = item.range();
@@ -2581,6 +2584,16 @@ impl<'a> BindingsBuilder<'a> {
                     context_ranges.push(expr_range);
                     let mut context = self.declare_current_idx(Key::ContextExpr(expr_range));
                     self.ensure_expr(&mut item.context_expr, context.usage());
+                    let patch_subjects: Vec<_> = self
+                        .extract_unittest_patch_subjects(&item.context_expr)
+                        .into_iter()
+                        .map(|subject| {
+                            let pre_opt_value = self
+                                .scopes
+                                .current_flow_value_idx(Hashed::new(subject.name()));
+                            (subject, pre_opt_value)
+                        })
+                        .collect();
                     let context_idx = self.insert_binding_current(
                         context,
                         Binding::Expr(None, Box::new(item.context_expr)),
@@ -2615,6 +2628,28 @@ impl<'a> BindingsBuilder<'a> {
                                 in_class_body,
                             ),
                         );
+                    }
+                    // Narrow the patched targets inside the `with` body unless `as <target>`
+                    // rebound the root name itself.
+                    for (subject, pre_opt_value) in patch_subjects {
+                        if self
+                            .scopes
+                            .current_flow_value_idx(Hashed::new(subject.name()))
+                            == pre_opt_value
+                            && let Some((pre_idx, pre_value)) = self.apply_unittest_patch_narrow(
+                                &subject,
+                                PatchSource::ContextExpr(context_idx),
+                                item_range,
+                            )
+                        {
+                            active_patches.push((
+                                subject,
+                                context_idx,
+                                pre_idx,
+                                pre_value,
+                                item_range,
+                            ));
+                        }
                     }
                     item_ranges.push(item_range);
                 }
@@ -2665,6 +2700,28 @@ impl<'a> BindingsBuilder<'a> {
                     }
                 }
                 self.scopes.release(entry);
+                // Context managers exit in reverse order; restore each patched target unless
+                // the `with` body rebound the root name itself.
+                for (subject, context_idx, pre_idx, pre_value, item_range) in
+                    active_patches.into_iter().rev()
+                {
+                    if self
+                        .scopes
+                        .current_flow_value_idx(Hashed::new(subject.name()))
+                        == pre_value
+                    {
+                        let mut narrow_ops = NarrowOps::new();
+                        narrow_ops.and_atomic_for_subject(
+                            subject,
+                            AtomicNarrowOp::PatchRestore {
+                                patch: context_idx,
+                                pre: pre_idx,
+                            },
+                            item_range,
+                        );
+                        self.bind_narrow_ops(&narrow_ops, NarrowUseLocation::Span(with_range));
+                    }
+                }
             }
             Stmt::Match(x) => {
                 self.stmt_match(x, parent);
