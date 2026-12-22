@@ -25,10 +25,9 @@ export default function init(input: Uint8Array): Promise<unknown>;
 export class State {
   constructor(version: string);
   free(): void;
-  updateSandboxFiles(files: Record<string, string>, forceUpdate: boolean): string | null;
-  updateSingleFile(filename: string, content: string): void;
+  updateWebFiles(changes: Record<string, string | null>): void;
   setActiveFile(filename: string): void;
-  pendingImports(): string[];
+  pendingImports(): string[][];
   getErrors(): Diagnostic[];
   hover(line: number, column: number): {contents: Hover['contents'][]} | null;
   semanticTokens(range: ScalarRange | null): SemanticTokens | null;

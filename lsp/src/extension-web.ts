@@ -10,7 +10,7 @@
 import * as vscode from 'vscode';
 import {LanguageClient, LanguageClientOptions} from 'vscode-languageclient/browser';
 import {
-  CONFIG_FILES, READ_FILE, SUPPORTED_SCHEMES, ProjectOptions, ReadParams, WorkspaceFile,
+  READ_FILE, SUPPORTED_SCHEMES, ProjectOptions, ReadParams, WorkspaceFile,
 } from './web-session';
 
 let client: LanguageClient | undefined;
@@ -42,7 +42,7 @@ async function readWorkspaceFile(params: ReadParams): Promise<WorkspaceFile | nu
       }
       return {uri: uri.toString(), filename, content: new TextDecoder().decode(data)};
     } catch (error) {
-      if (!(error instanceof vscode.FileSystemError) || error.code !== 'FileNotFound') {
+      if (!(error instanceof vscode.FileSystemError) || !['FileNotFound', 'FileNotADirectory'].includes(error.code)) {
         throw error;
       }
     }
@@ -65,17 +65,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return;
   }
 
-  const projects: ProjectOptions[] = [];
-  for (const folder of vscode.workspace.workspaceFolders ?? []) {
-    const files: Record<string, string> = {};
-    for (const filename of CONFIG_FILES) {
-      const file = await readWorkspaceFile({rootUri: folder.uri.toString(), filenames: [filename]});
-      if (file) { files[filename] = file.content; }
-    }
-    projects.push({
-      uri: folder.uri.toString(), pythonVersion: configuredPythonVersion(folder.uri), files,
-    });
-  }
+  const projects: ProjectOptions[] = (vscode.workspace.workspaceFolders ?? []).map(folder => ({
+    uri: folder.uri.toString(), pythonVersion: configuredPythonVersion(folder.uri),
+  }));
 
   const watcher = vscode.workspace.createFileSystemWatcher('**/*.{py,pyi,toml}');
   const worker = new Worker(vscode.Uri.joinPath(

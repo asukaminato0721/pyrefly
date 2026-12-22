@@ -38,7 +38,9 @@ async function checkVsix(filename) {
     'dist/pyrefly_wasm_bg.wasm', 'dist/web-manifest.json']) {
     assert.ok(files.has(name), 'Missing browser package asset: ' + name);
   }
-  assert.ok(JSON.parse(files.get('package.json')).browser);
+  const extension = JSON.parse(files.get('package.json'));
+  assert.ok(extension.browser);
+  assert.equal(extension.main, undefined);
   const manifest = JSON.parse(files.get('dist/web-manifest.json'));
   for (const name of ['pyrefly-web-worker.js', 'pyrefly_wasm_bg.wasm']) {
     assert.equal(createHash('sha256').update(files.get('dist/' + name)).digest('hex'), manifest[name]);

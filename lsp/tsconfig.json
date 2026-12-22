@@ -16,6 +16,7 @@
         ".vscode-test",
         "src/extension-web.ts",
         "src/pyrefly-web-worker.ts",
-        "src/worker-globals.d.ts"
+        "src/web-session.ts",
+        "src/web-test"
     ],
 }

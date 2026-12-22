@@ -124,7 +124,8 @@ pub fn resolve_unconfigured_config(start: &Path, over: UnconfiguredOverride) -> 
     }
 }
 
-fn basic_fallback() -> ConfigFile {
+/// The no-config default, also used by hosts without a local filesystem.
+pub fn basic_fallback() -> ConfigFile {
     ConfigFile {
         root: ConfigBase {
             preset: Some(Preset::Basic),

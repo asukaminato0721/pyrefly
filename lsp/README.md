@@ -59,71 +59,34 @@ settings:
   such a completion also inserts the required import statement. Set to `false` to
   only complete symbols that are already in scope.
 
-## Development
+## Browser Extension
 
-### Build the browser extension
+The browser uses the CLI's basic preset unless the workspace root contains
+`pyrefly.toml` or a `[tool.pyrefly]` section in `pyproject.toml`. It can read
+workspace files, including `src/`, relative search paths, and local stubs.
+It cannot run an interpreter or read packages outside the workspace.
 
-Install Rust, Node.js, and the [WASM build prerequisites](../pyrefly_wasm/README.md#prerequisites). From the repository root, run:
+Install the [WASM prerequisites](../pyrefly_wasm/README.md#prerequisites).
+From the repository root, run:
 
 ```bash
 bash pyrefly_wasm/build.sh --no-opt
 cd lsp
 npm ci
-npm run compile
+npm run compile:web
 code .
 ```
 
-Select the `Run Web Extension` launch configuration. The argument
-`--extensionDevelopmentKind=web` selects the browser extension host.
-Use **Developer: Show Running Extensions** to check the host.
+Start **Run Web Extension**. Use **Developer: Show Running Extensions** to
+verify that Pyrefly runs in the web extension host.
 
-### Browser support boundaries
-
-The browser extension reads `pyrefly.toml` or `[tool.pyrefly]` in `pyproject.toml`
-from each workspace folder. Changes to these files take effect without a reload.
-The Rust checker applies their diagnostic settings and Python version.
-
-Workspace imports use paths relative to the workspace root. The browser cannot
-start an interpreter. Interpreter packages, custom search paths, and nested
-project configurations are not supported, so results can differ from the CLI.
-Untitled documents and files outside a workspace use single-file analysis.
-Notebook cells are not supported. Reload after adding or removing workspace folders.
-Each workspace supports at most 1000 files, 1 MiB per file, and 10 MiB in total.
-
-The Python-version precedence is:
-
-1. `python-version` in `pyrefly.toml`.
-2. `python-version` in `[tool.pyrefly]` in `pyproject.toml`, if `pyrefly.toml` is absent.
-3. The resource setting `python.pyrefly.pythonVersion`.
-4. Python 3.12.
-
-TOML updates take effect during rechecking. Reload the window after changing the
-editor setting. Invalid versions produce configuration errors.
-Browser support does not change the desktop analysis settings or its workspace-host requirement.
-
-### Test and package
-
-Run these commands from `lsp` after building WASM:
+To test the packaged extension in Chromium, run these commands from `lsp`:
 
 ```bash
 npm run test:web
-npx @vscode/vsce package --no-dependencies --target web --out pyrefly-web.vsix
+npm run package:web
 node tests/check-vsix.cjs pyrefly-web.vsix
-unzip -q pyrefly-web.vsix -d web-test
+unzip -oq pyrefly-web.vsix -d web-test
 npx playwright install chromium
 npm run test:web:host
 ```
-
-The worker tests use the actual WASM binary. The build tests check normal and watch
-builds after regenerated bindings. The package check rejects absent or mismatched
-assets. The browser-host test loads the extracted VSIX, checks activation and
-diagnostics, and applies a converted auto-import completion.
-The CI workflow builds WASM once and supplies that pair to native and web packaging jobs.
-
-For the final check on vscode.dev, serve the extracted `web-test/extension`
-directory over HTTPS with CORS enabled. Use **Developer: Install Extension From
-Location...** to install from that URL, if the command is available in the deployed
-VS Code version. Open a Python file with a type error. Check the Pyrefly diagnostic
-and accept a `reveal_type` completion.
-Record this result separately from local tests. A local browser-host test does
-not establish that vscode.dev activation works.

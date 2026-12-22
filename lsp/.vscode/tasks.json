@@ -3,11 +3,11 @@
   "tasks": [
     {
       "type": "npm",
-      "script": "watch",
+      "script": "watch:web",
       "group": "build",
       "isBackground": true,
       "problemMatcher": ["$tsc-watch"],
-      "label": "npm: watch"
+      "label": "npm: watch:web"
     }
   ]
 }

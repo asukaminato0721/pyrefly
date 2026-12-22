@@ -35,7 +35,6 @@
         "editorHoverVerbosityLevel"
     ],
     "main": "./dist/extension",
-    "browser": "./dist/extension-web",
     "activationEvents": [
         "onLanguage:python",
         "onNotebook:jupyter-notebook"
@@ -436,16 +435,19 @@
     "scripts": {
         "compile": "npm run check-types && node esbuild.js",
         "check-types": "tsc --noEmit --project tsconfig.json && tsc --noEmit --project tsconfig.web.json",
-        "watch": "npm-run-all -p watch:*",
+        "compile:web": "npm run check-types && node esbuild.js --web-only",
+        "watch": "npm-run-all -p watch:esbuild watch:tsc-node",
+        "watch:web": "npm-run-all -p watch:esbuild-web watch:tsc-web",
+        "watch:esbuild-web": "node esbuild.js --web-only --watch",
         "watch:esbuild": "node esbuild.js --watch",
         "watch:tsc-node": "tsc --noEmit --watch --project tsconfig.json",
         "watch:tsc-web": "tsc --noEmit --watch --project tsconfig.web.json",
         "vscode:prepublish": "npm run package",
         "package": "npm run check-types && node esbuild.js --production",
         "test": "vscode-test",
-        "test:web": "npm run compile && node --test tests/build.test.cjs tests/web-worker.test.cjs",
+        "test:web": "npm run compile:web && node --test tests/build.test.cjs tests/web-worker.test.cjs",
         "test:web:host": "node tests/run-web-host.cjs",
-        "package:web": "npm run check-types && node esbuild.js --production --web-only"
+        "package:web": "npm run check-types && node esbuild.js --production --web-only && cd dist/web && vsce package --no-dependencies --no-update-package-json --target web --out ../../pyrefly-web.vsix"
     },
     "devDependencies": {
         "@types/mocha": "^10.0.10",

@@ -261,7 +261,14 @@ export class State {
         if (method === 'updateSingleFile' && args[0] in files) {
             files[args[0]] = args[1];
         }
-        this.call('updateSandboxFiles', [files, true]);
+        if (this.web || method === 'updateWebFiles') {
+            if (method === 'updateWebFiles') {
+                return { ...files, ...args };
+            }
+            this.call('updateWebFiles', files);
+        } else {
+            this.call('updateSandboxFiles', [files, true]);
+        }
         if (this.activeFile !== undefined) {
             this.call('setActiveFile', this.activeFile);
         }
@@ -275,10 +282,23 @@ export class State {
         ]);
         // `null` means that the playground kept its files.
         if (version !== null) {
+            this.web = false;
             this.files = { ...files };
             this.activeFile = undefined;
         }
         return version;
+    }
+
+    updateWebFiles(changes) {
+        this.call('updateWebFiles', changes);
+        this.web = true;
+        for (const [name, text] of Object.entries(changes)) {
+            if (text === null) {
+                delete this.files[name];
+            } else {
+                this.files[name] = text;
+            }
+        }
     }
 
     updateSingleFile(filename, content) {

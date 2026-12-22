@@ -20,6 +20,11 @@ function fixture(t) {
   const inputs = path.join(directory, 'pyrefly_wasm/target');
   fs.mkdirSync(path.join(root, 'src/web-test'), {recursive: true});
   fs.mkdirSync(inputs, {recursive: true});
+  fs.writeFileSync(path.join(root, 'package.json'), '{"main":"./dist/extension"}');
+  fs.mkdirSync(path.join(root, 'images'));
+  for (const name of ['README.md', 'LICENSE', 'src/extension.ts']) {
+    fs.writeFileSync(path.join(root, name), '');
+  }
   fs.symlinkSync(path.resolve(__dirname, '../node_modules'), path.join(root, 'node_modules'), 'junction');
   fs.copyFileSync(path.resolve(__dirname, '../esbuild.js'), path.join(root, 'esbuild.js'));
   fs.writeFileSync(path.join(root, 'src/extension-web.ts'), 'export const activate = () => {};');
@@ -38,6 +43,13 @@ function fixture(t) {
   return {root, inputs, generate};
 }
 
+test('desktop builds do not need or include web assets', t => {
+  const {root} = fixture(t);
+  const build = spawnSync(process.execPath, ['esbuild.js', '--production'], {cwd: root, encoding: 'utf8'});
+  assert.equal(build.status, 0, build.stderr);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'dist')), ['extension.js']);
+});
+
 test('one build consumes matching regenerated bindings and rejects incomplete inputs', t => {
   const f = fixture(t);
   const build = () => spawnSync(process.execPath, ['esbuild.js', '--web-only'], {cwd: f.root, encoding: 'utf8'});
@@ -45,8 +57,8 @@ test('one build consumes matching regenerated bindings and rejects incomplete in
   assert.equal(build().status, 0);
   f.generate('second-generation');
   assert.equal(build().status, 0);
-  assert.match(fs.readFileSync(path.join(f.root, 'dist/pyrefly-web-worker.js'), 'utf8'), /second-generation/);
-  assert.equal(fs.readFileSync(path.join(f.root, 'dist/pyrefly_wasm_bg.wasm'), 'utf8'), 'second-generation');
+  assert.match(fs.readFileSync(path.join(f.root, 'dist/web/dist/pyrefly-web-worker.js'), 'utf8'), /second-generation/);
+  assert.equal(fs.readFileSync(path.join(f.root, 'dist/web/dist/pyrefly_wasm_bg.wasm'), 'utf8'), 'second-generation');
   fs.writeFileSync(path.join(f.inputs, 'pyrefly_wasm.js'), 'export const marker = "unpaired";');
   assert.notEqual(build().status, 0);
   fs.unlinkSync(path.join(f.inputs, 'pyrefly_wasm_bg.wasm'));
@@ -70,7 +82,7 @@ test('watch builds consume a regenerated pair on the first rebuild', {timeout: 1
   child.stdout.on('data', data => { output += data; });
   async function waitFor(marker) {
     const deadline = Date.now() + 10000;
-    const outputPath = path.join(f.root, 'dist/pyrefly-web-worker.js');
+    const outputPath = path.join(f.root, 'dist/web/dist/pyrefly-web-worker.js');
     while (!fs.existsSync(outputPath) || !fs.readFileSync(outputPath, 'utf8').includes(marker)) {
       assert.ok(Date.now() < deadline, output);
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -79,5 +91,5 @@ test('watch builds consume a regenerated pair on the first rebuild', {timeout: 1
   await waitFor('first-generation');
   f.generate('second-generation');
   await waitFor('second-generation');
-  assert.equal(fs.readFileSync(path.join(f.root, 'dist/pyrefly_wasm_bg.wasm'), 'utf8'), 'second-generation');
+  assert.equal(fs.readFileSync(path.join(f.root, 'dist/web/dist/pyrefly_wasm_bg.wasm'), 'utf8'), 'second-generation');
 });

@@ -4901,6 +4901,26 @@ impl State {
         &self.config_finder
     }
 
+    /// Return failed lookups from the last check, independent of diagnostic
+    /// suppression. An in-memory host can supply the missing files and recheck.
+    pub(crate) fn unresolved_imports<'a>(
+        &self,
+        handles: impl Iterator<Item = &'a Handle>,
+    ) -> SmallSet<ModuleName> {
+        let state = self.state.read();
+        let mut missing = SmallSet::new();
+        for handle in handles {
+            if let Some(module) = state.modules.get(handle) {
+                for (name, result) in module.imports.iter() {
+                    if matches!(result, FindingOrError::Error(_)) {
+                        missing.insert(*name);
+                    }
+                }
+            }
+        }
+        missing
+    }
+
     /// See `StateData::generation`.
     pub(crate) fn generation(&self) -> u64 {
         self.state.read().generation

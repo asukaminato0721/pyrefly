@@ -20,25 +20,22 @@ use lsp_types::SemanticTokens;
 use lsp_types::SemanticTokensLegend;
 use lsp_types::TextEdit;
 use pyrefly_build::handle::Handle;
-use pyrefly_build::source_db::LiveSourceDatabase;
-use pyrefly_build::source_db::SourceDatabase;
 use pyrefly_build::source_db::map_db::MapDatabase;
 use pyrefly_config::config::ConfigFile;
 use pyrefly_config::config::toml_error_span;
 use pyrefly_config::error_kind::ShownSeverity;
 use pyrefly_config::finder::ConfigFinder;
 use pyrefly_config::pyproject::PyProject;
+use pyrefly_config::resolve_unconfigured::basic_fallback;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModulePathDetails;
-use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::lined_buffer::DisplayPos;
 use pyrefly_util::lined_buffer::DisplayRange;
 use pyrefly_util::lined_buffer::LineNumber;
 use pyrefly_util::lined_buffer::LinedBuffer;
-use pyrefly_util::lock::Mutex;
 use pyrefly_util::prelude::VecExt;
 use pyrefly_util::thread_pool::ThreadCount;
 use ruff_text_size::TextRange;
@@ -49,6 +46,7 @@ use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 
 use crate::lsp::wasm::hover::get_hover;
+use crate::memory_project::SharedMapDatabase;
 use crate::memory_project::memory_config;
 use crate::state::load::FileContents;
 use crate::state::lsp::AllOffPartial;
@@ -264,50 +262,16 @@ pub struct InlayHint {
     position: Position,
 }
 
-/// Records module requests before diagnostic filtering or suppression.
-#[derive(Debug)]
-struct ImportRequestsDatabase {
-    modules: MapDatabase,
-    requests: Arc<Mutex<SmallSet<ModuleName>>>,
-}
-
-impl SourceDatabase for ImportRequestsDatabase {
-    fn lookup(
-        &self,
-        module: ModuleName,
-        origin: Option<&Path>,
-        style: Option<ModuleStyle>,
-    ) -> Option<ModulePath> {
-        let result = self.modules.lookup(module, origin, style);
-        if result.is_none()
-            && origin.is_some_and(|origin| {
-                self.modules
-                    .values()
-                    .any(|paths| paths.iter().any(|path| path.as_path() == origin))
-            })
-        {
-            self.requests.lock().insert(module);
-        }
-        result
-    }
-
-    fn handle_from_module_path(&self, path: &ModulePath) -> Option<Handle> {
-        self.modules.handle_from_module_path(path)
-    }
-
-    fn as_live_source_database(&self) -> Option<&dyn LiveSourceDatabase> {
-        None
-    }
-}
-
 pub struct Playground {
     state: State,
     handles: SmallMap<String, Handle>,
     active_filename: String,
     sys_info: SysInfo,
     default_sys_info: SysInfo,
-    import_requests: Arc<Mutex<SmallSet<ModuleName>>>,
-    config_finder: ConfigFinder,
+    config: ArcId<ConfigFile>,
+    modules: SharedMapDatabase,
+    web_files: Option<SmallMap<String, Arc<String>>>,
+    import_roots: Vec<PathBuf>,
     /// Diagnostics produced while loading/parsing configuration in the sandbox
     config_diagnostics: Vec<Diagnostic>,
 }
@@ -321,16 +285,17 @@ impl Playground {
         let config_finder = ConfigFinder::new_constant(config.dupe());
 
         let state = State::new(config_finder, ThreadCount::default());
-        let config_finder_for_self = ConfigFinder::new_constant(config.dupe());
 
         Ok(Self {
             state,
             handles: SmallMap::new(),
             active_filename: String::new(),
+            modules: SharedMapDatabase::new(MapDatabase::new(sys_info.dupe())),
             default_sys_info: sys_info.dupe(),
             sys_info,
-            import_requests: Arc::new(Mutex::new(SmallSet::new())),
-            config_finder: config_finder_for_self,
+            config,
+            web_files: None,
+            import_roots: Vec::new(),
             config_diagnostics: Vec::new(),
         })
     }
@@ -340,14 +305,75 @@ impl Playground {
         files: SmallMap<String, String>,
         force_update: bool,
     ) -> Option<String> {
+        self.configure(
+            files.get("pyrefly.toml").map(String::as_str),
+            files.get("pyproject.toml").map(String::as_str),
+            force_update,
+            false,
+        )?;
+        self.web_files = None;
+        self.apply_files(
+            files
+                .into_iter()
+                .map(|(name, text)| (name, Some(Arc::new(text)))),
+        );
+        if self.handles.contains_key("sandbox.py") {
+            self.active_filename = "sandbox.py".to_owned();
+        } else if let Some((first_filename, _)) = self.handles.first() {
+            self.active_filename = first_filename.clone();
+        }
+        let version = self.sys_info.version();
+        Some(format!("{}.{}", version.major, version.minor))
+    }
+
+    /// Apply a workspace delta. A null entry removes a file. Only configuration
+    /// changes require new handles for every file and a new checking environment.
+    pub fn update_web_files(&mut self, changes: SmallMap<String, Option<String>>) {
+        let reconfigure = self.web_files.is_none()
+            || changes.contains_key("pyrefly.toml")
+            || changes.contains_key("pyproject.toml");
+        let mut files = self.web_files.take().unwrap_or_default();
+        let mut delta = Vec::new();
+        for (name, text) in changes {
+            let text = text.map(Arc::new);
+            if let Some(text) = &text {
+                files.insert(name.clone(), text.dupe());
+            } else {
+                files.shift_remove(&name);
+            }
+            delta.push((name, text));
+        }
+        if reconfigure {
+            self.configure(
+                files.get("pyrefly.toml").map(|text| text.as_str()),
+                files.get("pyproject.toml").map(|text| text.as_str()),
+                true,
+                true,
+            )
+            .expect("A forced update always installs a configuration");
+            self.apply_files(
+                files
+                    .iter()
+                    .map(|(name, text)| (name.clone(), Some(text.dupe()))),
+            );
+        } else {
+            self.apply_files(delta.into_iter());
+        }
+        self.web_files = Some(files);
+    }
+
+    fn configure(
+        &mut self,
+        pyrefly: Option<&str>,
+        pyproject: Option<&str>,
+        force_update: bool,
+        web: bool,
+    ) -> Option<()> {
         self.config_diagnostics.clear();
-        // Parse configuration if present in the in-memory files. Match the normal
-        // config precedence: pyrefly.toml beats pyproject.toml's [tool.pyrefly].
-        let config_result = files
-            .get("pyrefly.toml")
+        let config_result = pyrefly
             .map(|cfg| ("pyrefly.toml", cfg, ConfigFile::parse_config(cfg).map(Some)))
             .or_else(|| {
-                files.get("pyproject.toml").map(|cfg| {
+                pyproject.map(|cfg| {
                     (
                         "pyproject.toml",
                         cfg,
@@ -382,8 +408,14 @@ impl Playground {
         };
 
         self.handles.clear();
-        // Base configuration: use parsed config if available, otherwise defaults
-        let mut config = parsed_config.unwrap_or_default();
+        // The website sandbox has its own defaults. The editor uses the CLI fallback.
+        let mut config = parsed_config.unwrap_or_else(|| {
+            if web {
+                basic_fallback()
+            } else {
+                ConfigFile::default()
+            }
+        });
         config.interpreters.skip_interpreter_query = true;
 
         // Keep module handles and the source database on the configured Python environment.
@@ -399,70 +431,109 @@ impl Playground {
         self.sys_info = SysInfo::new(desired_version, desired_platform.clone());
         config.python_environment.python_version = Some(self.sys_info.version());
         config.python_environment.python_platform = Some(desired_platform);
+        self.import_roots.clear();
+        if web {
+            // The host can only read workspace-relative paths. Probe src/ before
+            // the flat layout without requiring a directory listing from the host.
+            let mut roots = SmallSet::new();
+            let mut add_root = |root: &Path| {
+                if root
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                {
+                    roots.insert(
+                        root.components()
+                            .filter(|c| *c != Component::CurDir)
+                            .collect::<PathBuf>(),
+                    );
+                }
+            };
+            for root in config.search_path() {
+                add_root(root);
+            }
+            if !config.disable_search_path_heuristics {
+                add_root(Path::new("src"));
+                add_root(Path::new(""));
+            }
+            if let Some(paths) = &config.python_environment.site_package_path {
+                for root in paths {
+                    add_root(root);
+                }
+            } else {
+                add_root(Path::new("typings"));
+                add_root(Path::new(&format!(
+                    ".venv/lib/python{}.{}/site-packages",
+                    desired_version.major, desired_version.minor
+                )));
+                add_root(Path::new(".venv/Lib/site-packages"));
+            }
+            self.import_roots.extend(roots);
+        }
         config.python_environment.set_empty_to_default();
+        config.source_db = Some(ArcId::new(Box::new(self.modules.clone())));
+        config.configure();
+        self.config = ArcId::new(config);
+        self.state = State::new(
+            ConfigFinder::new_constant(self.config.dupe()),
+            ThreadCount::default(),
+        );
+        Some(())
+    }
 
-        // Build source DB from .py and .pyi files only
-        let mut file_contents = Vec::new();
-        let mut source_db = MapDatabase::new(self.sys_info.dupe());
-        for (filename, content) in &files {
-            if !filename.ends_with(".py") && !filename.ends_with(".pyi") {
+    fn apply_files(&mut self, changes: impl Iterator<Item = (String, Option<Arc<String>>)>) {
+        let mut memory = Vec::new();
+        let mut modules_changed = false;
+        for (name, text) in changes {
+            if !name.ends_with(".py") && !name.ends_with(".pyi") {
                 continue;
             }
-            let suffix = if filename.ends_with(".pyi") {
-                ".pyi"
-            } else {
-                ".py"
-            };
-            // Use from_relative_path to properly convert file paths like "folder/file.py"
-            // to module names like "folder.file" (instead of incorrectly creating "folder/file").
-            // Only the normal components count, so `./folder//file.py` and `/folder/file.py`
-            // give the same module name.
-            let relative_path: PathBuf = Path::new(filename.as_str())
-                .components()
-                .filter(|component| matches!(component, Component::Normal(_)))
-                .collect();
-            let module_name = ModuleName::from_relative_path(&relative_path).unwrap_or_else(|_| {
-                ModuleName::from_str(filename.strip_suffix(suffix).unwrap_or(filename))
-            });
-            let module_path = PathBuf::from(filename.clone());
-            let memory_path = ModulePath::memory(module_path.clone());
-
-            source_db.insert(module_name, memory_path.dupe());
-
-            let handle = Handle::new(module_name, memory_path, self.sys_info.dupe());
-            self.handles.insert(filename.clone(), handle);
-            file_contents.push((
-                module_path,
-                Some(Arc::new(FileContents::from_source(content.clone()))),
-            ));
+            let path = PathBuf::from(&name);
+            if text.is_none() {
+                modules_changed |= self.handles.shift_remove(&name).is_some();
+            } else if !self.handles.contains_key(&name) {
+                let relative: PathBuf = path
+                    .components()
+                    .filter(|part| matches!(part, Component::Normal(_)))
+                    .collect();
+                // An empty root matches every file. Prefer the explicit package
+                // roots for naming, even when lookup probes the flat layout first.
+                let roots = self
+                    .import_roots
+                    .iter()
+                    .filter(|root| !root.as_os_str().is_empty());
+                let module = ModuleName::from_path(&relative, roots, &[])
+                    .or_else(|| ModuleName::from_relative_path(&relative).ok())
+                    .expect("Python filenames have a supported extension and UTF-8 components");
+                self.handles.insert(
+                    name,
+                    Handle::new(
+                        module,
+                        ModulePath::memory(path.clone()),
+                        self.sys_info.dupe(),
+                    ),
+                );
+                modules_changed = true;
+            }
+            memory.push((path, text.map(|text| Arc::new(FileContents::Source(text)))));
         }
 
-        self.import_requests.lock().clear();
-        config.source_db = Some(ArcId::new(Box::new(ImportRequestsDatabase {
-            modules: source_db,
-            requests: self.import_requests.dupe(),
-        })));
-
-        config.configure();
-        let config = ArcId::new(config);
-        let new_config_finder = ConfigFinder::new_constant(config.dupe());
-
-        self.state = State::new(new_config_finder, ThreadCount::default());
-        self.config_finder = ConfigFinder::new_constant(config.dupe());
-
-        if self.handles.contains_key("sandbox.py") {
-            self.active_filename = "sandbox.py".to_owned();
-        } else if let Some((first_filename, _)) = self.handles.first() {
-            self.active_filename = first_filename.clone();
+        if modules_changed {
+            let mut db = MapDatabase::new(self.sys_info.dupe());
+            for handle in self.handles.values() {
+                db.insert(handle.module(), handle.path().dupe());
+            }
+            self.modules.replace(db);
         }
-
         let mut transaction = self
             .state
             .new_committable_transaction(Require::Exports, None);
-        transaction.as_mut().set_memory(file_contents);
-
-        let handles: Vec<Handle> = self.handles.values().map(|handle| handle.dupe()).collect();
-
+        transaction.as_mut().set_memory(memory);
+        if modules_changed {
+            transaction
+                .as_mut()
+                .invalidate_find_for_configs(SmallSet::from_iter([self.config.dupe()]));
+        }
+        let handles: Vec<_> = self.handles.values().map(|handle| handle.dupe()).collect();
         self.state.run_with_committing_transaction(
             transaction,
             &handles,
@@ -470,38 +541,12 @@ impl Playground {
             None,
             None,
         );
-        Some(format!(
-            "{}.{}",
-            desired_version.major, desired_version.minor
-        ))
     }
 
     pub fn update_single_file(&mut self, filename: String, content: String) {
-        if let Some(_handle) = self.handles.get(&filename) {
-            let module_path = PathBuf::from(&filename);
-            let file_content = vec![(
-                module_path,
-                Some(Arc::new(FileContents::from_source(content))),
-            )];
-
-            let mut transaction = self
-                .state
-                .new_committable_transaction(Require::Exports, None);
-            transaction.as_mut().set_memory(file_content);
-
-            let handles: Vec<Handle> = self.handles.values().map(|handle| handle.dupe()).collect();
-
-            self.state.run_with_committing_transaction(
-                transaction,
-                &handles,
-                Require::Everything,
-                None,
-                None,
-            );
-
-            if self.handles.contains_key(&filename) {
-                self.active_filename = filename;
-            }
+        if self.handles.contains_key(&filename) {
+            self.apply_files(std::iter::once((filename.clone(), Some(Arc::new(content)))));
+            self.active_filename = filename;
         }
     }
 
@@ -509,22 +554,27 @@ impl Playground {
         self.active_filename = filename.to_owned();
     }
 
-    /// Returns canonical module names requested by Python import resolution.
-    pub fn pending_imports(&self) -> Vec<String> {
-        let Some(handle) = self.handles.values().next() else {
-            return Vec::new();
-        };
-        let requests: Vec<_> = self.import_requests.lock().iter().copied().collect();
-        let transaction = self.state.transaction();
-        requests
+    /// Each request lists the workspace files to try in Python lookup order.
+    pub fn pending_imports(&self) -> Vec<Vec<String>> {
+        self.state
+            .unresolved_imports(self.handles.values())
             .into_iter()
-            .filter(|module| {
-                transaction
-                    .import_handle(handle, *module, None)
-                    .finding()
-                    .is_none()
+            .filter(|module| module.is_importable())
+            .map(|module| {
+                let path = module.as_str().replace('.', "/");
+                self.import_roots
+                    .iter()
+                    .flat_map(|root| {
+                        let path = root.join(&path).to_string_lossy().replace('\\', "/");
+                        [
+                            format!("{path}/__init__.pyi"),
+                            format!("{path}/__init__.py"),
+                            format!("{path}.pyi"),
+                            format!("{path}.py"),
+                        ]
+                    })
+                    .collect()
             })
-            .map(|module| module.to_string())
             .collect()
     }
 
@@ -845,22 +895,37 @@ assert_type(a, Literal[{expected}])
         let mut files = SmallMap::new();
         files.insert(
             "main.py".to_owned(),
-            "from utils import f  # pyrefly: ignore[missing-import]\nf()\n".to_owned(),
+            Some("from utils import f  # pyrefly: ignore[missing-import]\nf()\n".to_owned()),
         );
-        state.update_sandbox_files(files.clone(), true);
+        state.update_web_files(files);
         assert!(
             state
                 .get_errors()
                 .iter()
                 .all(|error| error.kind != "missing-import")
         );
-        assert!(state.pending_imports().contains(&"utils".to_owned()));
+        assert!(
+            state
+                .pending_imports()
+                .iter()
+                .flatten()
+                .any(|path| path == "utils.py")
+        );
+        let generation = state.state.generation();
+        let mut files = SmallMap::new();
         files.insert(
             "utils.py".to_owned(),
-            "def f() -> int: return 1\n".to_owned(),
+            Some("def f() -> int: return 1\n".to_owned()),
         );
-        state.update_sandbox_files(files, true);
-        assert!(!state.pending_imports().contains(&"utils".to_owned()));
+        state.update_web_files(files);
+        assert!(state.state.generation() > generation);
+        assert!(
+            !state
+                .pending_imports()
+                .iter()
+                .flatten()
+                .any(|path| path == "utils.py")
+        );
     }
 
     #[test]

@@ -117,10 +117,6 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: pyrefly-${{ matrix.platform }}-${{ matrix.arch }}
-      - uses: actions/download-artifact@v7
-        with:
-          name: pyrefly-wasm-inputs
-          path: pyrefly_wasm/target
       - name: Rename .vsix to .zip
         run: |
             mv *.vsix *.zip
@@ -132,6 +128,8 @@ jobs:
           else
             unzip *.zip -d extracted
           fi
+          test ! -e extracted/extension/dist/pyrefly_wasm_bg.wasm
+          test ! -e extracted/extension/dist/web
         shell: bash
       - name: Copy extracted files to lsp/bin
         run: |

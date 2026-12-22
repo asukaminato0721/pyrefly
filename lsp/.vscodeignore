@@ -4,6 +4,7 @@
 .gitignore
 **/tsconfig.json
 **/tsconfig.base.json
+**/tsconfig.web.json
 client/node_modules/**
 !client/node_modules/vscode-jsonrpc/**
 !client/node_modules/vscode-languageclient/**
@@ -19,7 +20,12 @@ build-pyrefly.js
 tests/**
 web-test/**
 .vscode-test-web/**
+dist/web/**
 dist/web-test/**
+dist/extension-web.js
+dist/pyrefly-web-worker.js
+dist/*.wasm
+dist/web-manifest.json
 dist/test/**
 **/.fingerprint/
 **/build/

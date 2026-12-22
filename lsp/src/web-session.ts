@@ -17,7 +17,6 @@ export const CONFIG_FILES = ['pyrefly.toml', 'pyproject.toml'];
 export interface ProjectOptions {
   uri: string;
   pythonVersion: string;
-  files: Record<string, string>;
 }
 export interface ReadParams {
   rootUri: string;
@@ -78,94 +77,106 @@ export class WebSession {
   readonly files = new Map<string, string>();
   readonly uris = new Map<string, string>();
   readonly opened = new Set<string>();
-  private readonly reads = new Map<string, Promise<WorkspaceFile | null>>();
-  private applied = new Map<string, string>();
+  private readonly reads = new Map<string, {filenames: string[]; loaded?: string}>();
+  private readonly configs = new Set(CONFIG_FILES);
+  private readonly changes = new Map<string, string | null>();
+  private readonly sizes = new Map<string, number>();
+  private total = 0;
   private revision = 0;
 
   constructor(
     readonly options: ProjectOptions,
     readonly state: State,
     private readonly read: (params: ReadParams) => Promise<WorkspaceFile | null>,
-  ) {
-    for (const [name, text] of Object.entries(options.files)) {
-      this.files.set(name, text);
-      this.uris.set(name, fileUri(options.uri, name));
-    }
-  }
+    private readonly warn: (message: string) => void,
+  ) {}
 
-  /** Cache successful, missing, and in-flight reads until a filesystem event. */
-  private load(module: string): Promise<WorkspaceFile | null> {
-    let request = this.reads.get(module);
-    if (!request) {
-      const path = module.replace(/\./g, '/');
-      request = this.read({
-        rootUri: this.options.uri,
-        filenames: [path + '/__init__.pyi', path + '/__init__.py', path + '.pyi', path + '.py'],
-      });
-      this.reads.set(module, request);
+  setFile(name: string, text: string, uri: string): void {
+    const size = new TextEncoder().encode(text).length;
+    const total = this.total - (this.sizes.get(name) ?? 0) + size;
+    if (size > 1024 * 1024) {
+      throw new Error('Pyrefly web supports files up to 1 MiB: ' + name);
     }
-    return request;
-  }
-
-  /** Recheck until requested workspace modules are loaded or known absent. */
-  async rebuild(): Promise<void> {
-    this.syncState();
-    for (;;) {
-      let added = false;
-      for (const module of this.state.pendingImports()) {
-        const revision = this.revision;
-        const response = await this.load(module);
-        if (revision !== this.revision) {
-          continue;
-        }
-        if (response && !this.files.has(response.filename)) {
-          this.files.set(response.filename, response.content);
-          this.uris.set(response.filename, response.uri);
-          added = true;
-        }
-      }
-      if (!added) {
-        return;
-      }
-      this.syncState();
-    }
-  }
-
-  /** Preserve the warm Rust state when only existing source text changes. */
-  private syncState(): void {
-    let total = 0;
-    for (const [name, text] of this.files) {
-      const size = new TextEncoder().encode(text).length;
-      if (size > 1024 * 1024) {
-        throw new Error('Pyrefly web supports files up to 1 MiB: ' + name);
-      }
-      total += size;
-    }
-    if (this.files.size > 1000 || total > 10 * 1024 * 1024) {
+    if ((!this.files.has(name) && this.files.size >= 1000) || total > 10 * 1024 * 1024) {
       throw new Error('Pyrefly web supports at most 1000 files and 10 MiB per workspace.');
     }
-    const sameModules = this.applied.size === this.files.size &&
-      Array.from(this.files.keys()).every(name => this.applied.has(name)) &&
-      CONFIG_FILES.every(name => this.applied.get(name) === this.files.get(name));
-    if (sameModules) {
-      for (const [name, text] of this.files) {
-        if (text !== this.applied.get(name)) {
-          this.state.updateSingleFile(name, text);
-        }
-      }
-    } else {
-      this.state.updateSandboxFiles(Object.fromEntries(this.files), true);
-    }
-    this.applied = new Map(this.files);
+    this.sizes.set(name, size);
+    this.total = total;
+    this.files.set(name, text);
+    this.uris.set(name, uri);
+    this.changes.set(name, text);
   }
 
-  /** Remove stale disk content and cached reads after filesystem events. */
+  private remove(name: string): void {
+    if (!this.opened.has(name) && this.files.delete(name)) {
+      this.total -= this.sizes.get(name)!;
+      this.sizes.delete(name);
+      this.uris.delete(name);
+      this.changes.set(name, null);
+    }
+  }
+
+  /** Rust supplies the ordered paths. A read failure must not block diagnostics. */
+  async rebuild(): Promise<void> {
+    const revision = this.revision;
+    if (this.options.uri) {
+      for (const name of this.configs) {
+        try {
+          const file = await this.read({rootUri: this.options.uri, filenames: [name]});
+          if (revision !== this.revision) { return; }
+          if (file) {
+            this.setFile(name, file.content, file.uri);
+          } else {
+            this.remove(name);
+          }
+          this.configs.delete(name);
+        } catch (error) {
+          // Keep the last valid input and retry on the next edit.
+          this.warn(String(error));
+        }
+      }
+    }
+    const attempted = new Set<string>();
+    for (;;) {
+      if (this.changes.size) {
+        this.state.updateWebFiles(Object.fromEntries(this.changes));
+        this.changes.clear();
+      }
+      if (!this.options.uri) { return; }
+      for (const filenames of this.state.pendingImports()) {
+        const key = filenames[0];
+        if (!key || this.reads.has(key) || attempted.has(key)) { continue; }
+        attempted.add(key);
+        try {
+          const file = await this.read({rootUri: this.options.uri, filenames});
+          if (revision !== this.revision) { return; }
+          if (file && !this.opened.has(file.filename)) {
+            this.setFile(file.filename, file.content, file.uri);
+          }
+          this.reads.set(key, {filenames, loaded: file?.filename});
+        } catch (error) {
+          this.warn(String(error));
+        }
+      }
+      if (!this.changes.size) { return; }
+    }
+  }
+
+  /** Only a configuration change can change all the lookup paths at once. */
   invalidate(filename: string): void {
+    if (this.opened.has(filename)) { return; }
     this.revision++;
-    this.reads.clear();
-    if (!this.opened.has(filename)) {
-      this.files.delete(filename);
-      this.uris.delete(filename);
+    const config = CONFIG_FILES.includes(filename);
+    if (config) {
+      this.configs.add(filename);
+    } else {
+      this.remove(filename);
+    }
+    for (const [key, entry] of this.reads) {
+      if (config || entry.filenames.includes(filename)) {
+        this.reads.delete(key);
+        if (entry.loaded) { this.remove(entry.loaded); }
+      }
     }
   }
 }

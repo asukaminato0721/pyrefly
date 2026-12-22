@@ -18,7 +18,7 @@
 import {
   BrowserMessageReader, BrowserMessageWriter, createProtocolConnection,
   Diagnostic, DiagnosticSeverity, InitializeParams, InitializeResult,
-  TextDocumentSyncKind, FileChangeType,
+  TextDocumentSyncKind,
   DidOpenTextDocumentParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
   DidChangeWatchedFilesParams, TextDocumentPositionParams, SemanticTokensParams,
   SemanticTokensRangeParams, InlayHintParams,
@@ -49,6 +49,7 @@ function newSession(options: ProjectOptions): WebSession {
   }
   return new WebSession(options, state, params =>
     connection.sendRequest<WorkspaceFile | null>(READ_FILE, params),
+    message => connection.sendNotification('window/logMessage', {type: 2, message}),
   );
 }
 
@@ -99,7 +100,7 @@ function flush(): Promise<void> {
       pending.clear();
       for (const session of batch) {
         await session.rebuild();
-        publish(session);
+        if (!pending.has(session)) { publish(session); }
       }
     }
   });
@@ -141,7 +142,7 @@ connection.onRequest('initialize', async (params: InitializeParams): Promise<Ini
   return {capabilities: {
     positionEncoding: 'utf-16',
     textDocumentSync: TextDocumentSyncKind.Full,
-    completionProvider: {resolveProvider: false},
+    completionProvider: {resolveProvider: false, triggerCharacters: ['.', "'", '"']},
     hoverProvider: true, definitionProvider: true, inlayHintProvider: true,
     semanticTokensProvider: {
       legend, full: true, range: true,
@@ -161,13 +162,12 @@ connection.onNotification('textDocument/didOpen', (params: DidOpenTextDocumentPa
     .filter((item): item is {session: WebSession; filename: string} => item.filename !== undefined)
     .sort((a, b) => b.session.options.uri.length - a.session.options.uri.length)[0];
   const session = match?.session ?? newSession({
-    uri: '', pythonVersion: defaultVersion, files: {},
+    uri: '', pythonVersion: defaultVersion,
   });
   const filename = match?.filename ?? 'document.py';
   documents.set(uri, {session, filename});
+  session.setFile(filename, text, uri);
   session.opened.add(filename);
-  session.files.set(filename, text);
-  session.uris.set(filename, uri);
   schedule(session);
 });
 
@@ -178,7 +178,7 @@ connection.onNotification('textDocument/didChange', (params: DidChangeTextDocume
   }
   const content = params.contentChanges[params.contentChanges.length - 1];
   if (content) {
-    document.session.files.set(document.filename, content.text);
+    document.session.setFile(document.filename, content.text, params.textDocument.uri);
     schedule(document.session);
   }
 });
@@ -205,18 +205,6 @@ connection.onNotification('workspace/didChangeWatchedFiles', (params: DidChangeW
         continue;
       }
       session.invalidate(filename);
-      if (CONFIG_FILES.includes(filename) && change.type !== FileChangeType.Deleted) {
-        // Configuration reads use the same serialized path as module reads.
-        work = work.then(async () => {
-          const file = await connection.sendRequest<WorkspaceFile | null>(READ_FILE, {
-            rootUri: session.options.uri, filenames: [filename],
-          });
-          if (file && !session.opened.has(filename)) {
-            session.files.set(filename, file.content);
-            session.uris.set(filename, file.uri);
-          }
-        });
-      }
       schedule(session);
     }
   }

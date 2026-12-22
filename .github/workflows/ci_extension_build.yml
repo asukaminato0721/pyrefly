@@ -46,10 +46,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: pyrefly-extension-wasm
-      - name: Install wasi-sdk
-        run: |
-          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz | tar -xz -C "$RUNNER_TEMP"
-          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-34.0-x86_64-linux" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-wasi-sdk
       - run: bash pyrefly_wasm/build.sh --no-opt
       - uses: actions/upload-artifact@v6
         with:
@@ -73,7 +70,7 @@ jobs:
           node-version: 22
       - run: npm ci
         working-directory: lsp
-      - run: npx vsce package --no-dependencies --target web --out pyrefly-web.vsix ${{ needs.get_version.outputs.prerelease_flag }} ${{ needs.get_version.outputs.marketplace_version }}
+      - run: npm run package:web -- ${{ needs.get_version.outputs.prerelease_flag }} ${{ needs.get_version.outputs.marketplace_version }}
         working-directory: lsp
       - run: node tests/check-vsix.cjs pyrefly-web.vsix
         working-directory: lsp
@@ -110,7 +107,7 @@ jobs:
           echo "MARKETPLACE_VERSION=$MARKETPLACE_VERSION" >> $GITHUB_OUTPUT
           echo "PRERELEASE_FLAG=$PRERELEASE_FLAG" >> $GITHUB_OUTPUT
   package_extension:
-    needs: [get_version, build_wasm]
+    needs: get_version
     if: ${{ inputs.wheels }}
     runs-on: ubuntu-latest
     strategy:
@@ -137,10 +134,6 @@ jobs:
             binary: pyrefly-macos-arm64
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v7
-        with:
-          name: pyrefly-wasm-inputs
-          path: pyrefly_wasm/target
       - name: Download wheels
         uses: actions/download-artifact@v7
         with:
@@ -154,7 +147,7 @@ jobs:
           cache: npm
       - run: npm ci
         working-directory: lsp/
-      - run: npx vsce package --target ${{ matrix.target }} ${{ needs.get_version.outputs.prerelease_flag }} ${{ needs.get_version.outputs.marketplace_version }}
+      - run: npx vsce package --no-dependencies --target ${{ matrix.target }} ${{ needs.get_version.outputs.prerelease_flag }} ${{ needs.get_version.outputs.marketplace_version }}
         working-directory: lsp/
       - uses: actions/upload-artifact@v6
         with:
@@ -162,7 +155,7 @@ jobs:
           path: "lsp/*.vsix"
 
   build_extension:
-    needs: [get_version, build_wasm]
+    needs: get_version
     if: ${{ success() && !inputs.wheels }}
     strategy:
       fail-fast: false
@@ -218,10 +211,6 @@ jobs:
     container: ${{ matrix.container }}
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v7
-        with:
-          name: pyrefly-wasm-inputs
-          path: pyrefly_wasm/target
       - name: install toolchain dependencies
         if: ${{ matrix.container == 'ubuntu:20.04' }}
         shell: bash
@@ -279,7 +268,7 @@ jobs:
         run: echo "platform=${{ matrix.platform }}-${{ matrix.arch }}" >> ${{ matrix.github_env }}
       - run: npm ci
         working-directory: lsp/
-      - run: npx vsce package --target ${{ env.platform }} ${{ needs.get_version.outputs.prerelease_flag }} ${{needs.get_version.outputs.marketplace_version}}
+      - run: npx vsce package --no-dependencies --target ${{ env.platform }} ${{ needs.get_version.outputs.prerelease_flag }} ${{needs.get_version.outputs.marketplace_version}}
         working-directory: lsp/
       - uses: actions/upload-artifact@v6
         with:

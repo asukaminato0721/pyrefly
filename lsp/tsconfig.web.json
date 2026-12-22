@@ -10,7 +10,8 @@
     },
     "include": [
         "src/extension-web.ts",
-        "src/pyrefly-web-worker.ts"
+        "src/pyrefly-web-worker.ts",
+        "src/web-test"
     ],
     "exclude": [
         "node_modules",

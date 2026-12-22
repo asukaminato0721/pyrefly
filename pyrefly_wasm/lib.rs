@@ -28,6 +28,7 @@ use starlark_map::small_map::SmallMap;
 #[serde(tag = "method", content = "args", rename_all = "camelCase")]
 enum Request {
     UpdateSandboxFiles(SmallMap<String, String>, bool),
+    UpdateWebFiles(SmallMap<String, Option<String>>),
     UpdateSingleFile(String, String),
     SetActiveFile(String),
     GetErrors,
@@ -52,6 +53,10 @@ fn dispatch(playground: &mut Playground, request: Request) -> serde_json::Result
     match request {
         Request::UpdateSandboxFiles(files, force_update) => {
             serde_json::to_value(playground.update_sandbox_files(files, force_update))
+        }
+        Request::UpdateWebFiles(changes) => {
+            playground.update_web_files(changes);
+            Ok(Value::Null)
         }
         Request::UpdateSingleFile(filename, content) => {
             playground.update_single_file(filename, content);

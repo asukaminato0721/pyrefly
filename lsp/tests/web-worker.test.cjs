@@ -21,11 +21,14 @@ async function server(t, projects = []) {
     globalThis.postMessage = message => parentPort.postMessage(message);
     parentPort.on('message', data => globalThis.onmessage?.({data}));
     require('node:vm').runInThisContext(require('node:fs').readFileSync(workerData, 'utf8'));
-  `, {eval: true, workerData: path.resolve(__dirname, '../dist/pyrefly-web-worker.js')});
+  `, {eval: true, workerData: path.resolve(__dirname, '../dist/web/dist/pyrefly-web-worker.js')});
   t.after(() => worker.terminate());
   let nextId = 1;
   const pending = new Map();
   const disk = new Map();
+  for (const {uri, files} of projects) {
+    for (const [name, text] of Object.entries(files)) { disk.set(uri + '/' + name, text); }
+  }
   const diagnostics = new Map();
   const reads = [];
   worker.on('message', message => {
@@ -40,7 +43,12 @@ async function server(t, projects = []) {
           break;
         }
       }
-      worker.postMessage({jsonrpc: '2.0', id: message.id, result});
+      if (result?.content instanceof Error) {
+        worker.postMessage({jsonrpc: '2.0', id: message.id,
+          error: {code: -32603, message: result.content.message}});
+      } else {
+        worker.postMessage({jsonrpc: '2.0', id: message.id, result});
+      }
     } else if (message.method === 'textDocument/publishDiagnostics') {
       diagnostics.set(message.params.uri, message.params.diagnostics);
     } else if (!message.method && pending.has(message.id)) {
@@ -63,14 +71,14 @@ async function server(t, projects = []) {
   function notify(method, params) {
     worker.postMessage({jsonrpc: '2.0', method, params});
   }
-  await request('initialize', {
+  const {capabilities} = await request('initialize', {
     capabilities: {}, initializationOptions: {
-      projects, pythonVersion: '3.12',
-      wasmBytes: fs.readFileSync(path.resolve(__dirname, '../dist/pyrefly_wasm_bg.wasm')),
+      projects: projects.map(({uri, pythonVersion}) => ({uri, pythonVersion})), pythonVersion: '3.12',
+      wasmBytes: fs.readFileSync(path.resolve(__dirname, '../dist/web/dist/pyrefly_wasm_bg.wasm')),
     },
   });
   return {
-    request, notify, disk, diagnostics, reads,
+    request, notify, disk, diagnostics, reads, capabilities,
     open(uri, text) {
       notify('textDocument/didOpen', {textDocument: {uri, text, languageId: 'python', version: 1}});
     },
@@ -103,16 +111,16 @@ test('original URIs and module state stay separate across roots and untitled doc
     assert.equal(definitions[0].uri, 'file:///' + root + '/utils.py');
   }
   for (const uri of ['untitled:Untitled-1', 'file:///outside.py', 'file:///AB/main.py']) {
-    s.open(uri, 'target: int = "bad"\n');
+    s.open(uri, 'target: int = "bad"\nunknown_xyz\n');
     assert.ok(await s.hover(uri, 0, 2));
-    assert.ok(s.diagnostics.get(uri).some(item => item.code === 'bad-assignment'));
+    assert.deepEqual(s.diagnostics.get(uri).map(item => item.code), ['unknown-name']);
   }
   assert.equal(await s.hover('file:///not-open.py', 0, 0), null);
   assert.equal(await s.hover('vscode-notebook-cell:/cell.py', 0, 0), null);
 });
 
 test('UTF-16 positions and LSP completion edit shapes survive the worker boundary', {timeout: 30000}, async t => {
-  const s = await server(t, [project('file:///workspace%20name')]);
+  const s = await server(t, [project('file:///workspace%20name', '3.12', {'pyrefly.toml': ''})]);
   const uri = 'file:///workspace%20name/a%20b.py';
   const text = 's = "😀"; target: int = "bad"; count = len(s); tar\ntarget\nreveal_type';
   s.open(uri, text);
@@ -150,6 +158,8 @@ test('suppressed imports load and filesystem events invalidate positive and nega
   s.open(uri, source);
   await s.hover(uri, 1, 2);
   const firstReads = s.reads.length;
+  s.notify('workspace/didChangeWatchedFiles', {changes: [{uri, type: 2}]});
+  s.notify('workspace/didChangeWatchedFiles', {changes: [{uri: 'file:///workspace/other.py', type: 2}]});
   for (let i = 0; i < 3; i++) { await s.change(uri, source + '# edit ' + i); }
   assert.equal(s.reads.length, firstReads);
   const dependency = 'file:///workspace/utils.py';
@@ -164,7 +174,7 @@ test('suppressed imports load and filesystem events invalidate positive and nega
 });
 
 test('session and TOML Python versions survive document updates', {timeout: 30000}, async t => {
-  const source = 'import sys\nif sys.version_info >= (3, 12):\n    value: int = "bad"\nelse:\n    value: int = 1\n';
+  const source = 'import sys\nif sys.version_info >= (3, 12):\n    unknown_xyz\nelse:\n    value: int = 1\n';
   const s = await server(t, [
     project('file:///setting', '3.11'),
     project('file:///toml', '3.11', {'pyrefly.toml': 'python-version = "3.12"'}),
@@ -174,7 +184,7 @@ test('session and TOML Python versions survive document updates', {timeout: 3000
     const uri = 'file:///' + root + '/main.py';
     s.open(uri, source);
     await s.change(uri, source + '# changed\n');
-    const hasError = s.diagnostics.get(uri).some(item => item.code === 'bad-assignment');
+    const hasError = s.diagnostics.get(uri).some(item => item.code === 'unknown-name');
     assert.equal(hasError, root !== 'setting', root);
   }
 });
@@ -217,6 +227,7 @@ test('workspace TOML controls diagnostics and reloads without opening the config
 
 test('LSP completion kinds identify classes, functions, and methods', {timeout: 30000}, async t => {
   const s = await server(t);
+  assert.deepEqual(s.capabilities.completionProvider.triggerCharacters, ['.', "'", '"']);
   const uri = 'untitled:Kinds';
   const prefix = 'class Widget:\n    def method(self) -> int: return 1\n\ndef function() -> int: return 1\n\n';
   s.open(uri, prefix + 'Wid');
@@ -227,8 +238,8 @@ test('LSP completion kinds identify classes, functions, and methods', {timeout: 
   await s.change(uri, prefix + 'func');
   const functions = (await complete(5, 4)).filter(item => item.label === 'function');
   assert.ok(functions.some(item => item.kind === 3), JSON.stringify(functions));
-  await s.change(uri, prefix + 'obj = Widget()\nobj.me');
-  assert.equal((await complete(6, 6)).find(item => item.label === 'method').kind, 2);
+  await s.change(uri, prefix + 'obj = Widget()\nobj.');
+  assert.equal((await complete(6, 4)).find(item => item.label === 'method').kind, 2);
 });
 
 test('absolute imports use the root and relative imports use the importer package', {timeout: 30000}, async t => {
@@ -241,4 +252,70 @@ test('absolute imports use the root and relative imports use the importer packag
   assert.match(JSON.stringify(await s.hover(uri, 1, 2)), /int/);
   await s.change(uri, 'from .utils import value\nvalue');
   assert.match(JSON.stringify(await s.hover(uri, 1, 2)), /str/);
+});
+
+test('workspace import roots and the unconfigured preset agree with the CLI', {timeout: 30000}, async t => {
+  const root = 'file:///project';
+  const s = await server(t, [project(root)]);
+  const uri = root + '/main.py';
+  const source = 'from helper import value\nvalue\ntarget: int = "bad"\nunknown_xyz\n';
+  s.disk.set(root + '/src/helper.py', 'value: int = 1');
+  s.disk.set(root + '/other/helper.py', 'value: str = "ok"');
+  s.open(uri, source);
+  assert.match(JSON.stringify(await s.hover(uri, 1, 1)), /int/);
+  assert.deepEqual(s.diagnostics.get(uri).map(item => item.code), ['unknown-name']);
+  const config = root + '/pyrefly.toml';
+  s.disk.set(config, 'search-path = ["other"]');
+  s.notify('workspace/didChangeWatchedFiles', {changes: [{uri: config, type: 1}]});
+  assert.match(JSON.stringify(await s.hover(uri, 1, 1)), /str/);
+  assert.deepEqual(s.diagnostics.get(uri).map(item => item.code), ['bad-assignment', 'unknown-name']);
+});
+
+test('workspace packages resolve through src, local stubs and site-packages', {timeout: 30000}, async t => {
+  const root = 'file:///project';
+  const s = await server(t, [project(root)]);
+  const uri = root + '/src/pkg/main.py';
+  s.disk.set(root + '/src/pkg/__init__.py', '');
+  s.disk.set(root + '/src/pkg/helper.py', 'value: int = 1');
+  s.disk.set(root + '/typings/third.pyi', 'name: str');
+  s.disk.set(root + '/.venv/lib/python3.12/site-packages/library/__init__.py', 'data: bytes = b""');
+  s.open(uri, 'from .helper import value\nfrom third import name\nfrom library import data\nvalue, name, data');
+  for (const [offset, type] of [[1, /int/], [8, /str/], [14, /bytes/]]) {
+    assert.match(JSON.stringify(await s.hover(uri, 3, offset)), type);
+  }
+  assert.deepEqual(s.diagnostics.get(uri), []);
+});
+
+test('failed and oversized reads do not block diagnostics or poison retries', {timeout: 30000}, async t => {
+  const root = 'file:///project';
+  const s = await server(t, [project(root)]);
+  const uri = root + '/main.py';
+  const dep = root + '/helper.py';
+  const source = 'from helper import value\nvalue\nunknown_xyz';
+  s.disk.set(dep, new Error('temporary failure'));
+  s.open(uri, source);
+  await s.hover(uri, 1, 1);
+  assert.ok(s.diagnostics.get(uri).some(item => item.code === 'unknown-name'));
+  s.disk.set(dep, ' '.repeat(1024 * 1024 + 1));
+  await s.change(uri, source + '2');
+  assert.ok(s.diagnostics.get(uri).some(item => item.message.includes('unknown_xyz2')));
+  s.disk.set(dep, 'value: int = 1');
+  await s.change(uri, source + '3');
+  assert.match(JSON.stringify(await s.hover(uri, 1, 1)), /int/);
+  assert.deepEqual(s.diagnostics.get(uri).map(item => item.code), ['unknown-name']);
+});
+
+test('a long import chain reads each dependency once', {timeout: 30000}, async t => {
+  const root = 'file:///project';
+  const s = await server(t, [project(root)]);
+  const depth = 100;
+  for (let i = 1; i <= depth; i++) {
+    s.disk.set(root + '/m' + i + '.py', i === depth ? 'value: int = 1' :
+      'from m' + (i + 1) + ' import value as value');
+  }
+  const uri = root + '/main.py';
+  s.open(uri, 'from m1 import value\nvalue');
+  assert.match(JSON.stringify(await s.hover(uri, 1, 1)), /int/);
+  assert.equal(s.reads.filter(read => read.filenames.includes('m1.py')).length, 1);
+  assert.equal(s.reads.filter(read => read.filenames.some(f => /^m[0-9]+\.py$/.test(f))).length, depth);
 });

@@ -13,6 +13,8 @@ const {createHash} = require('crypto');
 const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
 const webOnly = process.argv.includes('--web-only');
+const webRoot = path.resolve(__dirname, 'dist/web');
+const webDist = path.join(webRoot, 'dist');
 
 async function main() {
   const nodeEntryPoints = production
@@ -21,69 +23,62 @@ async function main() {
   const webEntryPoints = production
     ? ['src/extension-web.ts']
     : ['src/extension-web.ts', 'src/web-test/suite.ts'];
-  const webWorkerEntryPoints = ['src/pyrefly-web-worker.ts'];
+  if (webOnly) {
+    // Stage a browser-only manifest so vsce needs neither a desktop entry point
+    // nor the desktop prepublish hook. Native packages exclude this directory.
+    const manifest = require('./package.json');
+    delete manifest.main;
+    delete manifest.scripts;
+    delete manifest.extensionKind;
+    delete manifest.enabledApiProposals;
+    manifest.browser = './dist/extension-web';
+    fs.mkdirSync(webRoot, {recursive: true});
+    fs.writeFileSync(path.join(webRoot, 'package.json'), JSON.stringify(manifest, null, 2));
+    fs.writeFileSync(path.join(webRoot, '.vscodeignore'), '**/*.map\ndist/web-test/**\n');
+    for (const name of ['README.md', 'LICENSE', 'images']) {
+      fs.cpSync(name, path.join(webRoot, name), {recursive: true});
+    }
+  }
 
-  const nodeCtx = webOnly ? undefined : await esbuild.context({
-    entryPoints: nodeEntryPoints,
+  const common = {
     bundle: true,
-    format: 'cjs',
     minify: production,
     sourcemap: !production,
     sourcesContent: false,
+    external: ['vscode'],
+    logLevel: 'warning',
+    plugins: [esbuildProblemMatcherPlugin],
+  };
+  const builds = webOnly ? [{
+    ...common,
+    entryPoints: webEntryPoints,
+    format: 'cjs',
+    platform: 'browser',
+    outdir: webDist,
+  }, {
+    ...common,
+    entryPoints: ['src/pyrefly-web-worker.ts'],
+    format: 'iife',
+    platform: 'browser',
+    define: {'import.meta.url': 'self.location.href'},
+    outfile: path.join(webDist, 'pyrefly-web-worker.js'),
+    plugins: [wasmInputsPlugin, esbuildProblemMatcherPlugin],
+  }] : [{
+    ...common,
+    entryPoints: nodeEntryPoints,
+    format: 'cjs',
     platform: 'node',
     outdir: 'dist',
-    external: ['vscode'],
-    logLevel: 'warning',
-    plugins: [
-      /* add to the end of plugins array */
-      esbuildProblemMatcherPlugin
-    ]
-  });
+  }];
 
-  const webCtx = await esbuild.context({
-    entryPoints: webEntryPoints,
-    bundle: true,
-    format: 'cjs',
-    minify: production,
-    sourcemap: !production,
-    sourcesContent: false,
-    platform: 'browser',
-    outdir: 'dist',
-    external: ['vscode'],
-    logLevel: 'warning',
-    plugins: [
-      /* add to the end of plugins array */
-      esbuildProblemMatcherPlugin
-    ]
-  });
-
-  const webWorkerCtx = await esbuild.context({
-    entryPoints: webWorkerEntryPoints,
-    bundle: true,
-    format: 'iife',
-    minify: production,
-    sourcemap: !production,
-    sourcesContent: false,
-    platform: 'browser',
-    outfile: 'dist/pyrefly-web-worker.js',
-    external: ['vscode'],
-    logLevel: 'warning',
-    define: {
-      'import.meta.url': 'self.location.href'
-    },
-    plugins: [
-      /* add to the end of plugins array */
-      wasmInputsPlugin,
-      esbuildProblemMatcherPlugin
-    ]
-  });
-
-  if (watch) {
-    await Promise.all([nodeCtx?.watch(), webCtx.watch(), webWorkerCtx.watch()]);
-  } else {
-    await Promise.all([nodeCtx?.rebuild(), webCtx.rebuild(), webWorkerCtx.rebuild()]);
-    await Promise.all([nodeCtx?.dispose(), webCtx.dispose(), webWorkerCtx.dispose()]);
-  }
+  await Promise.all(builds.map(async options => {
+    if (watch) {
+      const ctx = await esbuild.context(options);
+      await ctx.watch();
+    } else {
+      await esbuild.build(options);
+    }
+  }));
 }
 
 /**
@@ -131,8 +126,8 @@ const wasmInputsPlugin = {
         }
       }
       glue = inputs.get(js).toString('utf8');
-      fs.mkdirSync(path.resolve(__dirname, 'dist'), {recursive: true});
-      fs.writeFileSync(path.resolve(__dirname, 'dist/pyrefly_wasm_bg.wasm'), inputs.get(wasm));
+      fs.mkdirSync(webDist, {recursive: true});
+      fs.writeFileSync(path.join(webDist, 'pyrefly_wasm_bg.wasm'), inputs.get(wasm));
     });
     build.onResolve({filter: /wasm\/pyrefly_wasm$/}, () => ({path: js}));
     build.onLoad({filter: /pyrefly_wasm\.js$/}, () => {
@@ -143,13 +138,12 @@ const wasmInputsPlugin = {
     });
     build.onEnd(result => {
       if (result.errors.length) { return; }
-      const directory = path.resolve(__dirname, 'dist');
       const manifest = {};
       for (const name of ['pyrefly-web-worker.js', 'pyrefly_wasm_bg.wasm']) {
         manifest[name] = createHash('sha256')
-          .update(fs.readFileSync(path.join(directory, name))).digest('hex');
+          .update(fs.readFileSync(path.join(webDist, name))).digest('hex');
       }
-      fs.writeFileSync(path.join(directory, 'web-manifest.json'), JSON.stringify(manifest));
+      fs.writeFileSync(path.join(webDist, 'web-manifest.json'), JSON.stringify(manifest));
     });
   },
 };
