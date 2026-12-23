@@ -125,6 +125,7 @@ use crate::binding::raises::condition_raises;
 use crate::binding::raises::is_literal;
 use crate::binding::raises::iteration_cannot_raise;
 use crate::binding::raises::raise_flags;
+use crate::binding::scope::ActivePatch;
 use crate::binding::scope::FinallyWrites;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::LoopExit;
@@ -2636,28 +2637,30 @@ impl<'a> BindingsBuilder<'a> {
                             .scopes
                             .current_flow_value_idx(Hashed::new(subject.name()))
                             == pre_opt_value
-                            && let Some((pre_idx, pre_value)) = self.apply_unittest_patch_narrow(
-                                &subject,
-                                PatchSource::ContextExpr(context_idx),
-                                item_range,
-                            )
+                            && let Some((pre_idx, narrowed_idx, pre_value)) = self
+                                .apply_unittest_patch_narrow(
+                                    &subject,
+                                    PatchSource::ContextExpr(context_idx),
+                                    item_range,
+                                )
                         {
-                            active_patches.push((
+                            active_patches.push(ActivePatch {
                                 subject,
                                 context_idx,
                                 pre_idx,
+                                narrowed_idx,
                                 pre_value,
                                 item_range,
-                            ));
+                            });
                         }
                     }
                     item_ranges.push(item_range);
                 }
                 let entry = entry.expect("a `with` statement has a context manager");
                 let managers = context_ranges.len();
-                self.scopes.enter_with(managers);
+                self.scopes.enter_with(managers, active_patches);
                 self.stmts(x.body, parent);
-                self.scopes.exit_with();
+                let mut active_patches = self.scopes.exit_with();
                 let raises = self.scopes.exit_with_raise_regions(managers);
                 // `is_definitely_unreachable` is set by a definite exit only, not by one taken
                 // under a static test, such as a `sys.version_info` guard, which stays
@@ -2702,26 +2705,8 @@ impl<'a> BindingsBuilder<'a> {
                 self.scopes.release(entry);
                 // Context managers exit in reverse order; restore each patched target unless
                 // the `with` body rebound the root name itself.
-                for (subject, context_idx, pre_idx, pre_value, item_range) in
-                    active_patches.into_iter().rev()
-                {
-                    if self
-                        .scopes
-                        .current_flow_value_idx(Hashed::new(subject.name()))
-                        == pre_value
-                    {
-                        let mut narrow_ops = NarrowOps::new();
-                        narrow_ops.and_atomic_for_subject(
-                            subject,
-                            AtomicNarrowOp::PatchRestore {
-                                patch: context_idx,
-                                pre: pre_idx,
-                            },
-                            item_range,
-                        );
-                        self.bind_narrow_ops(&narrow_ops, NarrowUseLocation::Span(with_range));
-                    }
-                }
+                active_patches.reverse();
+                self.restore_unittest_patches(&active_patches, with_range);
             }
             Stmt::Match(x) => {
                 self.stmt_match(x, parent);
@@ -3350,7 +3335,7 @@ impl<'a> BindingsBuilder<'a> {
                         "`break` in a `finally` block will silence exceptions".to_owned(),
                     );
                 }
-                self.add_loop_exitpoint(LoopExit::Break);
+                self.add_loop_exitpoint(LoopExit::Break, x.range);
             }
             Stmt::Continue(x) => {
                 // PEP 765: Disallow continue in finally block if not inside a nested loop
@@ -3364,7 +3349,7 @@ impl<'a> BindingsBuilder<'a> {
                         "`continue` in a `finally` block will silence exceptions".to_owned(),
                     );
                 }
-                self.add_loop_exitpoint(LoopExit::Continue);
+                self.add_loop_exitpoint(LoopExit::Continue, x.range);
             }
             Stmt::IpyEscapeCommand(x) => {
                 if self.module_info.is_notebook() {

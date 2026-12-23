@@ -161,6 +161,7 @@ use crate::binding::pytest::PytestBindingInfo;
 use crate::binding::pytest::is_pytest_fixture_function;
 use crate::binding::raises::Op;
 use crate::binding::raises::Raise;
+use crate::binding::scope::ActivePatch;
 use crate::binding::scope::Exportable;
 use crate::binding::scope::FlowIdx;
 use crate::binding::scope::FlowStyle;
@@ -3536,6 +3537,13 @@ impl<'a> BindingsBuilder<'a> {
         deferred: DeferredBoundName,
     ) -> ReadEntry {
         let read_range = read.range();
+        // Type expressions (such as `c: Client = Client()` or `c: other.Client = other.Client()`
+        // inside `with patch("mod.Client"):`) refer to the unpatched class, alias, or module.
+        let lookup_result_idx = if deferred.usage.is_static() {
+            self.strip_patch_narrows(deferred.lookup_result_idx)
+        } else {
+            deferred.lookup_result_idx
+        };
         // For a type alias value, check if the name resolves to a type
         // alias and produce a TypeAliasRef binding. This covers both
         // self-references and cross-references to other aliases in the
@@ -3548,7 +3556,7 @@ impl<'a> BindingsBuilder<'a> {
                 _
             )
         ) && let Some((name, key_type_alias, tparams)) =
-            self.follow_to_type_alias(deferred.lookup_result_idx)
+            self.follow_to_type_alias(lookup_result_idx)
         {
             return self.read_entry(
                 read,
@@ -3563,8 +3571,7 @@ impl<'a> BindingsBuilder<'a> {
         }
 
         // Follow Forward chains to find any partial type.
-        let (chain_end_idx, partial_type_info) =
-            self.follow_to_partial_type(deferred.lookup_result_idx);
+        let (chain_end_idx, partial_type_info) = self.follow_to_partial_type(lookup_result_idx);
 
         let (target_idx, forward_to_first_use) =
             if let Some((def_idx, first_use)) = partial_type_info {
@@ -3602,7 +3609,7 @@ impl<'a> BindingsBuilder<'a> {
                 // A read's target is the end of its lookup's forward chain, but not past a
                 // definition: one whose binding takes its value from another key, such as a
                 // comprehension's target, is still where the name is set.
-                let mut target = deferred.lookup_result_idx;
+                let mut target = lookup_result_idx;
                 while target != chain_end_idx
                     && !matches!(self.idx_to_key(target), Key::Definition(_))
                     && let Some(next) = self
@@ -3658,10 +3665,53 @@ impl<'a> BindingsBuilder<'a> {
             // narrow is checked against that assignment too.
             self.maybe_insert_implicit_alias_check(
                 read_range,
-                deferred.value_idx.unwrap_or(deferred.lookup_result_idx),
+                deferred.value_idx.unwrap_or(lookup_result_idx),
             );
         }
         entry
+    }
+
+    /// Follow binding indirections backwards through `PatchApply` / `PatchRestore` narrows so
+    /// type expressions see the unpatched definition when every path leads to a single target.
+    fn strip_patch_narrows(&self, idx: Idx<Key>) -> Idx<Key> {
+        let mut visited = SmallSet::new();
+        let mut stack = vec![idx];
+        let mut saw_patch = false;
+        let mut leaf: Option<Idx<Key>> = None;
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            match self.idx_to_binding(cur) {
+                Some(Binding::Narrow(prev, op, _)) if op.is_patch_op() => {
+                    saw_patch = true;
+                    stack.push(*prev);
+                }
+                Some(Binding::Forward(prev)) => {
+                    stack.push(*prev);
+                }
+                Some(Binding::FlowCheckpoint(cp)) => {
+                    stack.push(cp.target);
+                }
+                Some(Binding::LoopPhi(lp)) => {
+                    stack.push(lp.entering);
+                    for &branch in &lp.branches {
+                        stack.push(branch);
+                    }
+                }
+                Some(Binding::Phi(_, branches, _)) if !branches.is_empty() => {
+                    for branch in branches {
+                        stack.push(branch.value_key);
+                    }
+                }
+                _ => match leaf {
+                    None => leaf = Some(cur),
+                    Some(existing) if existing == cur => {}
+                    Some(_) => return idx,
+                },
+            }
+        }
+        if saw_patch { leaf.unwrap_or(idx) } else { idx }
     }
 
     /// Check whether a name used in annotation position, whose value is `value_idx`, resolves
@@ -4334,6 +4384,16 @@ impl<'a> BindingsBuilder<'a> {
         let Expr::Call(call) = expr else {
             return Vec::new();
         };
+        // `patch.multiple(target, attr=...)` replaces attributes on `target`, not `target`
+        // itself, and returns `_patch[Any]`; skip it (and `patch.dict`).
+        let is_object_call = match call.func.as_ref() {
+            Expr::Attribute(attr) => match attr.attr.id.as_str() {
+                "multiple" | "dict" => return Vec::new(),
+                "object" => true,
+                _ => false,
+            },
+            _ => false,
+        };
         if call
             .arguments
             .args
@@ -4346,7 +4406,7 @@ impl<'a> BindingsBuilder<'a> {
         let Some(target) = call.arguments.find_argument_value("target", 0) else {
             return Vec::new();
         };
-        if let Expr::StringLiteral(lit) = target {
+        if !is_object_call && let Expr::StringLiteral(lit) = target {
             return self.patch_target_string_to_subjects(lit.value.to_str());
         }
         let Some(Expr::StringLiteral(attr_lit)) =
@@ -4429,14 +4489,23 @@ impl<'a> BindingsBuilder<'a> {
         };
 
         // 1. Target in the current module: `patch("current_mod.name")` or `patch("current_mod.Cls.attr")`.
+        //    Only match when the name actually resolves to module scope (not a parameter, local,
+        //    enclosing-function local, or class body attribute).
         let mod_name = self.module_info.name();
         let mod_parts: Vec<&str> = mod_name.as_str().split('.').collect();
         if parts.len() > mod_parts.len() && parts[..mod_parts.len()] == mod_parts[..] {
             let candidate = Name::new(parts[mod_parts.len()]);
-            if matches!(
-                read_only(&candidate),
-                NameReadInfo::Flow { .. } | NameReadInfo::Anywhere { .. }
-            ) {
+            let shadowed_in_class =
+                self.scopes.in_class_body() && self.scopes.current_static_contains(&candidate);
+            if !shadowed_in_class
+                && self
+                    .scopes
+                    .is_defined_at_module_scope(Hashed::new(&candidate))
+                && matches!(
+                    read_only(&candidate),
+                    NameReadInfo::Flow { .. } | NameReadInfo::Anywhere { .. }
+                )
+            {
                 push_target(candidate, &parts[mod_parts.len() + 1..]);
             }
         }
@@ -4481,27 +4550,141 @@ impl<'a> BindingsBuilder<'a> {
         subjects
     }
 
-    /// Apply a `PatchApply` narrow for `subject` and return the target name's pre-patch binding
-    /// and flow value so a `with` statement can restore it on exit.
+    /// Apply a `PatchApply` narrow for `subject` and return the target name's pre-patch binding,
+    /// the inserted narrow binding, and pre-patch flow value so a `with` statement can restore it.
     pub(crate) fn apply_unittest_patch_narrow(
         &mut self,
         subject: &NarrowingSubject,
         source: PatchSource,
         range: TextRange,
-    ) -> Option<(Idx<Key>, Option<FlowIdx>)> {
+    ) -> Option<(Idx<Key>, Idx<Key>, Option<FlowIdx>)> {
         let name = subject.name();
-        let pre_value = self.scopes.current_flow_value_idx(Hashed::new(name));
-        let pre_idx = self
-            .lookup_name(Hashed::new(name), &mut Usage::Narrow)
-            .found()?;
-        let mut narrow_ops = NarrowOps::new();
-        narrow_ops.and_atomic_for_subject(
-            subject.clone(),
-            AtomicNarrowOp::PatchApply(source),
-            range,
+        let hashed = Hashed::new(name);
+        let pre_value = self.scopes.current_flow_value_idx(hashed);
+        let pre_idx = self.lookup_name(hashed, &mut Usage::Narrow).found()?;
+        let op = match subject {
+            NarrowingSubject::Name(_) => NarrowOp::Atomic(None, AtomicNarrowOp::PatchApply(source)),
+            NarrowingSubject::Facets(_, facets) => {
+                NarrowOp::Atomic(Some(facets.clone()), AtomicNarrowOp::PatchApply(source))
+            }
+        };
+        let use_location = NarrowUseLocation::Span(range);
+        let narrowed_idx = self.insert_binding(
+            Key::Narrow(Box::new((name.clone(), range, use_location))),
+            Binding::Narrow(pre_idx, Box::new(op), use_location),
         );
-        self.bind_narrow_ops(&narrow_ops, NarrowUseLocation::Span(range));
-        Some((pre_idx, pre_value))
+        self.narrow_in_current_flow(hashed, narrowed_idx);
+        Some((pre_idx, narrowed_idx, pre_value))
+    }
+
+    /// Restore each active `unittest.mock.patch` narrow in `active_patches` unless the `with`
+    /// body rebound the root name itself.
+    pub(crate) fn restore_unittest_patches(
+        &mut self,
+        active_patches: &[ActivePatch],
+        exit_range: TextRange,
+    ) {
+        for patch in active_patches {
+            let name = patch.subject.name();
+            let hashed = Hashed::new(name);
+            let Some(current_idx) = self.lookup_name(hashed, &mut Usage::Narrow).found() else {
+                continue;
+            };
+            let should_restore = self.scopes.current_flow_value_idx(hashed) == patch.pre_value
+                || self.flow_reaches_patch(
+                    current_idx,
+                    patch.narrowed_idx,
+                    matches!(patch.subject, NarrowingSubject::Name(_)),
+                );
+            if !should_restore {
+                continue;
+            }
+            let restore_op = AtomicNarrowOp::PatchRestore {
+                patch: patch.context_idx,
+                pre: patch.pre_idx,
+            };
+            let op = match &patch.subject {
+                NarrowingSubject::Name(_) => NarrowOp::Atomic(None, restore_op),
+                NarrowingSubject::Facets(_, facets) => {
+                    NarrowOp::Atomic(Some(facets.clone()), restore_op)
+                }
+            };
+            let use_location = NarrowUseLocation::Span(exit_range);
+            let restored_idx = self.insert_binding(
+                Key::Narrow(Box::new((name.clone(), patch.item_range, use_location))),
+                Binding::Narrow(current_idx, Box::new(op), use_location),
+            );
+            self.narrow_in_current_flow(hashed, restored_idx);
+        }
+    }
+
+    /// Return whether `current_idx` still flows from `target_narrow_idx` (e.g. through loop phis,
+    /// merges, forwards, narrows, or facet writes) rather than a fresh rebinding of the root name.
+    /// When `require_all_paths` is true (bare-name patches), every non-cyclic path must reach
+    /// `target_narrow_idx` so a conditional rebind is not overwritten on exit.
+    fn flow_reaches_patch(
+        &self,
+        current_idx: Idx<Key>,
+        target_narrow_idx: Idx<Key>,
+        require_all_paths: bool,
+    ) -> bool {
+        let mut visited = SmallSet::new();
+        let mut stack = vec![current_idx];
+        let mut reached = false;
+        while let Some(cur) = stack.pop() {
+            if cur == target_narrow_idx {
+                reached = true;
+                continue;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            match self.idx_to_binding(cur) {
+                Some(Binding::Narrow(prev, ..))
+                | Some(Binding::Forward(prev))
+                | Some(Binding::PromoteForward(prev))
+                | Some(Binding::ForwardToFirstUse(prev)) => {
+                    stack.push(*prev);
+                }
+                Some(Binding::FlowCheckpoint(cp)) => {
+                    stack.push(cp.target);
+                }
+                Some(Binding::LoopPhi(lp)) => {
+                    stack.push(lp.entering);
+                    for &branch in &lp.branches {
+                        stack.push(branch);
+                    }
+                }
+                Some(Binding::Phi(style, branches, _)) => {
+                    if let JoinStyle::NarrowOf(base) = style {
+                        stack.push(*base);
+                    } else if branches.is_empty() {
+                        if require_all_paths {
+                            return false;
+                        }
+                    } else {
+                        for branch in branches {
+                            stack.push(branch.value_key);
+                        }
+                    }
+                }
+                Some(
+                    Binding::AssignToAttribute(_)
+                    | Binding::AssignToSubscript(_)
+                    | Binding::Delete(_),
+                ) if let Key::FacetAssign(root) = self.idx_to_key(cur)
+                    && let Some((recv_idx, _)) = self.keys_at_name_read(*root) =>
+                {
+                    stack.push(recv_idx);
+                }
+                _ => {
+                    if require_all_paths {
+                        return false;
+                    }
+                }
+            }
+        }
+        reached
     }
 
     /// Paths that merge into the same entry share its checkpoint and the links to the

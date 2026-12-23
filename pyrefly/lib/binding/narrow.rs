@@ -597,6 +597,17 @@ impl NarrowingSubject {
 }
 
 impl NarrowOp {
+    /// Whether this operation is a `unittest.mock.patch` apply or restore narrow.
+    pub(crate) fn is_patch_op(&self) -> bool {
+        matches!(
+            self,
+            Self::Atomic(
+                _,
+                AtomicNarrowOp::PatchApply(_) | AtomicNarrowOp::PatchRestore { .. }
+            )
+        )
+    }
+
     /// Return a `None` expression if this operation proves the bare name is `None`.
     fn is_none_expr(&self) -> Option<&Expr> {
         match self {
@@ -1195,7 +1206,7 @@ impl NarrowOps {
 
     /// Adds the atomic `op` on `subject`, which narrows the facets of the subject if it has any,
     /// combined with `and` with any operation already on the name of the subject.
-    pub(crate) fn and_atomic_for_subject(
+    fn and_atomic_for_subject(
         &mut self,
         subject: NarrowingSubject,
         op: AtomicNarrowOp,

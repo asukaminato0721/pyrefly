@@ -108,6 +108,7 @@ use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::ExcludedNonePair;
 use crate::binding::narrow::ExcludedNonePairs;
 use crate::binding::narrow::NarrowOps;
+use crate::binding::narrow::NarrowingSubject;
 use crate::binding::raises::Op;
 use crate::binding::raises::Raise;
 use crate::binding::raises::raise_flags;
@@ -2602,6 +2603,18 @@ fn captured_writes(body: &[Stmt]) -> SmallSet<Name> {
 }
 
 /// An active `with` body.
+/// A `unittest.mock.patch` / `patch.object` narrow that is active inside a `with` body and must
+/// be restored when leaving the `with` block (normally or via `break`/`continue`).
+#[derive(Clone, Debug)]
+pub(crate) struct ActivePatch {
+    pub(crate) subject: NarrowingSubject,
+    pub(crate) context_idx: Idx<Key>,
+    pub(crate) pre_idx: Idx<Key>,
+    pub(crate) narrowed_idx: Idx<Key>,
+    pub(crate) pre_value: Option<FlowIdx>,
+    pub(crate) item_range: TextRange,
+}
+
 #[derive(Clone, Debug)]
 struct WithBlock {
     /// The number of the scope's `raise_regions` open when the statement's first manager was
@@ -2609,6 +2622,8 @@ struct WithBlock {
     raise_regions_depth: usize,
     /// The number of the statement's managers, each with a region.
     managers: usize,
+    /// Active `unittest.mock.patch` narrows entered by this `with` statement, in entry order.
+    active_patches: Vec<ActivePatch>,
 }
 
 #[derive(Clone, Debug)]
@@ -3574,7 +3589,7 @@ impl Scopes {
     }
 
     /// Enter a with block.
-    pub(crate) fn enter_with(&mut self, managers: usize) {
+    pub(crate) fn enter_with(&mut self, managers: usize, active_patches: Vec<ActivePatch>) {
         let scope = self.current_mut();
         let raise_regions_depth = scope.raise_regions.len() - managers;
         debug_assert!(
@@ -3586,19 +3601,45 @@ impl Scopes {
         scope.with_blocks.push(WithBlock {
             raise_regions_depth,
             managers,
+            active_patches,
         });
     }
 
     /// Exit a with block, whose managers' exits run once its body is done, innermost first. The
     /// managers before one may suppress what its exit raises, so the exits raise in all of the
     /// statement's regions but the last, which is its last manager's.
-    pub(crate) fn exit_with(&mut self) {
+    pub(crate) fn exit_with(&mut self) -> Vec<ActivePatch> {
         let block = self
             .current_mut()
             .with_blocks
             .pop()
             .expect("exit_with must match an active with body");
         self.raise_point_after_jump(Op::WithExit, block.raise_regions_depth + block.managers - 1);
+        block.active_patches
+    }
+
+    /// Return the active `unittest.mock.patch` narrows on `with` blocks that a `break` or
+    /// `continue` exits before reaching the next `finally` or the innermost enclosing loop,
+    /// ordered innermost-first (matching `__exit__` order).
+    pub(crate) fn loop_exit_active_patches(&self) -> Vec<ActivePatch> {
+        let scope = self.current();
+        let Some(innermost) = scope.loops.last() else {
+            return Vec::new();
+        };
+        let next_finally = scope
+            .finally_exits
+            .get(innermost.finally_exits_depth..)
+            .and_then(|statements| statements.last())
+            .map(|statement| statement.with_depth);
+        let target_with_depth = next_finally.unwrap_or(innermost.with_depth);
+        scope
+            .with_blocks
+            .get(target_with_depth..)
+            .into_iter()
+            .flatten()
+            .rev()
+            .flat_map(|block| block.active_patches.iter().rev().cloned())
+            .collect()
     }
 
     /// Enter a finally block (PEP 765).
@@ -10298,7 +10339,11 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub(crate) fn add_loop_exitpoint(&mut self, exit: LoopExit) {
+    pub(crate) fn add_loop_exitpoint(&mut self, exit: LoopExit, range: TextRange) {
+        let patches = self.scopes.loop_exit_active_patches();
+        if !patches.is_empty() {
+            self.restore_unittest_patches(&patches, range);
+        }
         self.scopes.add_loop_exit(exit);
     }
 
