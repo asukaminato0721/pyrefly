@@ -186,6 +186,66 @@ def f(u: uuid.UUID) -> None:
 );
 
 django_testcase!(
+    test_model_keyword_composite_pk_queryset_q_and_order,
+    r#"
+import uuid
+from django.db import models
+from django.db.models import F, Q
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+    age = models.IntegerField()
+    is_active = models.BooleanField(default=True)
+
+class UuidAuthor(models.Model):
+    uuid = models.UUIDField(primary_key=True)
+
+class UuidBook(models.Model):
+    author = models.ForeignKey(UuidAuthor, on_delete=models.CASCADE)
+
+class Comp(models.Model):
+    pk = models.CompositePrimaryKey("a", "b")
+    a = models.IntegerField()
+    b = models.IntegerField()
+
+class Ordered(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        order_with_respect_to = "author"
+
+class OrderedChild(Ordered):
+    pass
+
+def f(u: uuid.UUID) -> None:
+    # CompositePrimaryKey
+    Comp(pk=(1, 2))
+    Comp.objects.create(pk=(1, 2))
+    Comp(a=1, b=2)
+    Comp(a=[])  # E: Argument `list[@_]` is not assignable to parameter `a`
+    Comp(id=1)  # E: Unexpected keyword argument `id` for model `Comp`
+
+    # update() accepts raw UUID PK for FK to UUID-PK model, rejects int
+    UuidBook.objects.update(author=u)
+    UuidBook.objects.update(author=123)  # E: Argument `Literal[123]` is not assignable to parameter `author` with type `UUID | UuidAuthor`
+
+    # update() accepts QuerySet and Q in addition to Combinable / BaseExpression
+    Author.objects.update(age=Author.objects.values("age")[:1])
+    Author.objects.update(age=Author.objects.values_list("age", flat=True)[:1])
+    Author.objects.update(is_active=Q(age__gte=18))
+    Author.objects.update(age=[])  # E: Argument `list[@_]` is not assignable to parameter `age`
+
+    # _order is valid when Meta sets order_with_respect_to
+    Ordered(_order=1)
+    Ordered.objects.create(_order=1)
+    Ordered.objects.update(_order=F("_order") + 1)
+    OrderedChild(_order=2)
+    Ordered(_order=[])  # E: Argument `list[@_]` is not assignable to parameter `_order`
+    Author(_order=1)  # E: Unexpected keyword argument `_order` for model `Author`
+"#,
+);
+
+django_testcase!(
     test_model_keyword_relations_and_managers,
     r#"
 from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
@@ -230,11 +290,17 @@ def f(author: Author, book: Book, reader: Reader, author_or_f: Author | F) -> No
     Book(author_id="bad")  # E: Argument `Literal['bad']` is not assignable to parameter `author_id` with type `int`
     Book(author_id=None)  # E: Argument `None` is not assignable to parameter `author_id` with type `int`
 
-    # SQL expressions in update() on FK and `_id`
+    # SQL expressions and raw PKs in update() on FK and `_id`
     Book.objects.update(author=F("editor"))
     Book.objects.update(author=author_or_f)
     Book.objects.update(author_id=F("editor_id"))
-    Book.objects.update(author=123)  # E: Argument `Literal[123]` is not assignable to parameter `author` with type `Author`
+    Book.objects.update(author=1)
+    Book.objects.update(author=123)
+    Book.objects.update(editor=None)
+    Book.objects.update(author=reader)  # E: Argument `Reader` is not assignable to parameter `author` with type `Author | int`
+    Book.objects.update(author="bad")  # E: Argument `Literal['bad']` is not assignable to parameter `author` with type `Author | int`
+    Book.objects.update(author=None)  # E: Argument `None` is not assignable to parameter `author` with type `Author | int`
+    Book.objects.create(author=123)  # E: Argument `Literal[123]` is not assignable to parameter `author` with type `Author`
 
     # ManyToManyField and reverse relations cannot be assigned directly.
     Book(coauthors=[author])  # E: Unexpected keyword argument `coauthors` for model `Book`
