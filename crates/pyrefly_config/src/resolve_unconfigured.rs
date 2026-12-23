@@ -17,7 +17,10 @@ use crate::base::ConfigBase;
 use crate::base::Preset;
 use crate::config::ConfigFile;
 use crate::config::SynthesizedPresetReason;
+use crate::migration::run::AUTO_CONFIG_NAMES;
+use crate::migration::run::MigratedFromKind;
 use crate::migration::run::find_and_migrate_in_memory;
+use crate::migration::run::migrate_config_contents;
 
 /// User-facing override for the unconfigured-config resolver. Maps to the
 /// values of the `python.pyrefly.typeCheckingMode` VS Code setting plus
@@ -102,7 +105,25 @@ pub fn resolve_unconfigured_config(start: &Path, over: UnconfiguredOverride) -> 
         };
     }
 
-    match find_and_migrate_in_memory(start) {
+    resolve_migration(find_and_migrate_in_memory(start))
+}
+
+/// Apply the same migration precedence and fallback to a virtual project root.
+pub fn resolve_unconfigured_from_files<'a>(read: impl Fn(&str) -> Option<&'a str>) -> ConfigFile {
+    for name in AUTO_CONFIG_NAMES {
+        if let Some(contents) = read(name) {
+            return resolve_migration(migrate_config_contents(
+                Path::new(name),
+                contents.to_owned(),
+                false,
+            ));
+        }
+    }
+    basic_fallback()
+}
+
+fn resolve_migration(result: anyhow::Result<Option<(ConfigFile, MigratedFromKind)>>) -> ConfigFile {
+    match result {
         Ok(Some((mut cfg, kind))) => {
             // Migrated mypy configs that didn't set `files` come back
             // with empty `project_includes`; substitute pyrefly's
@@ -124,8 +145,7 @@ pub fn resolve_unconfigured_config(start: &Path, over: UnconfiguredOverride) -> 
     }
 }
 
-/// The no-config default, also used by hosts without a local filesystem.
-pub fn basic_fallback() -> ConfigFile {
+fn basic_fallback() -> ConfigFile {
     ConfigFile {
         root: ConfigBase {
             preset: Some(Preset::Basic),
@@ -143,7 +163,6 @@ mod tests {
 
     use super::*;
     use crate::migration::run::MigratedConfigSource;
-    use crate::migration::run::MigratedFromKind;
 
     #[test]
     fn test_explicit_override_skips_detection() -> anyhow::Result<()> {

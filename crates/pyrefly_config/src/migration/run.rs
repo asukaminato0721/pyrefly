@@ -29,6 +29,7 @@ use crate::config::BaselineMatchingMode;
 use crate::config::ConfigFile;
 use crate::migration::mypy;
 use crate::migration::mypy::ini::parse_mypy_config;
+use crate::migration::mypy::ini::parse_mypy_contents;
 use crate::migration::pyright;
 use crate::migration::pyright::PyrightConfig;
 use crate::pyproject::PyProject;
@@ -86,6 +87,8 @@ fn has_toml_section(raw: &str, section: &str) -> bool {
     })
 }
 
+pub const AUTO_CONFIG_NAMES: [&str; 3] = ["mypy.ini", "pyrightconfig.json", "pyproject.toml"];
+
 /// Search upward from `start` for a mypy or pyright config (`mypy.ini`,
 /// `pyrightconfig.json`, or a `pyproject.toml` with `[tool.mypy]` /
 /// `[tool.pyright]`) and migrate it to a Pyrefly `ConfigFile` entirely in
@@ -102,8 +105,24 @@ pub(crate) fn find_and_migrate_in_memory(
     let Some(path) = find_upward_config(start, MigrationSource::Auto) else {
         return Ok(None);
     };
+    let contents = fs_anyhow::read_to_string(&path)?;
+    let has_baseline = path.ends_with("pyrightconfig.json")
+        && path
+            .parent()
+            .is_some_and(|dir| dir.join(BASEDPYRIGHT_BASELINE_FILE).is_file());
+    migrate_config_contents(&path, contents, has_baseline)
+}
+
+/// Convert an auto-detected configuration without accessing the filesystem.
+pub(crate) fn migrate_config_contents(
+    path: &Path,
+    raw_file: String,
+    has_baseline: bool,
+) -> anyhow::Result<Option<(ConfigFile, MigratedFromKind)>> {
     if path.file_name() == Some("pyrightconfig.json".as_ref()) {
-        let pyr = load_pyright_json(&path, MigrationSource::Auto)?;
+        let mut pyr = PyrightConfig::parse_json(&raw_file, None)
+            .with_context(|| format!("While parsing Pyright config at {}", path.display()))?;
+        pyr.is_basedpyright |= has_baseline;
         let basedpyright = pyr.is_basedpyright;
         let cfg = pyr.convert();
         let source = MigratedConfigSource::DedicatedFile;
@@ -114,14 +133,13 @@ pub(crate) fn find_and_migrate_in_memory(
         };
         Ok(Some((cfg, kind)))
     } else if path.file_name() == Some("mypy.ini".as_ref()) {
-        let cfg = parse_mypy_config(&path)?;
+        let cfg = parse_mypy_contents(raw_file)
+            .with_context(|| format!("While parsing mypy config at {}", path.display()))?;
         Ok(Some((
             cfg,
             MigratedFromKind::Mypy(MigratedConfigSource::DedicatedFile),
         )))
     } else if path.file_name() == Some("pyproject.toml".as_ref()) {
-        let raw_file = fs_anyhow::read_to_string(&path)
-            .with_context(|| format!("While reading pyproject.toml at {}", path.display()))?;
         // Section header presence decides which tool
         // migrates: a present-but-malformed `[tool.mypy]` surfaces its own
         // parse error rather than silently falling back to pyright. Mypy is
@@ -186,11 +204,7 @@ fn find_upward_config(start: &Path, migrate_from: MigrationSource) -> Option<Pat
         MigrationSource::Pyright | MigrationSource::BasedPyright => {
             vec!["pyrightconfig.json".into(), "pyproject.toml".into()]
         }
-        MigrationSource::Auto => vec![
-            "mypy.ini".into(),
-            "pyrightconfig.json".into(),
-            "pyproject.toml".into(),
-        ],
+        MigrationSource::Auto => AUTO_CONFIG_NAMES.map(Into::into).into(),
     };
     let searcher = UpwardSearch::new(filenames, |p| Arc::new(p.to_path_buf()));
     searcher.directory(start).map(Arc::unwrap_or_clone)

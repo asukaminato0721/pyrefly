@@ -25,8 +25,9 @@ use pyrefly_config::config::ConfigFile;
 use pyrefly_config::config::toml_error_span;
 use pyrefly_config::error_kind::ShownSeverity;
 use pyrefly_config::finder::ConfigFinder;
+use pyrefly_config::migration::run::AUTO_CONFIG_NAMES;
 use pyrefly_config::pyproject::PyProject;
-use pyrefly_config::resolve_unconfigured::basic_fallback;
+use pyrefly_config::resolve_unconfigured::resolve_unconfigured_from_files;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::module_path::ModulePathDetails;
@@ -306,8 +307,7 @@ impl Playground {
         force_update: bool,
     ) -> Option<String> {
         self.configure(
-            files.get("pyrefly.toml").map(String::as_str),
-            files.get("pyproject.toml").map(String::as_str),
+            |name| files.get(name).map(String::as_str),
             force_update,
             false,
         )?;
@@ -331,7 +331,9 @@ impl Playground {
     pub fn update_web_files(&mut self, changes: SmallMap<String, Option<String>>) {
         let reconfigure = self.web_files.is_none()
             || changes.contains_key("pyrefly.toml")
-            || changes.contains_key("pyproject.toml");
+            || AUTO_CONFIG_NAMES
+                .iter()
+                .any(|name| changes.contains_key(*name));
         let mut files = self.web_files.take().unwrap_or_default();
         let mut delta = Vec::new();
         for (name, text) in changes {
@@ -344,13 +346,8 @@ impl Playground {
             delta.push((name, text));
         }
         if reconfigure {
-            self.configure(
-                files.get("pyrefly.toml").map(|text| text.as_str()),
-                files.get("pyproject.toml").map(|text| text.as_str()),
-                true,
-                true,
-            )
-            .expect("A forced update always installs a configuration");
+            self.configure(|name| files.get(name).map(|text| text.as_str()), true, true)
+                .expect("A forced update always installs a configuration");
             self.apply_files(
                 files
                     .iter()
@@ -362,18 +359,17 @@ impl Playground {
         self.web_files = Some(files);
     }
 
-    fn configure(
+    fn configure<'a>(
         &mut self,
-        pyrefly: Option<&str>,
-        pyproject: Option<&str>,
+        read: impl Fn(&str) -> Option<&'a str>,
         force_update: bool,
         web: bool,
     ) -> Option<()> {
         self.config_diagnostics.clear();
-        let config_result = pyrefly
+        let config_result = read("pyrefly.toml")
             .map(|cfg| ("pyrefly.toml", cfg, ConfigFile::parse_config(cfg).map(Some)))
             .or_else(|| {
-                pyproject.map(|cfg| {
+                read("pyproject.toml").map(|cfg| {
                     (
                         "pyproject.toml",
                         cfg,
@@ -411,7 +407,7 @@ impl Playground {
         // The website sandbox has its own defaults. The editor uses the CLI fallback.
         let mut config = parsed_config.unwrap_or_else(|| {
             if web {
-                basic_fallback()
+                resolve_unconfigured_from_files(read)
             } else {
                 ConfigFile::default()
             }
@@ -522,6 +518,20 @@ impl Playground {
             for handle in self.handles.values() {
                 db.insert(handle.module(), handle.path().dupe());
             }
+            // A child module proves its parent directories exist. Real packages
+            // take precedence over implicit namespace packages (PEP 420).
+            for handle in self.handles.values() {
+                let mut module = handle.module();
+                let skip = if handle.path().is_init() { 2 } else { 1 };
+                for dir in handle.path().as_path().ancestors().skip(skip) {
+                    let Some(parent) = module.parent() else { break };
+                    if db.contains_key(&parent) {
+                        break;
+                    }
+                    db.insert(parent, ModulePath::namespace(dir.to_path_buf()));
+                    module = parent;
+                }
+            }
             self.modules.replace(db);
         }
         let mut transaction = self
@@ -557,7 +567,7 @@ impl Playground {
     /// Each request lists the workspace files to try in Python lookup order.
     pub fn pending_imports(&self) -> Vec<Vec<String>> {
         self.state
-            .unresolved_imports(self.handles.values())
+            .imports_to_probe(self.handles.values())
             .into_iter()
             .filter(|module| module.is_importable())
             .map(|module| {

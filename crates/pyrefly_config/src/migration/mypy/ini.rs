@@ -10,6 +10,7 @@ use std::path::Path;
 use anyhow::Context as _;
 use configparser::ini::Ini;
 use configparser::ini::IniDefault;
+use pyrefly_util::fs_anyhow;
 
 use crate::config::ConfigFile;
 use crate::migration::config_option_migrater::ConfigOptionMigrater;
@@ -27,15 +28,17 @@ use crate::migration::type_checking_mode::TypeCheckingMode;
 use crate::migration::untyped_def_behavior::UntypedDefBehaviorConfig;
 
 pub(crate) fn parse_mypy_config(ini_path: &Path) -> anyhow::Result<ConfigFile> {
+    parse_mypy_contents(fs_anyhow::read_to_string(ini_path)?)
+        .with_context(|| format!("While trying to read mypy config at {}", ini_path.display()))
+}
+
+pub(crate) fn parse_mypy_contents(contents: String) -> anyhow::Result<ConfigFile> {
     let mut default = IniDefault::default();
     // Need to set this to properly parse things like the PyTorch mypy.ini file,
     // Which has a multiline `files` comment that gets parsed incorrectly without this.
     default.multiline = true;
     let mut config = Ini::new_from_defaults(default);
-    config
-        .load(ini_path)
-        .map_err(|e| anyhow::anyhow!(e))
-        .with_context(|| format!("While trying to read mypy config at {}", ini_path.display()))?;
+    config.read(contents).map_err(|e| anyhow::anyhow!(e))?;
 
     let mut cfg = migrate_mypy_ini(&config);
     cfg.django_settings_module = config
@@ -75,7 +78,6 @@ mod tests {
 
     use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::sys_info::PythonPlatform;
-    use pyrefly_util::fs_anyhow;
     use pyrefly_util::globs::Globs;
 
     use super::*;

@@ -12,7 +12,9 @@ import {ScalarPosition, ScalarRange, State} from '../wasm/pyrefly_wasm';
 
 export const READ_FILE = 'pyrefly/readWorkspaceFile';
 export const SUPPORTED_SCHEMES = ['file', 'vscode-vfs', 'untitled'];
-export const CONFIG_FILES = ['pyrefly.toml', 'pyproject.toml'];
+export const CONFIG_FILES = ['pyrefly.toml', 'pyproject.toml', 'mypy.ini', 'pyrightconfig.json'];
+const IMPORT_BATCH_SIZE = 8;
+export const MAX_FILE_BYTES = 1024 * 1024;
 
 export interface ProjectOptions {
   uri: string;
@@ -94,7 +96,7 @@ export class WebSession {
   setFile(name: string, text: string, uri: string): void {
     const size = new TextEncoder().encode(text).length;
     const total = this.total - (this.sizes.get(name) ?? 0) + size;
-    if (size > 1024 * 1024) {
+    if (size > MAX_FILE_BYTES) {
       throw new Error('Pyrefly web supports files up to 1 MiB: ' + name);
     }
     if ((!this.files.has(name) && this.files.size >= 1000) || total > 10 * 1024 * 1024) {
@@ -107,8 +109,8 @@ export class WebSession {
     this.changes.set(name, text);
   }
 
-  private remove(name: string): void {
-    if (!this.opened.has(name) && this.files.delete(name)) {
+  remove(name: string): void {
+    if (this.files.delete(name)) {
       this.total -= this.sizes.get(name)!;
       this.sizes.delete(name);
       this.uris.delete(name);
@@ -120,7 +122,7 @@ export class WebSession {
   async rebuild(): Promise<void> {
     const revision = this.revision;
     if (this.options.uri) {
-      for (const name of this.configs) {
+      await Promise.all(Array.from(this.configs, async name => {
         try {
           const file = await this.read({rootUri: this.options.uri, filenames: [name]});
           if (revision !== this.revision) { return; }
@@ -134,7 +136,8 @@ export class WebSession {
           // Keep the last valid input and retry on the next edit.
           this.warn(String(error));
         }
-      }
+      }));
+      if (revision !== this.revision) { return; }
     }
     const attempted = new Set<string>();
     for (;;) {
@@ -143,20 +146,26 @@ export class WebSession {
         this.changes.clear();
       }
       if (!this.options.uri) { return; }
-      for (const filenames of this.state.pendingImports()) {
-        const key = filenames[0];
-        if (!key || this.reads.has(key) || attempted.has(key)) { continue; }
-        attempted.add(key);
-        try {
-          const file = await this.read({rootUri: this.options.uri, filenames});
-          if (revision !== this.revision) { return; }
-          if (file && !this.opened.has(file.filename)) {
-            this.setFile(file.filename, file.content, file.uri);
+      const requests = this.state.pendingImports().filter(([key]) =>
+        key && !this.reads.has(key) && !attempted.has(key),
+      );
+      for (let i = 0; i < requests.length; i += IMPORT_BATCH_SIZE) {
+        const batch = requests.slice(i, i + IMPORT_BATCH_SIZE);
+        await Promise.all(batch.map(async filenames => {
+          const key = filenames[0];
+          attempted.add(key);
+          try {
+            const file = await this.read({rootUri: this.options.uri, filenames});
+            if (revision !== this.revision) { return; }
+            if (file && !this.opened.has(file.filename)) {
+              this.setFile(file.filename, file.content, file.uri);
+            }
+            this.reads.set(key, {filenames, loaded: file?.filename});
+          } catch (error) {
+            this.warn(String(error));
           }
-          this.reads.set(key, {filenames, loaded: file?.filename});
-        } catch (error) {
-          this.warn(String(error));
-        }
+        }));
+        if (revision !== this.revision) { return; }
       }
       if (!this.changes.size) { return; }
     }
@@ -175,7 +184,7 @@ export class WebSession {
     for (const [key, entry] of this.reads) {
       if (config || entry.filenames.includes(filename)) {
         this.reads.delete(key);
-        if (entry.loaded) { this.remove(entry.loaded); }
+        if (entry.loaded && !this.opened.has(entry.loaded)) { this.remove(entry.loaded); }
       }
     }
   }

@@ -16,7 +16,9 @@ async function main() {
   fs.copyFileSync(path.resolve(__dirname, '../dist/web/dist/web-test/suite.js'), testPath);
   const folderPath = path.resolve(__dirname, '../web-test/workspace');
   fs.mkdirSync(path.join(folderPath, 'src'), {recursive: true});
-  fs.writeFileSync(path.join(folderPath, 'src/helper.py'), 'value: str = "bad"\n');
+  // The stub must take precedence even if the source read finishes first.
+  fs.writeFileSync(path.join(folderPath, 'src/helper.py'), 'value: int = 1\n');
+  fs.writeFileSync(path.join(folderPath, 'src/helper.pyi'), 'value: str\n');
   fs.writeFileSync(path.join(folderPath, 'pyrefly.toml'),
     'python-version = "3.11"\n[errors]\nbad-assignment = "ignore"\n');
   fs.writeFileSync(path.join(folderPath, 'main.py'),

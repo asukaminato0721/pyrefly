@@ -10,12 +10,12 @@
 import * as vscode from 'vscode';
 import {LanguageClient, LanguageClientOptions} from 'vscode-languageclient/browser';
 import {
-  READ_FILE, SUPPORTED_SCHEMES, ProjectOptions, ReadParams, WorkspaceFile,
+  CONFIG_FILES, MAX_FILE_BYTES, READ_FILE, SUPPORTED_SCHEMES, ProjectOptions, ReadParams, WorkspaceFile,
 } from './web-session';
 
 let client: LanguageClient | undefined;
 
-/** Use the resource's editor setting only when TOML supplies no Python version. */
+/** The editor setting applies when the project supplies no Python version. */
 function configuredPythonVersion(uri?: vscode.Uri): string {
   return vscode.workspace.getConfiguration('python.pyrefly', uri)
     .get<string>('pythonVersion', '').trim() || '3.12';
@@ -29,15 +29,16 @@ async function readWorkspaceFile(params: ReadParams): Promise<WorkspaceFile | nu
   if (!folder) {
     return null;
   }
-  for (const filename of params.filenames) {
+  const root = folder.uri;
+  async function read(filename: string): Promise<WorkspaceFile | null> {
     if (filename.includes('\\') ||
         filename.split('/').some(part => part === '' || part === '..' || part === '.')) {
       throw new Error('Invalid workspace file path: ' + filename);
     }
-    const uri = vscode.Uri.joinPath(folder.uri, ...filename.split('/'));
+    const uri = vscode.Uri.joinPath(root, ...filename.split('/'));
     try {
       const data = await vscode.workspace.fs.readFile(uri);
-      if (data.byteLength > 1024 * 1024) {
+      if (data.byteLength > MAX_FILE_BYTES) {
         throw new Error('Pyrefly web supports files up to 1 MiB: ' + uri.toString());
       }
       return {uri: uri.toString(), filename, content: new TextDecoder().decode(data)};
@@ -45,6 +46,16 @@ async function readWorkspaceFile(params: ReadParams): Promise<WorkspaceFile | nu
       if (!(error instanceof vscode.FileSystemError) || !['FileNotFound', 'FileNotADirectory'].includes(error.code)) {
         throw error;
       }
+      return null;
+    }
+  }
+  // Probe one group at a time. Lookup order, not response time, selects the file.
+  const batchSize = 4;
+  for (let i = 0; i < params.filenames.length; i += batchSize) {
+    const batch = params.filenames.slice(i, i + batchSize);
+    for (const result of await Promise.allSettled(batch.map(read))) {
+      if (result.status === 'rejected') { throw result.reason; }
+      if (result.value) { return result.value; }
     }
   }
   return null;
@@ -69,7 +80,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     uri: folder.uri.toString(), pythonVersion: configuredPythonVersion(folder.uri),
   }));
 
-  const watcher = vscode.workspace.createFileSystemWatcher('**/*.{py,pyi,toml}');
+  const watcher = vscode.workspace.createFileSystemWatcher('**/{*.py,*.pyi,' + CONFIG_FILES.join(',') + '}');
   const worker = new Worker(vscode.Uri.joinPath(
     context.extensionUri, 'dist', 'pyrefly-web-worker.js',
   ).toString(true));

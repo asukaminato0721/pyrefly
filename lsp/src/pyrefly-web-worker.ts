@@ -150,6 +150,23 @@ connection.onRequest('initialize', async (params: InitializeParams): Promise<Ini
   }};
 });
 
+/** Keep rejected documents open so that an edit can bring them below the limit. */
+function updateDocument(session: WebSession, filename: string, uri: string, text: string): void {
+  try {
+    session.setFile(filename, text, uri);
+  } catch (error) {
+    if (!session.opened.has(filename) || session.files.has(filename)) {
+      connection.sendNotification('window/showMessage', {
+        type: 2, message: 'Pyrefly cannot analyze ' + uri + '. ' + String(error),
+      });
+      connection.sendNotification('textDocument/publishDiagnostics', {uri, diagnostics: []});
+    }
+    session.remove(filename);
+  }
+  session.opened.add(filename);
+  schedule(session);
+}
+
 connection.onNotification('textDocument/didOpen', (params: DidOpenTextDocumentParams) => {
   const {uri, text} = params.textDocument;
   const scheme = new URL(uri).protocol.slice(0, -1);
@@ -166,9 +183,7 @@ connection.onNotification('textDocument/didOpen', (params: DidOpenTextDocumentPa
   });
   const filename = match?.filename ?? 'document.py';
   documents.set(uri, {session, filename});
-  session.setFile(filename, text, uri);
-  session.opened.add(filename);
-  schedule(session);
+  updateDocument(session, filename, uri, text);
 });
 
 connection.onNotification('textDocument/didChange', (params: DidChangeTextDocumentParams) => {
@@ -178,8 +193,7 @@ connection.onNotification('textDocument/didChange', (params: DidChangeTextDocume
   }
   const content = params.contentChanges[params.contentChanges.length - 1];
   if (content) {
-    document.session.setFile(document.filename, content.text, params.textDocument.uri);
-    schedule(document.session);
+    updateDocument(document.session, document.filename, params.textDocument.uri, content.text);
   }
 });
 
@@ -219,7 +233,7 @@ async function select(uri: string) {
   }
   const text = document.session.files.get(document.filename);
   if (text === undefined) {
-    throw new Error('An open document must have source text.');
+    return undefined;
   }
   document.session.state.setActiveFile(document.filename);
   return {...document, text, state: document.session.state};

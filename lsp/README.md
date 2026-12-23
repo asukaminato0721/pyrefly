@@ -61,8 +61,8 @@ settings:
 
 ## Browser Extension
 
-The browser uses the CLI's basic preset unless the workspace root contains
-`pyrefly.toml` or a `[tool.pyrefly]` section in `pyproject.toml`. It can read
+The browser uses Pyrefly settings from the workspace root, then tries to
+migrate mypy or Pyright settings before using the basic preset. It can read
 workspace files, including `src/`, relative search paths, and local stubs.
 It cannot run an interpreter or read packages outside the workspace.
 

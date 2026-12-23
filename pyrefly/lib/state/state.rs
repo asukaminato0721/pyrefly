@@ -4901,9 +4901,9 @@ impl State {
         &self.config_finder
     }
 
-    /// Return failed lookups from the last check, independent of diagnostic
-    /// suppression. An in-memory host can supply the missing files and recheck.
-    pub(crate) fn unresolved_imports<'a>(
+    /// A virtual filesystem can supply missing modules or a real package
+    /// initializer for an inferred namespace, regardless of diagnostic suppression.
+    pub(crate) fn imports_to_probe<'a>(
         &self,
         handles: impl Iterator<Item = &'a Handle>,
     ) -> SmallSet<ModuleName> {
@@ -4912,9 +4912,15 @@ impl State {
         for handle in handles {
             if let Some(module) = state.modules.get(handle) {
                 for (name, result) in module.imports.iter() {
-                    if matches!(result, FindingOrError::Error(_)) {
-                        missing.insert(*name);
+                    if let FindingOrError::Finding(found) = result
+                        && !matches!(
+                            found.finding.path().details(),
+                            ModulePathDetails::Namespace(_)
+                        )
+                    {
+                        continue;
                     }
+                    missing.insert(*name);
                 }
             }
         }

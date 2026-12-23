@@ -11,7 +11,7 @@ const {Worker} = require('node:worker_threads');
 const {test} = require('node:test');
 
 /** Run the actual bundled browser transport and WASM with a minimal Worker shim. */
-async function server(t, projects = []) {
+async function server(t, projects = [], beforeRead) {
   const worker = new Worker(`
     const {parentPort, workerData} = require('node:worker_threads');
     globalThis.self = globalThis;
@@ -30,10 +30,12 @@ async function server(t, projects = []) {
     for (const [name, text] of Object.entries(files)) { disk.set(uri + '/' + name, text); }
   }
   const diagnostics = new Map();
+  const messages = [];
   const reads = [];
-  worker.on('message', message => {
+  worker.on('message', async message => {
     if (message.method === 'pyrefly/readWorkspaceFile') {
       reads.push(message.params);
+      if (beforeRead) { await beforeRead(message.params); }
       let result = null;
       for (const filename of message.params.filenames) {
         const uri = message.params.rootUri.replace(/\/$/, '') + '/' +
@@ -49,6 +51,8 @@ async function server(t, projects = []) {
       } else {
         worker.postMessage({jsonrpc: '2.0', id: message.id, result});
       }
+    } else if (message.method === 'window/showMessage') {
+      messages.push(message.params);
     } else if (message.method === 'textDocument/publishDiagnostics') {
       diagnostics.set(message.params.uri, message.params.diagnostics);
     } else if (!message.method && pending.has(message.id)) {
@@ -78,7 +82,7 @@ async function server(t, projects = []) {
     },
   });
   return {
-    request, notify, disk, diagnostics, reads, capabilities,
+    request, notify, disk, diagnostics, reads, capabilities, messages,
     open(uri, text) {
       notify('textDocument/didOpen', {textDocument: {uri, text, languageId: 'python', version: 1}});
     },
@@ -95,6 +99,90 @@ async function server(t, projects = []) {
 }
 
 const project = (uri, pythonVersion = '3.12', files = {}) => ({uri, pythonVersion, files});
+
+test('independent imports overlap without starting all reads at once', async t => {
+  let active = 0;
+  let peak = 0;
+  const root = 'file:///project';
+  const s = await server(t, [project(root)], async ({filenames}) => {
+    if (!filenames.some(name => /^missing\d+\.py$/.test(name))) { return; }
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    active--;
+  });
+  const uri = root + '/main.py';
+  s.open(uri, Array.from({length: 20}, (_, i) => 'import missing' + i).join('\n'));
+  await s.hover(uri, 0, 0);
+  assert.ok(peak > 1 && peak <= 8, 'Concurrent imports: ' + peak);
+  assert.equal(s.diagnostics.get(uri).filter(item => item.code === 'missing-import').length, 20);
+});
+
+test('namespace parents exist only while their children exist', async t => {
+  const root = 'file:///project';
+  const s = await server(t, [project(root)]);
+  const uri = root + '/main.py';
+  const child = root + '/ns/mod.py';
+  s.disk.set(child, 'value: int = 42');
+  s.open(uri, 'from ns import mod\nmod.value');
+  assert.match(JSON.stringify(await s.hover(uri, 1, 5)), /int/);
+  assert.deepEqual(s.diagnostics.get(uri), []);
+  const init = root + '/ns/__init__.py';
+  s.disk.set(init, 'label: str = "ok"');
+  s.notify('workspace/didChangeWatchedFiles', {changes: [{uri: init, type: 1}]});
+  await s.change(uri, 'from ns import label\nlabel');
+  assert.match(JSON.stringify(await s.hover(uri, 1, 1)), /str/);
+  for (const file of [init, child]) { s.disk.delete(file); }
+  s.notify('workspace/didChangeWatchedFiles', {changes: [init, child].map(uri => ({uri, type: 3}))});
+  await s.change(uri, 'from ns import mod\nmod.value');
+  assert.ok(s.diagnostics.get(uri).some(item => item.code === 'missing-import'));
+});
+
+test('root configuration changes use the CLI migration order and fallback', async t => {
+  const root = 'file:///project';
+  const s = await server(t, [project(root)]);
+  const uri = root + '/main.py';
+  s.open(uri, 'from helper import value\nvalue\nbad: str = 1');
+  for (const [folder, type] of [['one', 'int'], ['two', 'str'], ['three', 'bytes']]) {
+    s.disk.set(root + '/' + folder + '/helper.pyi', 'value: ' + type);
+  }
+  for (const [name, text, type] of [
+    ['pyproject.toml', '[tool.mypy]\nmypy_path = "one"', /int/],
+    ['pyrightconfig.json', '{"extraPaths":["two"]}', /str/],
+    ['mypy.ini', '[mypy]\nmypy_path = three', /bytes/],
+    ['pyrefly.toml', 'search-path = ["one"]', /int/],
+    ['pyrefly.toml', null, /bytes/],
+    ['mypy.ini', null, /str/],
+    ['pyrightconfig.json', null, /int/],
+  ]) {
+    const config = root + '/' + name;
+    if (text === null) { s.disk.delete(config); } else { s.disk.set(config, text); }
+    s.notify('workspace/didChangeWatchedFiles', {changes: [{uri: config, type: text === null ? 3 : 1}]});
+    assert.match(JSON.stringify(await s.hover(uri, 1, 1)), type, name);
+    assert.deepEqual(s.diagnostics.get(uri).map(item => item.code), ['bad-assignment'], name);
+  }
+  s.disk.set(root + '/mypy.ini', '[unclosed');
+  s.notify('workspace/didChangeWatchedFiles', {changes: [{uri: root + '/mypy.ini', type: 1}]});
+  await s.hover(uri, 1, 1);
+  assert.deepEqual(s.diagnostics.get(uri).map(item => item.code), ['missing-import']);
+});
+
+test('oversized documents warn once, clear stale results and recover after edits', async t => {
+  const s = await server(t);
+  const uri = 'untitled:Large';
+  const large = '#'.repeat(1024 * 1024 + 1);
+  s.open(uri, large);
+  assert.equal(await s.hover(uri, 0, 0), null);
+  await s.change(uri, large + '#');
+  assert.equal(s.messages.length, 1);
+  assert.match(s.messages[0].message, /1 MiB/);
+  await s.change(uri, 'value = 1\nunknown_xyz');
+  assert.ok(await s.hover(uri, 0, 1));
+  assert.ok(s.diagnostics.get(uri).length);
+  await s.change(uri, large);
+  assert.equal(await s.hover(uri, 0, 1), null);
+  assert.deepEqual(s.diagnostics.get(uri), []);
+  assert.equal(s.messages.length, 2);
+});
 
 test('original URIs and module state stay separate across roots and untitled documents', {timeout: 30000}, async t => {
   const s = await server(t, [project('file:///A'), project('file:///B')]);
