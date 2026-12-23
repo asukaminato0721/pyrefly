@@ -585,6 +585,113 @@ def use(mapping: TD) -> None:
 );
 
 testcase!(
+    test_typeddict_contains_not_required_key_typevar,
+    TestEnv::new().enable_not_required_key_access_error(),
+    r#"
+from typing import Never, NotRequired, TypedDict, assert_type
+
+class Data(TypedDict):
+    value: NotRequired[int]
+    req: str
+
+class OtherData(TypedDict):
+    value: NotRequired[str]
+
+class ClosedA(TypedDict, closed=True):
+    a: NotRequired[int]
+
+class ClosedB(TypedDict, closed=True):
+    b: NotRequired[str]
+
+class Reader[T: Data]:
+    def read(self, data: T) -> int | None:
+        if "value" in data:
+            assert_type(data["value"], int)
+            assert_type(data.get("value"), int)
+            return data["value"]
+        data["value"]  # E: TypedDict key `value` may be absent
+        return None
+
+    def read_not_in(self, data: T) -> int | None:
+        if "value" not in data:
+            data["value"]  # E: TypedDict key `value` may be absent
+            return None
+        assert_type(data["value"], int)
+        return data["value"]
+
+    def read_invalidated(self, data: T) -> None:
+        if "value" in data:
+            assert_type(data["value"], int)
+            if "value" not in data:
+                data["value"]  # E: TypedDict key `value` may be absent
+
+    def read_get(self, data: T) -> int | None:
+        if data.get("value") is not None:
+            assert_type(data.get("value"), int)
+            assert_type(data["value"], int)
+            return data["value"]
+        return None
+
+    def read_required_absent(self, data: T) -> None:
+        if "req" not in data:
+            assert_type(data, Never)
+
+class Holder[T: Data]:
+    data: T
+
+    def read(self) -> int | None:
+        if "value" in self.data:
+            assert_type(self.data["value"], int)
+            return self.data["value"]
+        return None
+
+def read_constrained[T: (Data, OtherData)](data: T) -> int | str | None:
+    if "value" in data:
+        assert_type(data["value"], int | str)
+        assert_type(data.get("value"), int | str)
+        return data["value"]
+    data["value"]  # E: TypedDict key `value` may be absent
+    return None
+
+def read_union_bound[T: Data | OtherData](data: T) -> int | str | None:
+    if "value" in data:
+        assert_type(data["value"], int | str)
+        assert_type(data.get("value"), int | str)
+        return data["value"]
+    if data.get("value") is not None:
+        assert_type(data["value"], int | str)
+        return data["value"]
+    return None
+
+def read_closed_union_bound[T: ClosedA | ClosedB](data: T) -> T:
+    if "a" in data:
+        assert_type(data["a"], int)
+        assert_type(data.get("a"), int)
+        return data
+    if "b" in data:
+        assert_type(data["b"], str)
+        assert_type(data.get("b"), str)
+        return data
+    return data
+
+def read_optional_typevar[T: Data](data: T | None) -> int | None:
+    if data is not None and "value" in data:
+        assert_type(data["value"], int)
+        return data["value"]
+    return None
+
+def read_mixed_union_bound[T: Data | int](data: T) -> int | None:
+    if isinstance(data, int):
+        return data
+    if "value" in data:
+        assert_type(data["value"], int)
+        return data["value"]
+    data["value"]  # E: TypedDict key `value` may be absent
+    return None
+"#,
+);
+
+testcase!(
     test_typeddict_contains_not_required_key_get,
     TestEnv::new().enable_not_required_key_access_error(),
     r#"
