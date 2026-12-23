@@ -20,6 +20,8 @@ use pyrefly_types::declaration::DeclarationRow;
 use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FuncDef;
 use pyrefly_types::function::FuncDefId;
+use pyrefly_types::literal::LitEnum;
+use pyrefly_types::literal::LitStyle;
 use pyrefly_types::quantified::TParamDecl;
 use pyrefly_types::sentinel::Sentinel;
 use pyrefly_types::stdlib::Stdlib;
@@ -191,6 +193,14 @@ impl<'solver, Ans: LookupAnswer> TypeOrder<'solver, Ans> {
 
     pub(crate) fn instance_as_dunder_call(self, class_type: &ClassType) -> Option<Type> {
         self.0.instance_as_dunder_call(class_type)
+    }
+
+    pub(crate) fn enum_literal_as_dunder_call(
+        self,
+        lit: &LitEnum,
+        style: LitStyle,
+    ) -> Option<Type> {
+        self.0.enum_literal_as_dunder_call(lit, style)
     }
 
     pub(crate) fn is_protocol_subset_at_attr(

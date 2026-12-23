@@ -23,6 +23,7 @@ use pyrefly_types::class::ClassType;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::literal::Lit;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::types::BoundMethodType;
@@ -238,6 +239,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::ClassType(instance) => match self.instance_as_dunder_call(&instance) {
                 Some(dunder_call) => dunder_call,
                 None => Type::ClassType(instance),
+            },
+            Type::Literal(lit) => match &lit.value {
+                Lit::Enum(lit_enum) => {
+                    match self.enum_literal_as_dunder_call(lit_enum, lit.style()) {
+                        Some(dunder_call) => dunder_call,
+                        None => Type::Literal(lit),
+                    }
+                }
+                _ => Type::Literal(lit),
             },
             other => other,
         };

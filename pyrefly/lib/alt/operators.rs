@@ -1314,16 +1314,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         false,
                     )
                     .unwrap_or_else(unsupported),
-                Type::Literal(lit) if let Lit::Enum(lit_enum) = &lit.value => self
-                    .call_method_or_error(
-                        &self.heap.mk_class_type(lit_enum.class.clone()),
-                        method,
-                        x.range,
-                        &[],
-                        &[],
-                        errors,
-                        Some(&context),
-                    ),
+                Type::Literal(lit) if matches!(lit.value, Lit::Enum(_)) => {
+                    self.call_method_or_error(t, method, x.range, &[], &[], errors, Some(&context))
+                }
                 // A unary operator on an `Any` keeps its style, like a dunder call on one.
                 Type::Any(style) => Type::Any(*style),
                 _ => unsupported(),

@@ -1158,11 +1158,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Type::Literal(lit) => {
                 if let Lit::Enum(enum_) = &lit.value {
-                    self.as_call_target_impl(
-                        self.heap.mk_class_type(enum_.class.clone()),
-                        quantified,
-                    )
-                    .with_error_type(|_| Type::Literal(lit))
+                    match self.enum_literal_as_dunder_call(enum_, lit.style()) {
+                        Some(ty) => {
+                            if is_recursive_dunder_call_target(&ty, &enum_.class) {
+                                CallTargetLookup::CircularCall(Type::Literal(lit))
+                            } else {
+                                self.as_call_target_impl(ty, None)
+                                    .with_error_type(|_| Type::Literal(lit))
+                            }
+                        }
+                        None if self
+                            .get_metadata_for_class(enum_.class.class_object())
+                            .has_base_any() =>
+                        {
+                            CallTargetLookup::Ok(Box::new(CallTarget::Any(AnyStyle::Implicit)))
+                        }
+                        None => CallTargetLookup::Error(Type::Literal(lit), vec![]),
+                    }
                 } else {
                     CallTargetLookup::Error(Type::Literal(lit), vec![])
                 }
@@ -4537,6 +4549,9 @@ fn is_recursive_dunder_call_target(ty: &Type, cls: &ClassType) -> bool {
     match ty {
         Type::ClassType(inner) => inner.class_object() == cls.class_object(),
         Type::SelfType(inner) => inner.class_object() == cls.class_object(),
+        Type::Literal(lit) if let Lit::Enum(enum_) = &lit.value => {
+            enum_.class.class_object() == cls.class_object()
+        }
         Type::Union(union) => union
             .members
             .iter()

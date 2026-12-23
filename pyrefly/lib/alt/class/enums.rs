@@ -14,6 +14,7 @@ use pyrefly_types::class::ClassType;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitEnum;
+use pyrefly_types::literal::LitStyle;
 use pyrefly_types::read_only::ReadOnlyReason;
 use pyrefly_types::types::Type;
 use ruff_python_ast::helpers::is_dunder;
@@ -173,16 +174,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .or_else(|| self.get_instance_attribute(class, attr_name))
     }
 
-    /// Checks for a special-cased enum attribute on an enum literal, falling back to a regular instance attribute lookup.
+    /// Checks for a special-cased enum attribute on an enum literal, falling back to an
+    /// instance attribute lookup that preserves the enum literal as the bound receiver.
     pub(crate) fn get_enum_literal_or_instance_attribute(
         &self,
         lit: &LitEnum,
+        style: LitStyle,
         metadata: &ClassMetadata,
         attr_name: &Name,
     ) -> Option<FoundClassAttribute> {
         let class = &lit.class;
         self.special_case_enum_attr_lookup(class, Some(lit), metadata, attr_name)
-            .or_else(|| self.get_instance_attribute(class, attr_name))
+            .or_else(|| self.get_enum_literal_attribute(lit, style, attr_name))
     }
 
     /// Special-case enum attribute lookups. Dispatches to the appropriate helper
@@ -222,9 +225,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ClassAttribute::read_write(ty)
         } else {
             match enum_literal {
-                Some(lit_enum) => {
-                    self.get_enum_literal_or_instance_attribute(lit_enum, metadata, &VALUE)
-                }
+                Some(lit_enum) => self.get_enum_literal_or_instance_attribute(
+                    lit_enum,
+                    LitStyle::Implicit,
+                    metadata,
+                    &VALUE,
+                ),
                 None => self.get_enum_or_instance_attribute(class, metadata, &VALUE),
             }?
             .attribute

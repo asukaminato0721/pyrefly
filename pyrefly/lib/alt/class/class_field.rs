@@ -49,6 +49,8 @@ use pyrefly_types::keywords::DataclassFieldKeywords;
 use pyrefly_types::keywords::TypeMap;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
+use pyrefly_types::literal::LitEnum;
+use pyrefly_types::literal::LitStyle;
 use pyrefly_types::quantified::AnchorIndex;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedAnchor;
@@ -835,8 +837,9 @@ impl ClassField {
     }
 
     fn instantiate_for(&self, heap: &TypeHeap, instance: &Instance, env: &dyn TypeEnv) -> Self {
+        let self_ty = instance.to_self_type(heap, env);
         self.instantiate_helper(&mut |ty| {
-            instance.instantiate_member(ty, &instance.to_type(heap, env));
+            instance.instantiate_member(ty, &self_ty);
         })
     }
 
@@ -4145,9 +4148,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // quantified to capture `cls`. Note that `__new__` is the only method that needs this
         // special case because it's not legal to use `Self` in other static methods.
         let self_quantified = if field_name == &dunder::NEW
-            && let InstanceKind::ClassType(cls) = &instance.kind
-        {
-            Some(self.get_self_quantified(instance.class, (*cls).clone(), QuantifiedOrigin::SelfOf))
+            && let Some(cls) = match &instance.kind {
+                InstanceKind::ClassType(cls) => Some(*cls),
+                InstanceKind::EnumLiteral(lit, _) => Some(&lit.class),
+                _ => None,
+            } {
+            Some(self.get_self_quantified(instance.class, cls.clone(), QuantifiedOrigin::SelfOf))
         } else {
             None
         };
@@ -5931,6 +5937,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.get_class_member(cls.class_object(), name).is_some()
             && (!self.is_typed_dict_class(cls.class_object())
                 || self.get_typed_dict_attribute(cls, name).is_some())
+    }
+
+    pub(crate) fn get_enum_literal_attribute(
+        &self,
+        lit: &LitEnum,
+        style: LitStyle,
+        name: &Name,
+    ) -> Option<FoundClassAttribute> {
+        self.get_member_as_instance_attribute(
+            &lit.class,
+            name,
+            &Instance::of_enum_literal(lit, style),
+        )
     }
 
     pub(crate) fn get_self_attribute(
@@ -7722,6 +7741,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return self.resolve_dunder_call_attr(attr);
         }
         None
+    }
+
+    /// Return `__call__` as a bound method when called on an enum literal,
+    /// preserving the literal as the bound receiver.
+    pub(crate) fn enum_literal_as_dunder_call(
+        &self,
+        lit: &LitEnum,
+        style: LitStyle,
+    ) -> Option<Type> {
+        let found = self.get_enum_literal_attribute(lit, style, &dunder::CALL)?;
+        self.resolve_dunder_call_attr(found.attribute)
     }
 
     /// Return `__call__` as bound method when called on `Self`.

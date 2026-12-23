@@ -10,6 +10,8 @@ use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::env::TypeEnv;
 use pyrefly_types::heap::TypeHeap;
+use pyrefly_types::literal::Lit;
+use pyrefly_types::literal::LitEnum;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::simplify::intersect;
@@ -31,6 +33,7 @@ pub(crate) enum InstanceKind<'a> {
     Protocol(Type),
     Metaclass(ClassBase),
     LiteralString,
+    EnumLiteral(&'a LitEnum, LitStyle),
 }
 
 /// Wrapper to hold a specialized instance of a class , unifying ClassType and TypedDict.
@@ -98,9 +101,27 @@ impl<'a> Instance<'a> {
         }
     }
 
-    /// Instantiate a class member, using both the class arguments and the bound receiver.
+    pub(crate) fn of_enum_literal(lit: &'a LitEnum, style: LitStyle) -> Self {
+        Self {
+            kind: InstanceKind::EnumLiteral(lit, style),
+            class: lit.class.class_object(),
+            targs: lit.class.targs(),
+        }
+    }
+
+    /// Instantiate a class member, using both the class arguments and the `Self` receiver type.
     pub(crate) fn instantiate_member(&self, raw_member: &mut Type, receiver: &Type) {
         self.targs.substitute_into_member(raw_member, receiver);
+    }
+
+    /// Type to substitute for `Self` when instantiating a member of this instance.
+    /// For an enum literal, `Self` denotes the enum class rather than a single member
+    /// (for example, `Flag.__or__(self, other: Self) -> Self`).
+    pub(crate) fn to_self_type(&self, heap: &TypeHeap, env: &dyn TypeEnv) -> Type {
+        match &self.kind {
+            InstanceKind::EnumLiteral(lit, _) => heap.mk_class_type(lit.class.clone()),
+            _ => self.to_type(heap, env),
+        }
     }
 
     pub(crate) fn to_type(&self, heap: &TypeHeap, env: &dyn TypeEnv) -> Type {
@@ -138,6 +159,9 @@ impl<'a> Instance<'a> {
             InstanceKind::Protocol(self_type) => self_type.clone(),
             InstanceKind::Metaclass(cls) => cls.clone().to_type(heap),
             InstanceKind::LiteralString => heap.mk_literal_string(LitStyle::Implicit),
+            InstanceKind::EnumLiteral(lit, style) => {
+                Lit::Enum(Box::new((*lit).clone())).to_type(*style)
+            }
         }
     }
 
@@ -177,7 +201,8 @@ impl<'a> Instance<'a> {
             InstanceKind::TypedDict
             | InstanceKind::Protocol(..)
             | InstanceKind::TypeVar(..)
-            | InstanceKind::LiteralString => {
+            | InstanceKind::LiteralString
+            | InstanceKind::EnumLiteral(..) => {
                 DescriptorBase::Instance(ClassType::new(self.class.dupe(), self.targs.clone()))
             }
         }

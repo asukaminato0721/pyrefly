@@ -43,6 +43,12 @@ pub struct Literal {
     pub(crate) style: LitStyle,
 }
 
+impl Literal {
+    pub fn style(&self) -> LitStyle {
+        self.style
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub enum LitStyle {
@@ -236,6 +242,11 @@ impl Lit {
 
     pub fn from_boolean_literal(x: &ExprBooleanLiteral) -> Self {
         Lit::Bool(x.value)
+    }
+
+    /// Convert a literal to a `Type::Literal` with the given style.
+    pub fn to_type(self, style: LitStyle) -> Type {
+        Type::Literal(Box::new(Literal { value: self, style }))
     }
 
     /// Convert a literal to an implicit (i.e., inferred) `Type::Literal`.

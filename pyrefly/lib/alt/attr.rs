@@ -29,6 +29,7 @@ use pyrefly_types::heap::TypeHeap;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitEnum;
+use pyrefly_types::literal::LitStyle;
 use pyrefly_types::module::ModuleType;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedKind;
@@ -541,7 +542,7 @@ struct PropertyAttr {
 /// An attribute is either found or not found by a search on this.
 #[derive(Clone, Debug)]
 enum AttributeBase1 {
-    EnumLiteral(LitEnum),
+    EnumLiteral(LitEnum, LitStyle),
     LiteralString,
     LiteralAlias(Box<Type>),
     ClassInstance(ClassType),
@@ -2057,7 +2058,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.lookup_attr_static1(base, attr_name, acc);
                 }
             }
-            AttributeBase1::EnumLiteral(e) if matches!(attr_name.as_str(), "name" | "_name_") => {
+            AttributeBase1::EnumLiteral(e, _)
+                if matches!(attr_name.as_str(), "name" | "_name_") =>
+            {
                 acc.found_type(Lit::Str(e.member.as_str().into()).to_implicit_type(), base)
             }
             AttributeBase1::LiteralString => match self.get_literal_string_attribute(attr_name) {
@@ -2097,10 +2100,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 }
             }
-            AttributeBase1::EnumLiteral(lit @ LitEnum { class, .. }) => {
+            AttributeBase1::EnumLiteral(lit @ LitEnum { class, .. }, style) => {
                 let metadata = self.get_metadata_for_class(class.class_object());
                 let attr_lookup_result =
-                    self.get_enum_literal_or_instance_attribute(lit, metadata, attr_name);
+                    self.get_enum_literal_or_instance_attribute(lit, *style, metadata, attr_name);
                 match attr_lookup_result {
                     Some(attr) => acc.found_class_attribute(attr, base),
                     None if metadata.has_base_any() => {
@@ -2550,7 +2553,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AttributeBase1::ClassInstance(cls)
             | AttributeBase1::WithAttribute(cls, ..)
             | AttributeBase1::SelfType(cls)
-            | AttributeBase1::EnumLiteral(LitEnum { class: cls, .. })
+            | AttributeBase1::EnumLiteral(LitEnum { class: cls, .. }, _)
             | AttributeBase1::Quantified(_, cls)
             | AttributeBase1::SuperInstance(cls, _)
                 if (*dunder_name == dunder::SETATTR
@@ -2897,10 +2900,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 acc.push(AttributeBase1::LiteralString)
             }
             Type::Literal(f) if matches!(&f.value, Lit::Enum(_)) => {
+                let style = f.style();
                 let Lit::Enum(lit_enum) = f.value else {
                     unreachable!("guarded by matches! above")
                 };
-                acc.push(AttributeBase1::EnumLiteral(*lit_enum))
+                acc.push(AttributeBase1::EnumLiteral(*lit_enum, style))
             }
             Type::Literal(lit) => acc.push(AttributeBase1::ClassInstance(
                 lit.value.general_class_type(self.stdlib).clone(),
@@ -3891,7 +3895,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AttributeBase1::ClassInstance(cls)
             | AttributeBase1::SelfType(cls)
             | AttributeBase1::Quantified(_, cls)
-            | AttributeBase1::EnumLiteral(LitEnum { class: cls, .. }) => Some(*cls.class_object()),
+            | AttributeBase1::EnumLiteral(LitEnum { class: cls, .. }, _) => {
+                Some(*cls.class_object())
+            }
             AttributeBase1::ClassObject(ClassBase::ClassDef(_)) => None,
             AttributeBase1::ClassObject(cls) => Some(*cls.class_object()),
             AttributeBase1::Composite { bases, .. } => {
@@ -3940,7 +3946,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match base1 {
             AttributeBase1::ClassInstance(class)
             | AttributeBase1::SelfType(class)
-            | AttributeBase1::EnumLiteral(LitEnum { class, .. })
+            | AttributeBase1::EnumLiteral(LitEnum { class, .. }, _)
             | AttributeBase1::Quantified(_, class) => {
                 self.completions_class_type(class, expected_attribute_name, res)
             }

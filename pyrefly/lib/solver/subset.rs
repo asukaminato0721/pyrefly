@@ -3486,6 +3486,14 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             ) if let Some(call_ty) = self.type_order.instance_as_dunder_call(got) => {
                 self.is_subset_eq(&call_ty, want)
             }
+            (Type::Literal(got), Type::BoundMethod(_) | Type::Callable(_) | Type::Function(_))
+                if let Lit::Enum(enum_lit) = &got.value
+                    && let Some(call_ty) = self
+                        .type_order
+                        .enum_literal_as_dunder_call(enum_lit, got.style()) =>
+            {
+                self.is_subset_eq(&call_ty, want)
+            }
             // Constructors as callables
             (Type::Type(inner), Type::BoundMethod(_) | Type::Callable(_) | Type::Function(_))
                 if let Some(constructor) =
