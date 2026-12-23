@@ -117,6 +117,12 @@ pub(crate) fn django_model_metadata(
         fields_with_choices: django_field_info.fields_with_choices.clone(),
         is_abstract: django_field_info.is_abstract,
         is_proxy: django_field_info.is_proxy,
+        has_order_with_respect_to: django_field_info.has_order_with_respect_to
+            || bases_with_metadata.iter().any(|(_, metadata)| {
+                metadata
+                    .django_model_metadata()
+                    .is_some_and(|dm| dm.has_order_with_respect_to)
+            }),
     })
 }
 
@@ -159,7 +165,9 @@ const LABELS: Name = Name::new_static("labels");
 const VALUES: Name = Name::new_static("values");
 const ID: Name = Name::new_static("id");
 const PK: Name = Name::new_static("pk");
+const ORDER: Name = Name::new_static("_order");
 const AUTO_FIELD: Name = Name::new_static("AutoField");
+const INTEGER_FIELD: Name = Name::new_static("IntegerField");
 const AUTO_FIELD_MIXIN: Name = Name::new_static("AutoFieldMixin");
 const NULL: Name = Name::new_static("null");
 const BLANK: Name = Name::new_static("blank");
@@ -667,6 +675,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ) {
             out.push(self.class_def_to_instance_type(base_expr));
         }
+        if let Some(Type::ClassDef(qs)) = self.try_get_from_export(
+            ModuleName::from_str("django.db.models.query"),
+            Name::new_static("QuerySet"),
+        ) {
+            let targs = vec![
+                self.heap.mk_any_explicit();
+                self.get_class_tparams(qs)
+                    .map_or(0, |tparams| tparams.len())
+            ];
+            out.push(self.specialize(qs, targs, TextRange::default(), &self.error_swallower()));
+        }
+        if let Some(q) = self.try_get_from_export(
+            ModuleName::from_str("django.db.models.query_utils"),
+            Name::new_static("Q"),
+        ) {
+            out.push(self.class_def_to_instance_type(q));
+        }
     }
 
     fn emit_unexpected_django_field(
@@ -710,12 +735,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> SmallSet<Name> {
         let mut names = SmallSet::new();
         names.insert(PK);
-        let has_custom_pk = self
-            .get_metadata_for_class(model)
-            .django_model_metadata()
-            .is_some_and(|dm| dm.custom_primary_key_field.is_some());
+        let django_metadata = self.get_metadata_for_class(model).django_model_metadata();
+        let has_custom_pk = django_metadata.is_some_and(|dm| dm.custom_primary_key_field.is_some());
         if !has_custom_pk {
             names.insert(ID);
+        }
+        if django_metadata.is_some_and(|dm| dm.has_order_with_respect_to) {
+            names.insert(ORDER);
         }
         let mro = self.get_mro_for_class(model);
         for cls in iter::once(model).chain(
@@ -755,18 +781,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .and_then(|dm| dm.custom_primary_key_field.as_ref());
 
         if *name == PK {
-            if let Some(pk_field_name) = custom_pk {
+            if let Some(pk_field_name) = custom_pk
+                && *pk_field_name != PK
+            {
                 if self
                     .get_non_synthesized_class_member(model, pk_field_name)
                     .is_some_and(|field| self.is_django_foreign_key_like_type(&field.ty()))
                 {
                     return self.get_pk_field_type(model).map(|(ty, _)| ty);
                 }
-                if *pk_field_name != PK {
-                    return self.django_model_field_setter_type(model, pk_field_name, kind);
-                }
+                return self.django_model_field_setter_type(model, pk_field_name, kind);
             }
-            return Some(self.default_django_auto_field_set_type(model, kind));
+            // Fall through when the model declares its own `pk` field (e.g. `CompositePrimaryKey`);
+            // otherwise `pk` aliases the default `AutoField`.
+            if !self
+                .get_non_synthesized_class_member_and_defining_class(model, &PK)
+                .is_some_and(|m| {
+                    !m.defining_class.is(KnownClass::DjangoModel)
+                        && !m.defining_class.is(KnownClass::Object)
+                })
+            {
+                return Some(self.default_django_auto_field_set_type(model, kind));
+            }
         }
 
         if let Some(member) = self.get_non_synthesized_class_member_and_defining_class(model, name)
@@ -784,13 +820,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .map(|(_, set_type)| set_type)
                 .or_else(|| self.django_field_descriptor_set_type(&ty))
             {
-                return Some(
+                let set_type =
                     if kind == DjangoFieldWriteKind::Init && self.is_django_auto_field_type(&ty) {
                         self.union(set_type, self.heap.mk_none())
+                    } else if kind == DjangoFieldWriteKind::Update
+                        && self.is_django_foreign_key_like_type(&ty)
+                    {
+                        // `QuerySet.update()` accepts either a related model instance or its raw PK.
+                        let id_name = Name::new(format!("{name}_id"));
+                        let pk_type = self
+                            .get_class_member(model, &id_name)
+                            .map(|field| field.ty())
+                            .or_else(|| self.get_foreign_key_id_type(&ty))
+                            .or_else(|| self.django_fk_pk_type_from_target(&set_type));
+                        match pk_type {
+                            Some(pk_type) => self.union(set_type, pk_type),
+                            None => set_type,
+                        }
                     } else {
                         set_type
-                    },
-                );
+                    };
+                return Some(set_type);
             }
             if self.is_django_generic_foreign_key_type(&ty) {
                 return (kind == DjangoFieldWriteKind::Init).then(|| self.heap.mk_any_explicit());
@@ -832,6 +882,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
         if *name == ID && custom_pk.is_none() {
             return Some(self.default_django_auto_field_set_type(model, kind));
+        }
+
+        if *name == ORDER
+            && metadata
+                .django_model_metadata()
+                .is_some_and(|dm| dm.has_order_with_respect_to)
+        {
+            return Some(self.default_django_field_set_type(model, INTEGER_FIELD));
         }
 
         if let Some(fk_name) = name.as_str().strip_suffix("_id")
@@ -906,25 +964,48 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn default_django_auto_field_set_type(
-        &self,
-        model: &Class,
-        kind: DjangoFieldWriteKind,
-    ) -> Type {
-        let set_type = self
-            .try_get_from_export(ModuleName::django_models_fields(), AUTO_FIELD)
-            .and_then(|auto_field| {
-                self.get_django_field_types(auto_field, model, None, None)
+    fn django_fk_pk_type_from_target(&self, target_ty: &Type) -> Option<Type> {
+        let related_cls = target_ty.as_unions().iter().find_map(|variant| {
+            if let Type::ClassType(cls) = variant
+                && self
+                    .get_metadata_for_class(cls.class_object())
+                    .is_django_model()
+            {
+                Some(cls.class_object())
+            } else {
+                None
+            }
+        })?;
+        let (pk_type, _) = self.get_pk_field_type(related_cls)?;
+        if target_ty.as_unions().iter().any(Type::is_none) {
+            Some(self.union(pk_type, self.heap.mk_none()))
+        } else {
+            Some(pk_type)
+        }
+    }
+
+    fn default_django_field_set_type(&self, model: &Class, field_name: Name) -> Type {
+        self.try_get_from_export(ModuleName::django_models_fields(), field_name)
+            .and_then(|field| {
+                self.get_django_field_types(field, model, None, None)
                     .map(|(_, set_type)| set_type)
                     .or_else(|| {
-                        let instance = match auto_field {
+                        let instance = match field {
                             Type::ClassDef(cls) => self.promote_silently(cls),
                             other => other.clone(),
                         };
                         self.django_field_descriptor_set_type(&instance)
                     })
             })
-            .unwrap_or_else(|| self.heap.mk_any_implicit());
+            .unwrap_or_else(|| self.heap.mk_any_implicit())
+    }
+
+    fn default_django_auto_field_set_type(
+        &self,
+        model: &Class,
+        kind: DjangoFieldWriteKind,
+    ) -> Type {
+        let set_type = self.default_django_field_set_type(model, AUTO_FIELD);
         if kind == DjangoFieldWriteKind::Init {
             self.union(set_type, self.heap.mk_none())
         } else {

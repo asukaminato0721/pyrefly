@@ -513,7 +513,7 @@ impl<'a> BindingsBuilder<'a> {
         }
         self.record_body_scope(&body, Some(class_indices.class_idx), legacy_tparams);
         let django_queryset_only = collect_django_queryset_only(&body);
-        let (django_is_abstract, django_is_proxy) = collect_django_meta_flags(&body);
+        let django_meta_flags = collect_django_meta_flags(&body);
         self.init_static_scope(&body, None);
         self.stmts(
             body,
@@ -567,11 +567,8 @@ impl<'a> BindingsBuilder<'a> {
             },
         );
 
-        let django_field_info = self.extract_django_fields_from_class_body(
-            &field_definitions,
-            django_is_abstract,
-            django_is_proxy,
-        );
+        let django_field_info =
+            self.extract_django_fields_from_class_body(&field_definitions, django_meta_flags);
         let mut fields = SmallMap::with_capacity(field_definitions.len());
         let mut django_relation_fields = Vec::new();
 

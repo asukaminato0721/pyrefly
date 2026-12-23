@@ -769,6 +769,8 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) is_abstract: bool,
     /// Whether `class Meta` sets `proxy = True`.
     pub(crate) is_proxy: bool,
+    /// Whether `class Meta` sets a non-None `order_with_respect_to` (or inherits one).
+    pub(crate) has_order_with_respect_to: bool,
 }
 
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq, Default)]
