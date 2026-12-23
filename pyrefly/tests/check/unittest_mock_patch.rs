@@ -563,3 +563,128 @@ with patch.object(q2, "get_task_key") as q2:
 assert_type(q2, MagicMock | AsyncMock)
 "#,
 );
+
+testcase!(
+    test_patch_class_keeps_type_annotations_valid,
+    TestEnv::one("other", "class Client:\n    pass"),
+    r#"
+import other
+from typing import assert_type
+from unittest.mock import patch
+
+class Client:
+    pass
+
+def test_with() -> None:
+    with patch("main.Client"):
+        c: Client = Client()
+        assert_type(c, Client)
+        Client.return_value = c
+
+    with patch("other.Client"):
+        oc: other.Client = other.Client()
+        assert_type(oc, other.Client)
+        other.Client.return_value = oc
+
+@patch("main.Client")
+def test_decorator(mock_client) -> None:
+    c: Client = Client()
+    assert_type(c, Client)
+    Client.return_value = c
+"#,
+);
+
+testcase!(
+    test_with_patch_restored_after_loop_and_break,
+    r#"
+from typing import assert_type
+from unittest.mock import patch
+
+class Q:
+    def run(self) -> int:
+        return 1
+
+def test_for_loop_inside_with() -> None:
+    q = Q()
+    with patch.object(q, "run", new=None):
+        for _ in range(3):
+            assert_type(q.run, None)
+    assert_type(q.run(), int)
+
+def test_while_break_inside_with(cond: bool) -> None:
+    q = Q()
+    with patch.object(q, "run", new=None):
+        while True:
+            assert_type(q.run, None)
+            if cond:
+                break
+    assert_type(q.run(), int)
+
+def test_unconditional_while_break_inside_with() -> None:
+    q = Q()
+    with patch.object(q, "run", new=None):
+        while True:
+            assert_type(q.run, None)
+            break
+    assert_type(q.run(), int)
+
+def test_break_out_of_with_inside_while(cond: bool) -> None:
+    q = Q()
+    while True:
+        with patch.object(q, "run", new=None):
+            assert_type(q.run, None)
+            if cond:
+                break
+        assert_type(q.run(), int)
+    assert_type(q.run(), int)
+
+def test_continue_out_of_with_inside_for() -> None:
+    q = Q()
+    for _ in range(3):
+        with patch.object(q, "run", new=None):
+            assert_type(q.run, None)
+            continue
+    assert_type(q.run(), int)
+"#,
+);
+
+testcase!(
+    test_patch_string_does_not_narrow_shadowed_local_or_closure,
+    r#"
+from typing import assert_type
+from unittest.mock import patch
+
+def helper() -> int:
+    return 1
+
+def test_param_shadow(helper: str) -> None:
+    with patch("main.helper", new=1):
+        assert_type(helper.upper(), str)
+
+def test_enclosing_local_shadow() -> None:
+    helper: str = "local"
+
+    def inner_with() -> None:
+        with patch("main.helper", new=1):
+            assert_type(helper.upper(), str)
+
+    @patch("main.helper", new=1)
+    def inner_dec() -> None:
+        assert_type(helper.upper(), str)
+"#,
+);
+
+testcase!(
+    test_patch_multiple_does_not_turn_target_into_any,
+    TestEnv::one(
+        "other",
+        "class C:\n    def method(self) -> int:\n        return 1"
+    ),
+    r#"
+import other
+from unittest.mock import DEFAULT, patch
+
+with patch.multiple("other.C", method=DEFAULT):
+    other.C.nonexistent  # E: Class `C` has no class attribute `nonexistent`
+"#,
+);
