@@ -18,3 +18,16 @@ class UserSchema(Schema):
         ordered = True
 "#,
 );
+
+marshmallow_testcase!(
+    test_meta_alias_override,
+    r#"
+from marshmallow import Schema
+
+class OtherMeta:
+    x = 1
+
+class AliasMeta(Schema):
+    Meta = OtherMeta
+"#,
+);

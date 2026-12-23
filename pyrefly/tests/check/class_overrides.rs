@@ -3738,6 +3738,8 @@ class Child(Parent):
 testcase!(
     test_override_nested_config_and_meta_classes,
     r#"
+cond: bool = True
+
 class BaseConfig:
     coerce = False
 
@@ -3752,6 +3754,27 @@ class B(A):
     class Config:
         coerce = True
 
+class ConditionalFromModel(Model):
+    if cond:
+        class Config:
+            strict = "filter"
+    else:
+        class Config:
+            coerce = True
+
+class ConditionalFromA(A):
+    if cond:
+        class Config:
+            strict = "filter"
+    else:
+        class Config:
+            coerce = True
+
+class SingleBranchConditional(A):
+    if cond:
+        class Config:
+            coerce = True
+
 class ParentMeta:
     class Meta:
         abstract = True
@@ -3759,6 +3782,12 @@ class ParentMeta:
 class ChildMeta(ParentMeta):
     class Meta:
         verbose_name = "Child"
+
+class OtherMeta:
+    x = 1
+
+class AliasMeta(ParentMeta):
+    Meta = OtherMeta
 
 class Mixin1:
     class Config:
@@ -3801,13 +3830,22 @@ class AttrChild(AttrParent):
     Config: str = "a"  # E: overrides parent class `AttrParent` in an inconsistent manner
     Meta: str = "a"  # E: overrides parent class `AttrParent` in an inconsistent manner
 
+class IntConfigChild(AttrParent):
+    class Config: ...  # E: overrides parent class `AttrParent` in an inconsistent manner
+
 class MixinInt:
     Config: int = 1
 
 class MixinStr:
     Config: str = "a"
 
+class MixinClass:
+    class Config: ...
+
 class BadCombined(MixinInt, MixinStr):  # E: Field `Config` has inconsistent types inherited from multiple base classes
+    pass
+
+class BadMixedCombined(MixinInt, MixinClass):  # E: Field `Config` has inconsistent types inherited from multiple base classes
     pass
 "#,
 );
