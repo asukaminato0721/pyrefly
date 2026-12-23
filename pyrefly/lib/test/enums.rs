@@ -2042,3 +2042,130 @@ def incompatible(value: int | None) -> E:
 E(False)  # E: Argument `Literal[False]` is not assignable to parameter `value` with type `E | str`
 "#,
 );
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/6068
+testcase!(
+    test_enum_literal_bound_method_and_call_self,
+    r#"
+from __future__ import annotations
+
+import functools
+from collections.abc import Callable
+from enum import Enum, Flag
+from typing import Literal, Protocol, Self, TypeVar, assert_type, overload
+
+T = TypeVar("T")
+
+class E(Enum):
+    ZERO = 0
+    ONE = 1
+    TWO = 2
+
+    def func(self: Literal[E.ZERO]) -> None: ...
+    def zero_or_one(self: Literal[E.ZERO, E.ONE]) -> None: ...
+
+    @overload
+    def over(self: Literal[E.ZERO]) -> int: ...
+    @overload
+    def over(self: Literal[E.ONE]) -> str: ...
+    @overload
+    def over(self) -> bool: ...
+    def over(self) -> int | str | bool:
+        return True
+
+    @property
+    def zero_prop(self: Literal[E.ZERO]) -> int:
+        return 0
+
+    def __neg__(self: Literal[E.ZERO]) -> str:
+        return "zero"
+
+    def __add__(self: Literal[E.ZERO], other: int) -> str:
+        return str(other)
+
+    def combine(self, other: Self) -> Self:
+        return other
+
+    def identity(self: T) -> T:
+        return self
+
+class Single(Enum):
+    ZERO = 0
+
+    def func(self: Literal[Single.ZERO]) -> None: ...
+
+class WithCall(Enum):
+    ZERO = 0
+    ONE = 1
+
+    def __call__(self: Literal[WithCall.ZERO]) -> int:
+        return 0
+
+class OverloadedCall(Enum):
+    ZERO = 0
+    ONE = 1
+
+    @overload
+    def __call__(self: Literal[OverloadedCall.ZERO], x: int) -> str: ...
+    @overload
+    def __call__(self: Literal[OverloadedCall.ONE], x: str) -> int: ...
+    def __call__(self, x: int | str) -> int | str:
+        return x
+
+class IntToStr(Protocol):
+    def __call__(self, x: int) -> str: ...
+
+class MyFlag(Flag):
+    A = 1
+    B = 2
+
+E.func(E.ZERO)
+Single.ZERO.func()
+
+x: Literal[E.ZERO] = E.ZERO
+x.func()
+E.ZERO.func()
+E.ONE.func()  # E: `Literal[E.ONE]` is not assignable to parameter `self` with type `Literal[E.ZERO]`
+
+def check_union(u: Literal[E.ZERO, E.ONE]) -> None:
+    u.zero_or_one()
+    u.func()  # E: `Literal[E.ONE]` is not assignable to parameter `self` with type `Literal[E.ZERO]`
+
+assert_type(E.ZERO.over(), int)
+assert_type(E.ONE.over(), str)
+assert_type(E.TWO.over(), bool)
+assert_type(x.over(), int)
+
+assert_type(E.ZERO.zero_prop, int)
+E.ONE.zero_prop  # E: `Literal[E.ONE]` is not assignable to parameter `self` with type `Literal[E.ZERO]`
+
+assert_type(-E.ZERO, str)
+-E.ONE  # E: `Literal[E.ONE]` is not assignable to parameter `self` with type `Literal[E.ZERO]`
+assert_type(E.ZERO + 1, str)
+E.ONE + 1  # E:
+
+assert_type(E.ZERO.combine(E.ONE), E)
+assert_type(MyFlag.A | MyFlag.B, MyFlag)
+assert_type(~MyFlag.A, MyFlag)
+
+assert_type(E.ZERO.identity(), E)
+assert_type(x.identity(), Literal[E.ZERO])
+
+assert_type(WithCall.ZERO(), int)
+WithCall.ONE()  # E: `Literal[WithCall.ONE]` is not assignable to parameter `self` with type `Literal[WithCall.ZERO]`
+c: Callable[[], int] = WithCall.ZERO
+
+assert_type(OverloadedCall.ZERO(1), str)
+assert_type(OverloadedCall.ONE("a"), int)
+OverloadedCall.ZERO("a")  # E: Argument `Literal['a']` is not assignable to parameter `x` with type `int` in function `OverloadedCall.__call__`
+OverloadedCall.ONE(1)  # E: Argument `Literal[1]` is not assignable to parameter `x` with type `str` in function `OverloadedCall.__call__`
+
+p0 = functools.partial(OverloadedCall.ZERO, 1)
+assert_type(p0(), str)
+p1 = functools.partial(OverloadedCall.ONE, "a")
+assert_type(p1(), int)
+
+proto: IntToStr = OverloadedCall.ZERO
+proto_bad: IntToStr = OverloadedCall.ONE  # E: `Literal[OverloadedCall.ONE]` is not assignable to `IntToStr`
+"#,
+);
