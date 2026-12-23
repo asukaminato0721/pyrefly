@@ -1409,6 +1409,23 @@ assert_type(promoted(identity), int)
 );
 
 testcase!(
+    test_generic_callback_shared_parameter_accepts_distinct_types,
+    r#"
+from typing import Callable, assert_type
+
+def show[N](a: N, b: N) -> None: ...
+def g[K: int, V](k: K, v: V, f: Callable[[K, V], object]) -> tuple[K, V]: ...
+
+assert_type(g(1, "", show), tuple[int, str])
+
+def choose[N](a: N, b: N) -> N: ...
+def project[K: int, V, R](k: K, v: V, f: Callable[[K, V], R]) -> tuple[K, V, R]: ...
+
+assert_type(project(1, "", choose), tuple[int, str, int | str])
+    "#,
+);
+
+testcase!(
     test_overloaded_argument_branch_respects_upper_bound,
     r#"
 from typing import Callable, assert_type, overload
@@ -1418,6 +1435,25 @@ def normalize[N: int](value: N) -> N: ...
 @overload
 def normalize(value: bytes) -> bytes: ...
 def normalize(value: int | bytes) -> int | bytes: ...
+transform_all(["hello"], normalize)  # E: While checking parameter `transform`: Overload type was not compatible with solved type variables: T = str
+assert_type(transform_all([1], normalize), list[int])
+    "#,
+);
+
+testcase!(
+    test_overloaded_argument_branch_respects_constraints,
+    r#"
+from typing import Callable, assert_type, overload
+
+def transform_all[T](items: list[T], transform: Callable[[T], T]) -> list[T]: ...
+@overload
+def normalize[N: (int, float)](value: N) -> N: ...
+@overload
+def normalize(value: bytes) -> bytes: ...
+def normalize(value: float | bytes) -> float | bytes: ...
+def apply[T, R](value: T, f: Callable[[T], R]) -> R: ...
+
+assert_type(apply(True, normalize), int)
 transform_all(["hello"], normalize)  # E: While checking parameter `transform`: Overload type was not compatible with solved type variables: T = str
 assert_type(transform_all([1], normalize), list[int])
     "#,

@@ -491,9 +491,8 @@ impl Variables {
         })
     }
 
-    /// Unification for vars. Currently unification order matters, since unification is destructive.
-    /// This function will always preserve the "Variable" information from `y`, even when `x` has
-    /// higher rank, for backwards compatibility reasons. Otherwise, this is standard union by rank.
+    /// Unify by rank, preserving `y`'s variable data even when `x` has higher rank.
+    /// If both variables store bounds, merge their lower and upper bounds into the result.
     fn unify(&self, x: Var, y: Var) {
         let x_root = self.get_root(x);
         let y_root = self.get_root(y);
@@ -4877,13 +4876,31 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
 
         let r1 = a.restriction(&self.type_order);
         let r2 = b.restriction(&self.type_order);
-        // Pruning checks a captured parameter against the branch's bound once the caller
-        // solves it. Rejecting the branch here would lose the solved type in the diagnostic.
-        let defer_bound = matches!(r2, Some((_, Restriction::Bound(_))))
-            && self.overload_param_vars.contains(&v1);
+        // Several caller parameters can flow into the same callback parameter. Each
+        // contributes a lower bound without imposing its own restriction on the others.
+        let is_typevar = |var: &Variable| {
+            matches!(
+                var,
+                Variable::Quantified { quantified, .. } if quantified.kind() == QuantifiedKind::TypeVar
+            )
+        };
+        let callback_input = self.active_call_context.argument_side() == ArgumentSide::Want
+            && r2.is_none()
+            && is_typevar(&a)
+            && is_typevar(&b);
+        // Pruning checks the branch's restriction against the caller's solved type.
+        // Try constraints now so a successful match still promotes to the selected type.
+        let captured = self.overload_param_vars.contains(&v1);
+        let check_lower = match r2 {
+            None => callback_input,
+            Some((_, Restriction::Bound(_))) => !captured,
+            Some(_) => true,
+        };
+        let defer_constraint_error =
+            captured && matches!(r2, Some((_, Restriction::Constraints(_))));
         let lower = a
             .bounds()
-            .filter(|bounds| !bounds.lower.is_empty() && r2.is_some() && !defer_bound)
+            .filter(|bounds| check_lower && !bounds.lower.is_empty())
             .map(|bounds| bounds.lower.clone());
         let upper = r1.and_then(|(q, restriction)| {
             let bounds = b.bounds().filter(|bounds| !bounds.upper.is_empty())?;
@@ -4964,17 +4981,26 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 }
             }
         };
-        if let Some((lower, vars)) = &transfer
-            && let SubsetWithSnapshotResult::Err(error) = self.with_snapshot(vars, |me| {
+        let transferred = if let Some((lower, vars)) = transfer {
+            match self.with_snapshot(&vars, |me| {
                 lower
                     .iter()
                     .try_for_each(|bound| me.is_subset_eq(bound, &Type::Var(v2)))
-            })
-        {
-            return Err(error);
-        }
+            }) {
+                SubsetWithSnapshotResult::Ok if callback_input => return Ok(()),
+                SubsetWithSnapshotResult::Ok => Some(lower),
+                SubsetWithSnapshotResult::Err(_) if defer_constraint_error => None,
+                SubsetWithSnapshotResult::Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let variables = self.solver.variables.lock();
-        if let Some((lower, _)) = transfer {
+        // A recursive bound check may already have merged the two sets of bounds.
+        if variables.get_root(v1) == variables.get_root(v2) {
+            return Ok(());
+        }
+        if let Some(lower) = transferred {
             // A constraint can pin the target to a promoted type. Keep the source's
             // original lower bounds when comparing it with that answer.
             if matches!(&*variables.get(v2), Variable::Answer { .. }) {
