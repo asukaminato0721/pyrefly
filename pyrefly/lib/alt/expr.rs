@@ -3084,11 +3084,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if self.is_typed_dict(ty) {
             return true;
         }
-        let dict_type = self.heap.mk_class_type(
-            self.stdlib
-                .dict(self.heap.mk_any_implicit(), self.heap.mk_any_implicit()),
-        );
-        self.is_subset_eq(ty, &dict_type)
+        match ty {
+            Type::Quantified(q) if q.is_type_var() => {
+                self.is_dict_like(&q.upper_bound(self, self.heap))
+            }
+            Type::Union(union) => {
+                !union.members.is_empty() && union.members.iter().all(|m| self.is_dict_like(m))
+            }
+            Type::Intersect(intersect) => intersect.0.iter().any(|m| self.is_dict_like(m)),
+            _ => {
+                let dict_type = self.heap.mk_class_type(
+                    self.stdlib
+                        .dict(self.heap.mk_any_implicit(), self.heap.mk_any_implicit()),
+                );
+                self.is_subset_eq(ty, &dict_type)
+            }
+        }
     }
 
     /// Determine the boolean behavior of a type:

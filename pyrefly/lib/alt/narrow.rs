@@ -199,7 +199,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.refine_gradual_intersection(left, right)
                     .unwrap_or_else(|| right.clone())
             }
-        } else if self.is_typed_dict(left) != self.is_typed_dict(right) {
+        } else if self.is_subset_eq(left, right) {
+            left.clone()
+        } else if self.is_typed_dict(left) != self.is_typed_dict(right)
+            && !matches!(left, Type::Quantified(q) if q.is_type_var())
+            && !matches!(right, Type::Quantified(q) if q.is_type_var())
+        {
             // Use runtime representation of TypedDict for intersections w/ non-TypedDicts
             // Normally, TypedDict is not assignable to dict to avoid unsafe aliasing
             let runtime_class = self.heap.mk_class_type(self.stdlib.dict(
@@ -213,8 +218,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } else {
                 self.heap.mk_never()
             }
-        } else if self.is_subset_eq(left, right) {
-            left.clone()
         } else if let (Type::Type(left), Type::Type(right)) = (left, right) {
             let inner = self.intersect_with_fallback(left, right, fallback);
             if inner.is_never() {
@@ -1527,6 +1530,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Keep the union members consistent with `key` being present or absent.
     fn narrow_key_membership(&self, ty: &Type, key: &Name, present: bool) -> Type {
         self.distribute_over_union(ty, |member| {
+            if let Type::Quantified(q) = member
+                && q.is_type_var()
+            {
+                let bound = q.upper_bound(self, self.heap);
+                let narrowed_bound = self.narrow_key_membership(&bound, key, present);
+                return if narrowed_bound == bound {
+                    member.clone()
+                } else {
+                    self.intersect_with_fallback(member, &narrowed_bound, IntersectFallback::Right)
+                };
+            }
             let Type::ClassType(typed_dict) = member else {
                 return member.clone();
             };
@@ -1557,6 +1571,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .members
                 .iter()
                 .any(|member| self.has_dict_like_member(member)),
+            Type::Quantified(q) if q.is_type_var() => {
+                self.has_dict_like_member(&q.upper_bound(self, self.heap))
+            }
             _ => self.is_dict_like(ty),
         }
     }
