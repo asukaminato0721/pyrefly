@@ -2077,6 +2077,9 @@ impl<'a> BindingsBuilder<'a> {
                             "Subscripts should not be annotated".to_owned(),
                         );
                     }
+                    // Bind the annotation even though we discard it, since definition
+                    // collection scans it for walrus targets.
+                    self.ensure_type(&mut x.annotation, self.annotation_evaluation());
                     // Try and continue as much as we can, by throwing away the type or just binding to error
                     match x.value {
                         Some(value) => self.stmt(
