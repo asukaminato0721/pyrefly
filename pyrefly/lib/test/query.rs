@@ -1174,3 +1174,46 @@ fn test_lambda_default_has_callees_and_types() {
         "{types:?}"
     );
 }
+
+/// A call through the wrapper of `lru_cache` reports the function that it decorates. A wrapper that
+/// was assigned to a variable or a parameter has no such function, so the call reports the wrapper.
+#[test]
+fn test_callees_lru_cache_wrapper() {
+    let directory = TempDir::new().unwrap();
+    let file = directory.path().join("main.py");
+    fs_anyhow::write(
+        &file,
+        r#"
+from functools import _lru_cache_wrapper, lru_cache
+
+@lru_cache
+def foo(x: int) -> int: ...
+bar = lru_cache(foo)
+
+def baz(qux: _lru_cache_wrapper[int]) -> None:
+    foo(1)
+    bar(1)
+    qux(1)
+"#,
+    )
+    .unwrap();
+    let query = create_query();
+    let module = ModuleName::from_str("main");
+    let path = ModulePath::filesystem(file);
+    let errors = query.add_files(vec![(module, path.clone())]);
+    assert!(errors.is_empty(), "{errors:?}");
+    let callees = query.get_callees_with_location(module, path, None).unwrap();
+    let targets = callees
+        .iter()
+        .filter(|(range, _)| range.start_line.get() >= 9)
+        .map(|(_, callee)| callee.target.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        targets,
+        [
+            "main.foo",
+            "functools._lru_cache_wrapper.__call__",
+            "functools._lru_cache_wrapper.__call__",
+        ]
+    );
+}

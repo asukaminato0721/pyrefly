@@ -60,7 +60,6 @@ use ruff_python_ast::Decorator;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprCall;
-use ruff_python_ast::Identifier;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::PySourceType;
 use ruff_python_ast::Stmt;
@@ -453,16 +452,15 @@ impl<'a> CalleesWithLocation<'a> {
             let h = self
                 .query
                 .make_handle(def.module.name(), def.module.path().clone());
-            let module = self.transaction.get_module_info(&h)?;
             let answers = self.transaction.get_answers(&h)?;
             let bindings = answers.bindings();
 
-            let name = module.code_at(def.definition_range);
-            let id = Identifier::new(name, def.definition_range);
-            let key = bindings.key_to_idx(&KeyDecoratedFunction(ShortIdentifier::new(&id)));
-
-            // Get the undecorated function using ad_hoc_solve
-            let answer = answers.get_idx(bindings.get(key).undecorated_idx)?;
+            // The definition is not a function if the wrapper was assigned to a variable, as in
+            // `g = lru_cache(f)`.
+            let idx = bindings
+                .keys::<KeyDecoratedFunction>()
+                .find(|idx| bindings.idx_to_key(*idx).range() == def.definition_range)?;
+            let answer = answers.get_idx(bindings.get(idx).undecorated_idx)?;
             Some(vec![self.callee_from_function_metadata(
                 &answer.metadata,
                 None,
