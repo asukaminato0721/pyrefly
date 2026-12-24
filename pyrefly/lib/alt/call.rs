@@ -15,6 +15,7 @@ use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_types::callable::Callable;
+use pyrefly_types::callable::Param;
 use pyrefly_types::callable::ParamList;
 use pyrefly_types::callable::Params;
 use pyrefly_types::class::Class;
@@ -112,6 +113,62 @@ pub(crate) enum CallStyle<'a> {
 
 /// Minimum nesting before a constructor argument is worth collapsing into a type.
 const FLATTEN_CALL_DEPTH: u32 = 4;
+
+/// Whether `method` accepts any positional and keyword arguments without constraining types or
+/// supplying contextual hints (for example, `(*args: Any, **kwargs: Any)` or
+/// `(*args: object, **kwargs: object)`).
+///
+/// When another constructor phase checks the same call arguments, evaluating user expressions
+/// against a catch-all phase adds no type checking and can emit spurious diagnostics from
+/// unhinted expressions such as lambdas or dict literals.
+fn is_catchall_constructor_method(
+    method: &Type,
+    has_explicit_receiver: bool,
+    keywords: &[CallKeyword],
+) -> bool {
+    let mut views = method.toplevel_callable_views();
+    let Some(view) = views.next() else {
+        return false;
+    };
+    if views.next().is_some() {
+        return false;
+    }
+    match &view.callable.params {
+        Params::Ellipsis | Params::Materialization => true,
+        Params::List(params) => {
+            let items = params.items();
+            let rest = if view.bound || has_explicit_receiver {
+                let Some((first, rest)) = items.split_first() else {
+                    return false;
+                };
+                // A non-positional-only receiver (`cls` or `self`) can collide with a keyword
+                // argument of the same name.
+                match first {
+                    Param::PosOnly(..) => {}
+                    Param::Pos(name, _, _) => {
+                        if keywords
+                            .iter()
+                            .any(|kw| kw.arg.is_none_or(|arg| arg.id == *name))
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                rest
+            } else {
+                items
+            };
+            matches!(
+                rest,
+                [Param::Varargs(_, args_ty), Param::Kwargs(_, kwargs_ty)]
+                    if (args_ty.is_any() || args_ty.is_object())
+                        && (kwargs_ty.is_any() || kwargs_ty.is_object())
+            )
+        }
+        Params::Partial(_) | Params::ParamSpec(..) => false,
+    }
+}
 
 /// Does `x` nest at least `depth` calls, counting `x` itself?
 fn nests_calls(x: &Expr, depth: u32) -> bool {
@@ -1378,10 +1435,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         )
     }
 
-    /// If the metaclass defines a custom `__call__`, call it. If the `__call__` comes from `type`, ignore
-    /// it because `type.__call__` behavior is baked into our constructor logic.
+    /// Call a custom metaclass `__call__` method.
     fn call_metaclass(
         &self,
+        dunder_call: Type,
         cls: &ClassType,
         infer_class_targs: bool,
         arguments_range: TextRange,
@@ -1392,8 +1449,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         return_errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-    ) -> Option<CallOutcome> {
-        let dunder_call = self.get_metaclass_dunder_call(cls)?;
+    ) -> CallOutcome {
         // Clone these arguments because metaclass inference must not change the class call.
         let mut ctor_targs = ConstructorTArgs::new(cls.targs().clone(), infer_class_targs);
         let mut ret = self.call_infer_with_callee_range(
@@ -1421,7 +1477,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ret.ty
                 .subst_mut(&ctor_targs.args.inferred_args_substitution(cls.targs()));
         }
-        Some(ret)
+        ret
     }
 
     pub(crate) fn add_specialization_errors(
@@ -1735,8 +1791,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Classes that override `__new__` and also define `__init__` check/infer args
         // twice, potentially leading to exponential check costs: `O(2^depth)`.
         let checks_args_twice = |cls: &ClassType, preserve_self| {
-            self.get_dunder_new(cls, preserve_self).is_some()
-                && self.get_dunder_init(cls, false).is_some()
+            let Some(new_method) = self.get_dunder_new(cls, preserve_self) else {
+                return false;
+            };
+            let Some(init_method) = self.get_dunder_init(cls, false) else {
+                return false;
+            };
+            !is_catchall_constructor_method(&new_method, true, keywords)
+                && !is_catchall_constructor_method(&init_method, false, keywords)
         };
         let is_deeply_nested = |x: &CallValue| {
             matches!(
@@ -1873,35 +1935,97 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // The solutions the constructor call settled on.
         let mut ctor_table = None;
         let mut constructor_argmap = None;
-        if let Some(CallOutcome {
-            ty: ret, argmap, ..
-        }) = self.call_metaclass(
-            &cls,
-            infer_class_targs,
-            arguments_range,
-            args,
-            keywords,
-            &errors,
-            &arg_errors,
-            &return_errors,
-            context,
-            hint,
-        ) {
-            constructor_argmap = Some(argmap);
-            if let Some(metaclass_dunder_call) = self.get_metaclass_dunder_call(&cls) {
-                if let Some(callee_range) = callee_range
-                    && let Some(metaclass) = class_metadata.custom_metaclass()
-                {
-                    self.record_attribute_definition_index(
-                        &self.heap.mk_class_type(metaclass.clone()),
-                        &dunder::CALL,
-                        callee_range,
-                        AttributeReferenceKind::ConstructorCall,
-                    );
+        // When `defer_args` is true, probe a catch-all phase with empty user arguments first and
+        // keep the probe if `accept_probe` holds (meaning another phase checks the user arguments).
+        // Otherwise invoke the phase with the real arguments.
+        fn run_phase<Ans: LookupAnswer, S: Clone>(
+            solver: &AnswersSolver<Ans>,
+            defer_args: bool,
+            state: &mut S,
+            arg_errors: &ErrorCollector,
+            call_errors: &ErrorCollector,
+            return_errors: &ErrorCollector,
+            call_phase: impl Fn(
+                bool,
+                &ErrorCollector,
+                &ErrorCollector,
+                &ErrorCollector,
+                &mut S,
+            ) -> CallOutcome,
+            accept_probe: impl Fn(&Type) -> bool,
+        ) -> (CallOutcome, bool) {
+            if defer_args {
+                let probe_arg_errors = solver.error_collector();
+                let probe_call_errors = solver.error_collector();
+                let probe_return_errors = solver.error_collector();
+                let mut probe_state = state.clone();
+                let probe = call_phase(
+                    false,
+                    &probe_arg_errors,
+                    &probe_call_errors,
+                    &probe_return_errors,
+                    &mut probe_state,
+                );
+                if accept_probe(&probe.ty) {
+                    *state = probe_state;
+                    arg_errors.extend(probe_arg_errors);
+                    call_errors.extend(probe_call_errors);
+                    return_errors.extend(probe_return_errors);
+                    return (probe, false);
                 }
-                self.record_resolved_trace(arguments_range, &metaclass_dunder_call);
-                recorded_trace = true;
             }
+            (
+                call_phase(true, arg_errors, call_errors, return_errors, state),
+                true,
+            )
+        }
+        if let Some(metaclass_dunder_call) = self.get_metaclass_dunder_call(&cls) {
+            let defer_meta_args = !class_metadata.is_enum()
+                && is_catchall_constructor_method(&metaclass_dunder_call, false, keywords);
+            let (
+                CallOutcome {
+                    ty: ret, argmap, ..
+                },
+                checked_args,
+            ) = run_phase(
+                self,
+                defer_meta_args,
+                &mut (),
+                &arg_errors,
+                &errors,
+                &return_errors,
+                |with_args, arg_errors, call_errors, return_errors, _| {
+                    self.call_metaclass(
+                        metaclass_dunder_call.clone(),
+                        &cls,
+                        infer_class_targs,
+                        arguments_range,
+                        if with_args { args } else { &[] },
+                        if with_args { keywords } else { &[] },
+                        call_errors,
+                        arg_errors,
+                        return_errors,
+                        context,
+                        hint,
+                    )
+                },
+                |ret| self.is_compatible_constructor_return(ret, cls.class_object()),
+            );
+            if checked_args {
+                constructor_argmap = Some(argmap);
+            }
+            if let Some(callee_range) = callee_range
+                && let Some(metaclass) = class_metadata.custom_metaclass()
+            {
+                self.record_attribute_definition_index(
+                    &self.heap.mk_class_type(metaclass.clone()),
+                    &dunder::CALL,
+                    callee_range,
+                    AttributeReferenceKind::ConstructorCall,
+                );
+            }
+            self.record_resolved_trace(arguments_range, &metaclass_dunder_call);
+            recorded_trace = true;
             // Enum construction is routed through EnumMeta.__call__, which performs
             // member lookup by value. A custom enum __new__ is used for member creation
             // during class definition and should not be re-applied at call sites.
@@ -1950,40 +2074,73 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 } else {
                     self.heap.mk_type_of(self.heap.mk_class_type(cls.clone()))
                 };
-                let full_args = iter::once(CallArg::ty(&cls_ty, arguments_range))
-                    .chain(args.iter().cloned())
-                    .collect::<Vec<_>>();
+                let defer_new_args = (self.get_dunder_init(&cls, false).is_some()
+                    || constructor_argmap.is_some())
+                    && is_catchall_constructor_method(&new_method, true, keywords);
+                // An implicit `Any` that comes from a type variable declared as the return of
+                // `__new__` stands for that annotation, not for a missing one.
+                let keeps_constructed_class = |ret: &Type| match ret {
+                    Type::Any(style) if style.is_error() => true,
+                    Type::Any(AnyStyle::Implicit) => !new_method
+                        .toplevel_callable_signatures()
+                        .any(|(signature, _)| matches!(signature.ret, Type::Quantified(_))),
+                    _ => false,
+                };
                 let dunder_new_errors = self.error_collector();
-                let CallOutcome {
-                    ty: ret,
-                    overload_table,
-                    argmap,
-                } = self.call_infer_with_callee_range(
-                    self.dunder_new_call_target(
-                        new_method.clone(),
-                        &cls,
-                        arguments_range,
-                        &errors,
-                        &dunder_new_errors,
-                        context,
-                    ),
-                    &full_args,
-                    keywords,
-                    arguments_range,
-                    None,
+                let (
+                    CallOutcome {
+                        ty: ret,
+                        overload_table,
+                        argmap,
+                    },
+                    checked_args,
+                ) = run_phase(
+                    self,
+                    defer_new_args,
+                    &mut ctor_targs,
                     &arg_errors,
                     &dunder_new_errors,
                     &return_errors,
-                    context,
-                    hint,
-                    Some(&mut ctor_targs),
+                    |with_args, arg_errors, call_errors, return_errors, ctor_targs| {
+                        let full_args = iter::once(CallArg::ty(&cls_ty, arguments_range))
+                            .chain(if with_args { args } else { &[] }.iter().cloned())
+                            .collect::<Vec<_>>();
+                        self.call_infer_with_callee_range(
+                            self.dunder_new_call_target(
+                                new_method.clone(),
+                                &cls,
+                                arguments_range,
+                                &errors,
+                                call_errors,
+                                context,
+                            ),
+                            &full_args,
+                            if with_args { keywords } else { &[] },
+                            arguments_range,
+                            None,
+                            arg_errors,
+                            call_errors,
+                            return_errors,
+                            context,
+                            hint,
+                            Some(ctor_targs),
+                        )
+                    },
+                    |ret| {
+                        constructor_argmap.is_some()
+                            || constructor_kind == ConstructorKind::TypeOfSelf
+                            || self.is_compatible_constructor_return(ret, cls.class_object())
+                            || keeps_constructed_class(ret)
+                    },
                 );
                 if infer_class_targs {
                     *cls.targs_mut() = ctor_targs.args.clone();
                 }
-                // __new__ was checked against [cls, *args]. Constructor-specific checks
-                // consume args, so exclude the synthetic cls from their source input view.
-                constructor_argmap = Some(argmap.without_first_positional_argument());
+                if checked_args {
+                    // __new__ was checked against [cls, *args]. Constructor-specific checks
+                    // consume args, so exclude the synthetic cls from their source input view.
+                    constructor_argmap = Some(argmap.without_first_positional_argument());
+                }
                 if !overload_table.is_empty() {
                     ctor_table = Some(overload_table);
                 }
@@ -2001,22 +2158,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.record_resolved_trace(arguments_range, &new_method);
                     recorded_trace = true;
                 }
-                // An implicit `Any` that comes from a type variable declared as the return of
-                // `__new__` stands for that annotation, not for a missing one.
-                let keeps_constructed_class = match &ret {
-                    Type::Any(style) if style.is_error() => true,
-                    Type::Any(AnyStyle::Implicit) => !new_method
-                        .toplevel_callable_signatures()
-                        .any(|(signature, _)| matches!(signature.ret, Type::Quantified(_))),
-                    _ => false,
-                };
                 if constructor_kind == ConstructorKind::TypeOfSelf {
                     // Pyright, mypy, and ty all infer `Self` for `type[Self]` construction
                     // regardless of the resolved `__new__` return annotation.
                     // TODO: flag incompatible `__new__` return annotations at the method definition.
                 } else if self.is_compatible_constructor_return(&ret, cls.class_object()) {
                     dunder_new_ret = Some(ret);
-                } else if !keeps_constructed_class {
+                } else if !keeps_constructed_class(&ret) {
                     // The constructor spec makes an explicitly declared `Any` a foreign return:
                     // use that result and skip `__init__`, just as for another returned class.
                     // The error/implicit-Any exception above is our recovery policy, not a spec rule:
@@ -2049,6 +2197,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // always succeeds at runtime, so we skip analyzing it.
         let get_object_init = !overrides_new;
         if let Some(init_method) = self.get_dunder_init(&cls, get_object_init) {
+            let skip_init_args = constructor_argmap.is_some()
+                && is_catchall_constructor_method(&init_method, false, keywords);
+            let (init_args, init_keywords) = if skip_init_args {
+                (&[][..], &[][..])
+            } else {
+                (args, keywords)
+            };
             let dunder_init_errors = self.error_collector();
             let CallOutcome {
                 overload_table: init_table,
@@ -2062,8 +2217,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     &errors,
                     context,
                 ),
-                args,
-                keywords,
+                init_args,
+                init_keywords,
                 arguments_range,
                 None,
                 &arg_errors,
@@ -2076,7 +2231,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if infer_class_targs {
                 *cls.targs_mut() = ctor_targs.args;
             }
-            constructor_argmap = Some(argmap);
+            if !skip_init_args {
+                constructor_argmap = Some(argmap);
+            }
             if !init_table.is_empty() {
                 ctor_table = Some(init_table);
             }
