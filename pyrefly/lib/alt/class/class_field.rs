@@ -4855,11 +4855,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if matches!(class_field.1, IsInherited::No) && !is_explicit_override {
             return;
         }
-        if !self.should_check_field_for_override_consistency(
-            field_name,
-            metadata,
-            is_explicit_override,
-        ) {
+        // Constructors can change the parent's signature, so without `@override` the only
+        // check is that no parent declares them `@final`.
+        let check_final_only = !is_explicit_override
+            && (field_name == &dunder::NEW
+                || field_name == &dunder::INIT
+                || field_name == &dunder::INIT_SUBCLASS);
+        if !check_final_only
+            && !self.should_check_field_for_override_consistency(
+                field_name,
+                metadata,
+                is_explicit_override,
+            )
+        {
             return;
         }
 
@@ -4958,6 +4966,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         parent.name(self)
                     ),
                 );
+                continue;
+            }
+            if check_final_only {
                 continue;
             }
             if want_class_field.has_explicit_annotation() && class_field.has_explicit_annotation() {
@@ -5464,6 +5475,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .emit();
                 }
             }
+        }
+        if check_final_only {
+            return;
         }
         if is_explicit_override && !parent_attr_found && !parent_has_any {
             self.error(

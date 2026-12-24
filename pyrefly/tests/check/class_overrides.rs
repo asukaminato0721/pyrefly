@@ -679,6 +679,37 @@ class Child(Parent):
  "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5950
+testcase!(
+    test_override_final_constructor,
+    r#"
+from typing import final, override
+
+class Parent:
+    @final
+    def __init__(self, x: int) -> None: ...
+    @final
+    def __new__(cls, x: int) -> "Parent": ...
+    @final
+    def __init_subclass__(cls) -> None: ...
+
+class Child(Parent):
+    def __init__(self, x: int) -> None: ...  # E: `__init__` is declared as final in parent class `Parent`
+    def __new__(cls, x: int) -> "Child": ...  # E: `__new__` is declared as final in parent class `Parent`
+    def __init_subclass__(cls) -> None: ...  # E: `__init_subclass__` is declared as final in parent class `Parent`
+
+class ExplicitOverride(Parent):
+    @override
+    def __init__(self, x: int) -> None: ...  # E: `__init__` is declared as final in parent class `Parent`
+
+class NotFinal:
+    def __init__(self, x: int) -> None: ...
+
+class ChangesSignature(NotFinal):
+    def __init__(self, x: str, y: str) -> None: ...
+ "#,
+);
+
 testcase!(
     test_override_literal_attr,
     r#"
