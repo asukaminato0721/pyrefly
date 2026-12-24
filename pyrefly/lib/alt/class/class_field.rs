@@ -4637,10 +4637,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Object construction (`__new__`, `__init__`, `__init_subclass__`) and `__class__`
         // should not participate in override checks unless the user explicitly opts in with `@override`.
         if !is_explicit_override
-            && (field_name == &dunder::NEW
-                || field_name == &dunder::INIT
-                || field_name == &dunder::INIT_SUBCLASS
-                || field_name == &dunder::CLASS)
+            && (dunder::CONSTRUCTORS.contains(field_name) || field_name == &dunder::CLASS)
         {
             return false;
         }
@@ -4857,10 +4854,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         // Constructors can change the parent's signature, so without `@override` the only
         // check is that no parent declares them `@final`.
-        let check_final_only = !is_explicit_override
-            && (field_name == &dunder::NEW
-                || field_name == &dunder::INIT
-                || field_name == &dunder::INIT_SUBCLASS);
+        let check_final_only = !is_explicit_override && dunder::CONSTRUCTORS.contains(field_name);
         if !check_final_only
             && !self.should_check_field_for_override_consistency(
                 field_name,

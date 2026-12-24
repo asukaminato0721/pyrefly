@@ -176,6 +176,8 @@ pub const SETITEM: Name = Name::new_static("__setitem__");
 pub const SLOTS: Name = Name::new_static("__slots__");
 pub const STR: Name = Name::new_static("__str__");
 
+pub const CONSTRUCTORS: &[Name] = &[NEW, INIT, INIT_SUBCLASS];
+
 pub const RICH_CMPS: &[Name] = &[LT, LE, EQ, NE, GT, GE];
 /// Rich comparison methods supplied by the `functools.total_ordering` decorator
 pub const RICH_CMPS_TOTAL_ORDERING: &[Name] = &[LT, LE, GT, GE];
