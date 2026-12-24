@@ -2741,3 +2741,86 @@ def f(cond: bool, a: Foo[int], b: Foo[str], c: dict[str, int]):
     c.__new__(list)  # E: is not assignable to upper bound `dict[Unknown, Unknown]`
 "#,
 );
+
+// Catch-all constructor phases (`*args: Any | object, **kwargs: Any | object`) should not
+// evaluate user arguments without context when another phase checks the same arguments.
+testcase!(
+    test_catchall_constructor_phase_preserves_argument_context,
+    TestEnv::new()
+        .enable_implicit_any_lambda_error()
+        .enable_partially_unknown_type_error()
+        .enable_unknown_argument_type_error(),
+    r#"
+from collections.abc import Callable
+from typing import Any, Self, assert_type
+
+class CatchallNew:
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        return super().__new__(cls)
+    def __init__(self, cb: Callable[[int], str]) -> None:
+        pass
+
+class CatchallInit:
+    def __new__(cls, cb: Callable[[int], str]) -> Self:
+        return super().__new__(cls)
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        pass
+
+class CustomError(Exception):
+    def __init__(self, cb: Callable[[int], str]) -> None:
+        super().__init__()
+
+class CatchallMeta(type):
+    def __call__[T](cls: type[T], *args: object, **kwargs: object) -> T:
+        return super().__call__(*args, **kwargs)
+
+class WithMeta(metaclass=CatchallMeta):
+    def __init__(self, cb: Callable[[int], str]) -> None:
+        pass
+
+CatchallNew(lambda x: str(assert_type(x, int)))
+CatchallInit(lambda x: str(assert_type(x, int)))
+CustomError(lambda x: str(assert_type(x, int)))
+WithMeta(lambda x: str(assert_type(x, int)))
+
+# A catch-all `__new__` with a non-positional-only `cls` still rejects a colliding `cls=` keyword.
+class CollidingCls:
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        return super().__new__(cls)
+    def __init__(self, cls: int) -> None:
+        pass
+
+CollidingCls(cls=1)  # E: Multiple values for argument `cls`  # E: is not assignable to parameter `cls`
+
+# A catch-all `__new__` still validates its `cls` parameter annotation.
+class RestrictedCls[T]:
+    def __new__(cls: type["RestrictedCls[int]"], *args: object, **kwargs: object) -> "RestrictedCls[int]":
+        raise NotImplementedError
+    def __init__(self, x: T) -> None:
+        pass
+
+RestrictedCls[int](1)
+RestrictedCls[str]("a")  # E: is not assignable to parameter `cls`
+
+# A catch-all `__new__` or metaclass `__call__` returning a foreign type still checks arguments.
+class ForeignNew:
+    def __new__(cls, *args: Any, **kwargs: Any) -> int:
+        return 0
+    def __init__(self, x: str) -> None:
+        pass
+
+assert_type(ForeignNew(1 + "a"), int)  # E: `+` is not supported between `Literal[1]` and `Literal['a']`
+assert_type(ForeignNew(*1), int)  # E: Type `Literal[1]` is not iterable
+
+class ForeignMeta(type):
+    def __call__(cls, *args: Any, **kwargs: Any) -> int:
+        return 0
+
+class WithForeignMeta(metaclass=ForeignMeta):
+    def __init__(self, x: str) -> None:
+        pass
+
+assert_type(WithForeignMeta(1 + "a"), int)  # E: `+` is not supported between `Literal[1]` and `Literal['a']`
+assert_type(WithForeignMeta(*1), int)  # E: Type `Literal[1]` is not iterable
+"#,
+);

@@ -434,3 +434,41 @@ def non_literal_key(
     return {**({key: value} if condition else {"right": value})}  # E: Returned type `dict[str, str]` is not assignable to declared return type `Mapping[LiteralString, str]`
 "#,
 );
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/6086
+testcase!(
+    test_dict_constructor_lambda_context,
+    TestEnv::new()
+        .enable_implicit_any_lambda_error()
+        .enable_partially_unknown_type_error()
+        .enable_unknown_argument_type_error(),
+    r#"
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable, Collection, Mapping
+from typing import assert_type
+
+type Fn = Callable[[Collection[object]], object]
+type DictOfFn = dict[str, Fn]
+
+x: DictOfFn = dict({
+    "iter": lambda xs: tuple(iter(assert_type(xs, Collection[object]))),
+    "contains": lambda a: 2 in assert_type(a, Collection[object]),
+    "len": len,
+})
+m: Mapping[str, Fn] = dict({
+    "iter": lambda xs: tuple(iter(assert_type(xs, Collection[object]))),
+})
+with_kw: DictOfFn = dict(
+    {"iter": lambda xs: tuple(iter(assert_type(xs, Collection[object])))},
+    contains=lambda a: 2 in assert_type(a, Collection[object]),
+    len=len,
+)
+od: OrderedDict[str, Fn] = OrderedDict({
+    "iter": lambda xs: tuple(iter(assert_type(xs, Collection[object]))),
+})
+dd: defaultdict[str, Fn] = defaultdict(None, {
+    "iter": lambda xs: tuple(iter(assert_type(xs, Collection[object]))),
+})
+dict[str, Fn]({"bad": lambda xs: xs.missing()})  # E: has no attribute `missing`
+"#,
+);
