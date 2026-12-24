@@ -6893,3 +6893,41 @@ Completion Results:
         .trim()
     );
 }
+
+// The binder skips a suite that a static test rules out, so a class there has no attributes to
+// suggest. The completions are the names around it.
+#[test]
+fn completion_of_class_attribute_in_skipped_suite() {
+    let code = r#"
+spam = 1
+if False:
+    class Foo:
+        sp = 2
+#         ^
+class Outer:
+    spare = 3
+    if False:
+        class Inner:
+            sp = 4
+#             ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    assert_eq!(
+        report.trim(),
+        r#"
+# main.py
+5 |         sp = 2
+              ^
+Completion Results:
+- (Variable) spam: Literal[1]
+
+11 |             sp = 4
+                   ^
+Completion Results:
+- (Variable) spam: Literal[1]
+- (Variable) spare: Literal[3]
+"#
+        .trim()
+    );
+}
