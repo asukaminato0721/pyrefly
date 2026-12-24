@@ -506,24 +506,42 @@ impl Exports {
             }
         }
 
-        // A partial file's names also change when the module beneath it adds or removes a name,
-        // or when the file gains or loses its partial directive, without any change to the file's
-        // own definitions. Only compare if the old exports were forced, since otherwise no rdep
-        // read them.
-        if (self.upstream.is_some() || other.upstream.is_some())
+        // A partial file or a module with star imports (`from M import *`) can gain, lose, or
+        // redirect exported names without any change to its own definitions. Only compare if the
+        // old exports were forced, since otherwise no rdep read them.
+        if (self.upstream.is_some()
+            || other.upstream.is_some()
+            || !self.definitions.import_all.is_empty()
+            || !other.definitions.import_all.is_empty())
             && let Some(old_exports) = self.exports.get()
         {
             let new_exports = other.exports(lookup);
-            for name in old_exports
-                .keys()
-                .filter(|name| !new_exports.contains_key(*name))
-                .chain(
-                    new_exports
-                        .keys()
-                        .filter(|name| !old_exports.contains_key(*name)),
-                )
-            {
-                changed.0.names.entry(name.clone()).or_default();
+            for (name, old_loc) in old_exports.iter() {
+                match new_exports.get(name) {
+                    None => {
+                        changed.0.names.entry(name.clone()).or_default();
+                    }
+                    Some(new_loc)
+                        if matches!(
+                            (old_loc, new_loc),
+                            (
+                                ExportLocation::OtherModule(m1, a1),
+                                ExportLocation::OtherModule(m2, a2)
+                            ) if (m1, a1) != (m2, a2)
+                        ) =>
+                    {
+                        changed.0.names.entry(name.clone()).or_insert(NameDep {
+                            metadata: true,
+                            type_: false,
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+            for name in new_exports.keys() {
+                if !old_exports.contains_key(name) {
+                    changed.0.names.entry(name.clone()).or_default();
+                }
             }
         }
 

@@ -900,6 +900,12 @@ pub(crate) struct OldData {
     pub(crate) solutions: Option<Arc<Solutions>>,
 }
 
+impl OldData {
+    fn is_empty(&self) -> bool {
+        self.exports.is_none() && self.answers.is_none() && self.solutions.is_none()
+    }
+}
+
 /// `ModuleData` is a snapshot of `ArcId<ModuleDataMut>` in the main state.
 /// The snapshot is readonly most of the times. It will only be overwritten with updated information
 /// from `Transaction` when we decide to commit a `Transaction` into the main state.
@@ -2176,6 +2182,31 @@ impl<'a> Transaction<'a> {
         marked
     }
 
+    /// Clean `module_data` if it has not yet been checked in the current epoch.
+    /// Returns `true` if this thread performed the clean.
+    fn ensure_cleaned(&self, module_data: &ArcId<ModuleDataMut>, step: Step) -> bool {
+        let waiting = || {
+            self.module_timings
+                .as_ref()
+                .map(|t| t.wait(&module_data.handle, step))
+        };
+        // We check the epoch optimistically before calling try_start_clean
+        // to avoid taking the computing mutex. Once checked, the module stays
+        // checked for the duration of the epoch.
+        if !module_data.state.is_checked(self.data.now)
+            && let Some(guard) = module_data.state.try_start_clean(self.data.now, waiting)
+        {
+            let clean_start = Timer::start();
+            self.clean(module_data, guard);
+            self.timing
+                .clean_ns
+                .fetch_add(clean_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            self.timing.clean_count.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     /// Compute a module up to the given step, performing single-level fine-grained
     /// invalidation of direct dependents when exports change.
     ///
@@ -2191,24 +2222,7 @@ impl<'a> Transaction<'a> {
                 .as_ref()
                 .map(|t| t.wait(&module_data.handle, step))
         };
-        let mut computed = false;
-
-        // Clean the module if it hasn't been cleaned in this epoch.
-        // If try_start_clean returns None, the module is already checked.
-        // Once checked, it stays checked for the duration of the epoch.
-        // We check the epoch optimistically before calling try_start_clean
-        // to avoid taking the computing mutex.
-        if !module_data.state.is_checked(self.data.now)
-            && let Some(guard) = module_data.state.try_start_clean(self.data.now, waiting)
-        {
-            let clean_start = Timer::start();
-            self.clean(module_data, guard);
-            self.timing
-                .clean_ns
-                .fetch_add(clean_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            self.timing.clean_count.fetch_add(1, Ordering::Relaxed);
-            computed = true;
-        }
+        let mut computed = self.ensure_cleaned(module_data, step);
 
         loop {
             // Check if next step needs computing. We check this optimistically
@@ -2921,7 +2935,19 @@ impl<'a> Transaction<'a> {
     fn work(&self) -> Result<(), Cancelled> {
         // ensure we have answers for everything, keep going until we don't discover any new modules
         self.data.todo.work(|_, x| {
-            self.demand(&x, Step::last());
+            let _excluded = self.module_timings.as_ref().map(|t| t.exclude());
+            self.ensure_cleaned(&x, Step::last());
+            drop(_excluded);
+            // A `Require::Exports` module that was only speculatively marked dirty (for example by
+            // `invalidate_find`) and did not rebuild does not need to advance to `Step::Solutions`.
+            // Rebuilt modules (in this epoch or an earlier cancelled epoch with pending `old` data)
+            // still run to `Step::Solutions` so their export diffs propagate to rdeps.
+            if x.state.require().compute_errors()
+                || x.state.is_computed(self.data.now)
+                || !x.old.lock().is_empty()
+            {
+                self.demand(&x, Step::last());
+            }
         })
     }
 

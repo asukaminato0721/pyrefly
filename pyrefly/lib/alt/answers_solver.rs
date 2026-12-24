@@ -4151,13 +4151,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub(crate) fn get_from_export(&self, module: LookupModule, k: &KeyExport) -> &'answer Type {
-        self.get_from_module(module, k).unwrap_or_else(|| {
-            panic!(
-                "We should have checked Exports before calling this, {} {k:?}",
-                module.name()
-            )
-        })
+    /// Look up an exported name's type from `module`.
+    /// May return `None` during an incremental rebuild if `module` was rebuilt without `k`
+    /// before this module is invalidated in the next epoch; in one-shot mode, `LookupAnswer::get`
+    /// panics on missing keys.
+    pub(crate) fn get_from_export(
+        &self,
+        module: LookupModule,
+        k: &KeyExport,
+    ) -> Option<&'answer Type> {
+        self.get_from_module(module, k)
     }
 
     pub(crate) fn try_get_from_export(
@@ -4168,6 +4171,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.exports
             .export_exists(module, &attr)
             .then(|| self.get_from_export(LookupModule::Import(module), &KeyExport(attr)))
+            .flatten()
     }
 
     /// Might return None if the class is no longer present on the underlying module.

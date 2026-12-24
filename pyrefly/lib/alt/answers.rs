@@ -1508,6 +1508,17 @@ impl Solutions {
                     }
                 }
             }
+
+            // Check for keys that existed and were forced in old answers but were removed from
+            // new solutions — existence change.
+            for idx in old_bindings.keys::<K>() {
+                let k = old_bindings.idx_to_key(idx);
+                if !new_solutions.contains_key(k)
+                    && let Some(old_val) = old_answers.get_idx::<K>(idx)
+                {
+                    k.add_changed_answer(Some(old_val), None, ctx, changed);
+                }
+            }
         }
 
         let mut ctx = TypeEqCtx::default();

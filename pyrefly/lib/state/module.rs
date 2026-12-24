@@ -132,6 +132,10 @@ impl ModuleStateMut {
         self.steps.is_checked(now)
     }
 
+    pub(crate) fn is_computed(&self, now: Epoch) -> bool {
+        self.computed_dirty.load().0 == now
+    }
+
     pub(crate) fn next_step(&self) -> Option<Step> {
         self.steps.next_step()
     }
