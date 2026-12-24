@@ -3574,3 +3574,261 @@ fn test_notebook_exit_in_cell_leaves_later_cells_checked() {
         ]
     );
 }
+
+/// Regression test for https://github.com/pyrefly-org/pyrefly/issues/6085:
+/// Removing a module re-exported via `import *` triggers `invalidate_find` alongside
+/// `invalidate_disk`. A lazily loaded `Require::Exports` intermediary (`api`) must not
+/// panic when solving stale bindings against the rebuilt `pkg` module.
+#[test]
+fn test_remove_star_reexported_module_on_disk() {
+    for _ in 0..20 {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(
+            root.join("pkg").join("__init__.py"),
+            "from .core import *\nfrom .helpers import *\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg").join("core.py"),
+            "def run(x: int) -> int:\n    return x\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg").join("helpers.py"),
+            "def helper(x: int) -> int:\n    return x\n",
+        )
+        .unwrap();
+        fs::write(root.join("api.py"), "from pkg import *\n").unwrap();
+        fs::write(
+            root.join("main.py"),
+            "from api import run\n\nx: str = run(1)\n",
+        )
+        .unwrap();
+
+        let mut config = ConfigFile::default();
+        config.search_path_from_args = vec![root.to_path_buf()];
+        config.python_environment.set_empty_to_default();
+        config.configure();
+        let config = ArcId::new(config);
+        let sys_info = config.get_sys_info();
+        let state = State::new(ConfigFinder::new_constant(config), TEST_THREAD_COUNT);
+        let main = Handle::new(
+            ModuleName::from_str("main"),
+            ModulePath::filesystem(root.join("main.py")),
+            sys_info,
+        );
+        let mut t = state.new_committable_transaction(Require::Exports, None);
+        t.as_mut().run(&[main.dupe()], Require::Everything, None);
+        state.commit_transaction(t, None);
+
+        assert_eq!(
+            state
+                .transaction()
+                .get_errors([&main])
+                .collect_errors()
+                .ordinary
+                .len(),
+            1
+        );
+
+        let init_path = root.join("pkg").join("__init__.py");
+        let helpers_path = root.join("pkg").join("helpers.py");
+        fs::remove_file(&helpers_path).unwrap();
+        fs::write(&init_path, "from .core import *\n").unwrap();
+
+        let mut t = state.new_committable_transaction(Require::Exports, None);
+        t.as_mut().invalidate_events(&CategorizedEvents {
+            modified: vec![init_path],
+            removed: vec![helpers_path],
+            ..Default::default()
+        });
+        t.as_mut().run(&[main.dupe()], Require::Everything, None);
+        state.commit_transaction(t, None);
+
+        assert_eq!(
+            state
+                .transaction()
+                .get_errors([&main])
+                .collect_errors()
+                .ordinary
+                .len(),
+            1
+        );
+    }
+}
+
+/// Simultaneously removing a star-reexported symbol from a dependency and editing a consumer to
+/// import that symbol through a lazily loaded `Require::Exports` intermediary must not panic and
+/// must converge to the missing-import error in the next epoch.
+#[test]
+fn test_simultaneous_star_reexport_removal_and_new_import() {
+    for initial_main in ["from api import run\n", "from api import missing\n"] {
+        for _ in 0..5 {
+            let mut env = TestEnv::new();
+            env.add("pkg", "from core import *\nfrom helpers import *\n");
+            env.add("core", "def run(x: int) -> int:\n    return x\n");
+            env.add("helpers", "def helper(x: int) -> int:\n    return x\n");
+            env.add("api", "from pkg import *\n");
+            env.add("main", initial_main);
+
+            let sys_info = env.sys_info();
+            let main = Handle::new(
+                ModuleName::from_str("main"),
+                ModulePath::memory(PathBuf::from("main.py")),
+                sys_info,
+            );
+            let state = State::new(env.config_finder(), "1".parse().unwrap());
+            let mut t = state.new_committable_transaction(Require::Exports, None);
+            t.as_mut().set_memory(env.get_memory());
+            t.as_mut().run(&[main.dupe()], Require::Everything, None);
+            state.commit_transaction(t, None);
+
+            let mut t = state.new_committable_transaction(Require::Exports, None);
+            t.as_mut().set_memory(vec![
+                (
+                    PathBuf::from("main.py"),
+                    Some(Arc::new(FileContents::from_source(
+                        "from api import helper\n".to_owned(),
+                    ))),
+                ),
+                (
+                    PathBuf::from("pkg.py"),
+                    Some(Arc::new(FileContents::from_source(
+                        "from core import *\n".to_owned(),
+                    ))),
+                ),
+            ]);
+            t.as_mut().run(&[main.dupe()], Require::Everything, None);
+            state.commit_transaction(t, None);
+
+            let errors = state.transaction().get_errors([&main]).collect_errors();
+            assert_eq!(
+                errors.ordinary.len(),
+                1,
+                "initial_main={initial_main:?}, errors={:?}",
+                errors.ordinary
+            );
+            assert_eq!(
+                errors.ordinary[0].error_kind(),
+                ErrorKind::MissingModuleAttribute
+            );
+        }
+    }
+}
+
+/// Adding or removing a name re-exported via `from c import *` in a lazily loaded
+/// `Require::Exports` module must invalidate direct importers (`from b import foo`), even when no
+/// module imports `from b import *` and `b` was only previously computed to `Step::Exports`.
+#[test]
+fn test_star_reexport_change_invalidates_direct_importer() {
+    let mut env = TestEnv::new();
+    env.add("c", "");
+    env.add("b", "from c import *\n");
+    env.add("a", "from b import foo\nx: int = foo()\n");
+
+    let sys_info = env.sys_info();
+    let a = Handle::new(
+        ModuleName::from_str("a"),
+        ModulePath::memory(PathBuf::from("a.py")),
+        sys_info,
+    );
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut t = state.new_committable_transaction(Require::Exports, None);
+    t.as_mut().set_memory(env.get_memory());
+    t.as_mut().run(&[a.dupe()], Require::Everything, None);
+    state.commit_transaction(t, None);
+    let errors = state.transaction().get_errors([&a]).collect_errors();
+    assert_eq!(errors.ordinary.len(), 1);
+    assert_eq!(
+        errors.ordinary[0].error_kind(),
+        ErrorKind::MissingModuleAttribute
+    );
+
+    // Adding `foo` to `c` when `b` only reached `Step::Exports` must invalidate `a`.
+    let mut t = state.new_committable_transaction(Require::Exports, None);
+    t.as_mut().set_memory(vec![(
+        PathBuf::from("c.py"),
+        Some(Arc::new(FileContents::from_source(
+            "def foo() -> int:\n    return 1\n".to_owned(),
+        ))),
+    )]);
+    t.as_mut().run(&[a.dupe()], Require::Everything, None);
+    state.commit_transaction(t, None);
+    assert!(
+        state
+            .transaction()
+            .get_errors([&a])
+            .collect_errors()
+            .ordinary
+            .is_empty()
+    );
+
+    // Removing `foo` from `c` must invalidate `a`.
+    let mut t = state.new_committable_transaction(Require::Exports, None);
+    t.as_mut().set_memory(vec![(
+        PathBuf::from("c.py"),
+        Some(Arc::new(FileContents::from_source(String::new()))),
+    )]);
+    t.as_mut().run(&[a.dupe()], Require::Everything, None);
+    state.commit_transaction(t, None);
+    let errors = state.transaction().get_errors([&a]).collect_errors();
+    assert_eq!(errors.ordinary.len(), 1);
+    assert_eq!(
+        errors.ordinary[0].error_kind(),
+        ErrorKind::MissingModuleAttribute
+    );
+}
+
+/// Speculatively marking every module with `dirty.find` (for example via `invalidate_events` when
+/// an unrelated file is removed) must not advance an untouched `Require::Exports` dependency from
+/// `Step::Answers` to `Step::Solutions`.
+#[test]
+fn test_invalidate_find_keeps_clean_exports_module_lazy() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    fs::write(root.join("dep.py"), "x: int = 1\n").unwrap();
+    fs::write(root.join("unrelated.py"), "y: int = 2\n").unwrap();
+    fs::write(root.join("main.py"), "from dep import x\n").unwrap();
+
+    let mut config = ConfigFile::default();
+    config.search_path_from_args = vec![root.to_path_buf()];
+    config.python_environment.set_empty_to_default();
+    config.configure();
+    let config = ArcId::new(config);
+    let sys_info = config.get_sys_info();
+    let state = State::new(ConfigFinder::new_constant(config), TEST_THREAD_COUNT);
+    let main = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::filesystem(root.join("main.py")),
+        sys_info.dupe(),
+    );
+    let dep = Handle::new(
+        ModuleName::from_str("dep"),
+        ModulePath::filesystem(root.join("dep.py")),
+        sys_info,
+    );
+
+    let mut t = state.new_committable_transaction(Require::Exports, None);
+    t.as_mut().run(&[main.dupe()], Require::Everything, None);
+    state.commit_transaction(t, None);
+    assert!(
+        state.transaction().get_answers(&dep).is_some(),
+        "lazy Require::Exports dependency should stop at Step::Answers"
+    );
+
+    let unrelated = root.join("unrelated.py");
+    fs::remove_file(&unrelated).unwrap();
+    let mut t = state.new_committable_transaction(Require::Exports, None);
+    t.as_mut().invalidate_events(&CategorizedEvents {
+        removed: vec![unrelated],
+        ..Default::default()
+    });
+    t.as_mut().run(&[main.dupe()], Require::Everything, None);
+    state.commit_transaction(t, None);
+    assert!(
+        state.transaction().get_answers(&dep).is_some(),
+        "untouched Require::Exports dependency should remain at Step::Answers after invalidate_find"
+    );
+}
