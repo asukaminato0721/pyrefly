@@ -8242,6 +8242,30 @@ fn pytest_fixture_annotation_import_binding_order() {
     assert_eq!(actual, expected);
 }
 
+// The binder skips a suite that a static test rules out, so a fixture there has no inferred type.
+#[test]
+fn pytest_fixture_in_skipped_suite_has_no_annotation_action() {
+    let code = "import pytest\n\nif False:\n    class Foo:\n        @pytest.fixture\n        def item(self):\n            return 1\n";
+    let (handles, state) = mk_multi_file_state(
+        &[
+            ("main", code),
+            ("pytest", "def fixture(f):\n    return f\n"),
+        ],
+        Require::Everything,
+        false,
+    );
+    let cursor = TextSize::try_from(code.find("def item").unwrap()).unwrap();
+    let actions = state
+        .transaction()
+        .pytest_fixture_type_annotation_code_actions(
+            handles.get("main").unwrap(),
+            TextRange::empty(cursor),
+            ImportFormat::Absolute,
+        )
+        .unwrap_or_default();
+    assert!(actions.is_empty());
+}
+
 #[test]
 fn pytest_fixture_type_annotation_code_actions() {
     let conftest = r#"

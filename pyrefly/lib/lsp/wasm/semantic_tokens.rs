@@ -13,7 +13,6 @@ use lsp_types::SemanticTokenModifiers;
 use lsp_types::SemanticTokenTypes;
 use pyrefly_build::handle::Handle;
 use pyrefly_python::module_name::ModuleName;
-use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_types::types::Type;
 use ruff_python_ast::AnyNodeRef;
@@ -33,7 +32,6 @@ use starlark_map::Hashed;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::binding::binding::Binding;
 use crate::binding::binding::Key;
-use crate::binding::binding::KeyClass;
 use crate::state::ide::find_definition_key_from;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::ImportBehavior;
@@ -404,10 +402,9 @@ impl Transaction<'_> {
                         })
                 },
                 &|class_def, name| {
-                    let key = KeyClass(ShortIdentifier::new(&class_def.name));
                     solver
                         .bindings()
-                        .key_to_idx_hashed_opt(Hashed::new(&key))
+                        .class_of_statement(class_def)
                         .and_then(|idx| solver.get_idx(idx).0)
                         .and_then(|cls| solver.get_class_member(&cls, name))
                         .is_some_and(|member| is_readonly_property(&member))

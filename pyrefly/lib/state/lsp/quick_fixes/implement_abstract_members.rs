@@ -14,7 +14,6 @@ use pyrefly_build::handle::Handle;
 use pyrefly_python::docstring::dedent_block_preserving_layout;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
-use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::PythonVersion;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::DefaultValue;
@@ -37,9 +36,7 @@ use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
-use starlark_map::Hashed;
 
-use crate::binding::binding::KeyClass;
 use crate::state::annotation_renderer::AnnotationRenderer;
 use crate::state::lsp::ImportFormat;
 use crate::state::lsp::LocalRefactorCodeAction;
@@ -93,8 +90,7 @@ pub(crate) fn implement_abstract_members_code_actions(
             handle,
             "implement_abstract_members",
             |solver| -> Option<Vec<AbstractMemberInfo>> {
-                let key = KeyClass(ShortIdentifier::new(&class_def.name));
-                let class_idx = solver.bindings().key_to_idx_hashed_opt(Hashed::new(&key))?;
+                let class_idx = solver.bindings().class_of_statement(class_def)?;
                 let class = solver.get_idx(class_idx).0?;
                 // A protocol's members are its interface, so they stay unimplemented.
                 if solver.get_metadata_for_class(&class).is_protocol() {

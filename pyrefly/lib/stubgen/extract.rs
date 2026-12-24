@@ -507,19 +507,13 @@ fn extract_return_type(
         return Some(expr_source_text(ctx.module_info, expr.range()));
     }
 
-    if decorated.is_some() {
-        let short_id = ShortIdentifier::new(&func_def.name);
-        let ret_key = Key::ReturnType(short_id);
-        if let Some(idx) = ctx
-            .bindings()
-            .key_to_idx_hashed_opt(starlark_map::Hashed::new(&ret_key))
-            && let Some(ty) = ctx.answers.get_type_at(idx)
-        {
-            return format_type(&ty, ctx);
-        }
-    }
-
-    None
+    // Every function that the binder bound has a return type.
+    decorated?;
+    let return_type = Key::ReturnType(ShortIdentifier::new(&func_def.name));
+    let ty = ctx
+        .answers
+        .get_type_at(ctx.bindings().key_to_idx(&return_type))?;
+    format_type(&ty, ctx)
 }
 
 /// Names already represented as variables in the extracted class body.
@@ -857,10 +851,9 @@ fn extract_ann_assign(
 
     let annotation = expr_source_text(ctx.module_info, ann_assign.annotation.range());
 
-    let def_key = Key::Definition(ShortIdentifier::expr_name(name_expr));
     let is_type_alias = ctx
         .bindings()
-        .key_to_idx_hashed_opt(Hashed::new(&def_key))
+        .name_idx(ShortIdentifier::expr_name(name_expr))
         .is_some_and(|idx| matches!(ctx.bindings().get(idx), Binding::TypeAlias(_)));
     let value = ann_assign.value.as_deref().and_then(|value| {
         if is_type_alias {
@@ -955,10 +948,9 @@ fn extract_assign_name(
     }
 
     let value = assigned_value.and_then(|value| simple_value_text(value, ctx.module_info));
-    let def_key = Key::Definition(ShortIdentifier::expr_name(name_expr));
     let mut annotation = ctx
         .bindings()
-        .key_to_idx_hashed_opt(Hashed::new(&def_key))
+        .name_idx(ShortIdentifier::expr_name(name_expr))
         .and_then(|idx| ctx.answers.get_type_at(idx))
         .and_then(|ty| format_type(&ty, ctx));
 

@@ -146,6 +146,12 @@ impl ScopeRows {
             self.reserved_class.is_none(),
             "class statements do not nest before their bodies"
         );
+        debug_assert!(
+            self.classes
+                .last()
+                .is_none_or(|(row, _)| self.rows[*row as usize].range.start() < range.start()),
+            "classes are recorded in source order"
+        );
         let row = self.rows.len() as u32;
         self.rows
             .push(ScopeRow::new(range, ScopeTableKind::Class, None));
@@ -323,6 +329,16 @@ impl ScopeTable {
     /// The innermost class whose statement contains `range`.
     pub(crate) fn enclosing_class_statement(&self, range: TextRange) -> Option<Idx<KeyClass>> {
         enclosing_class_statement(&self.rows, &self.classes, range)
+    }
+
+    /// The class whose statement is at `range`, if the binder bound one there.
+    pub(crate) fn class_at(&self, range: TextRange) -> Option<Idx<KeyClass>> {
+        self.classes
+            .binary_search_by_key(&range.start(), |(row, _)| {
+                self.rows[*row as usize].range.start()
+            })
+            .ok()
+            .map(|i| self.classes[i].1)
     }
 
     /// The class and function bodies that contain `range`, innermost first.

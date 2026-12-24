@@ -1107,6 +1107,12 @@ impl Bindings {
         self.scope_table.enclosing_class_statement(range)
     }
 
+    /// The class that `class_def` defines, or `None` if the binder skipped the statement, as in the
+    /// suite of `if False:`.
+    pub(crate) fn class_of_statement(&self, class_def: &StmtClassDef) -> Option<Idx<KeyClass>> {
+        self.scope_table.class_at(class_def.range)
+    }
+
     /// Every scope of the module, for tests.
     #[cfg(test)]
     pub(crate) fn scope_table(&self) -> &ScopeTable {

@@ -26,7 +26,6 @@ use pyrefly_python::docstring::Docstring;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_path::ModulePathDetails;
-use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::globals::ImplicitGlobal;
@@ -63,12 +62,10 @@ use scip::types::SymbolRole;
 use scip::types::TextEncoding;
 use scip::types::ToolInfo;
 use scip::types::descriptor::Suffix;
-use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use tracing::error;
 
-use crate::binding::binding::KeyClass;
 use crate::binding::use_def::UseDefWalk;
 use crate::lsp::wasm::hover::HoverOptions;
 use crate::lsp::wasm::hover::HoverResult;
@@ -565,10 +562,9 @@ impl Indexer<'_> {
                 classes
                     .iter()
                     .filter(|class| {
-                        let key = KeyClass(ShortIdentifier::new(&class.name));
                         solver
                             .bindings()
-                            .key_to_idx_hashed_opt(Hashed::new(&key))
+                            .class_of_statement(class)
                             .and_then(|idx| solver.get_idx(idx).0.dupe())
                             .is_some_and(|class| {
                                 solver

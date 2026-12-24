@@ -28,7 +28,6 @@ use pyrefly_python::ignore::Tool;
 use pyrefly_python::ignore::TypeIgnoreUnknownTagBehavior;
 use pyrefly_python::module::Module;
 use pyrefly_python::module::TextRangeWithModule;
-use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::symbol_kind::SymbolKind;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Param;
@@ -63,7 +62,6 @@ use ruff_text_size::TextSize;
 use vec1::Vec1;
 
 use crate::alt::answers_solver::AnswersSolver;
-use crate::binding::binding::Key;
 use crate::binding::bindings::BindingsBuilder;
 use crate::error::error::Error;
 use crate::export::doc_ranges::function_doc_ranges;
@@ -658,15 +656,13 @@ fn get_owner_class_of_pep695_type_parameter_at(
                     .as_ref()
                     .is_some_and(|type_params| type_params.range().contains(position)) =>
             {
-                Some(class_def.name.clone())
+                Some(class_def)
             }
             _ => None,
-        });
-    let key = Key::Definition(ShortIdentifier::new(&owner?));
-    match transaction.get_type(handle, &key)? {
-        Type::ClassDef(class) => Some(class),
-        _ => None,
-    }
+        })?;
+    let answers = transaction.get_answers(handle)?;
+    let class_idx = answers.bindings().class_of_statement(owner)?;
+    answers.get_idx(class_idx)?.0.dupe()
 }
 
 fn display_variance_for_hover(variance: Variance) -> &'static str {

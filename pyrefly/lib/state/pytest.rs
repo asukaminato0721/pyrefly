@@ -7,7 +7,6 @@
 
 use pyrefly_graph::index::Idx;
 use pyrefly_python::docstring::Docstring;
-use pyrefly_python::short_identifier::ShortIdentifier;
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::Expr;
 use ruff_python_ast::Identifier;
@@ -19,7 +18,6 @@ use ruff_python_ast::StmtFunctionDef;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
-use starlark_map::Hashed;
 
 use crate::binding::binding::KeyClass;
 use crate::binding::bindings::Bindings;
@@ -50,15 +48,6 @@ fn is_pytest_test_function(function_def: &StmtFunctionDef, class_context: Option
 
 fn is_pytest_test_class(class_def: &StmtClassDef) -> bool {
     class_def.name.id.as_str().starts_with("Test")
-}
-
-fn class_key_for_definition(
-    bindings: &Bindings,
-    class_def: &StmtClassDef,
-) -> Option<Idx<KeyClass>> {
-    bindings.key_to_idx_hashed_opt(Hashed::new(&KeyClass(ShortIdentifier::new(
-        &class_def.name,
-    ))))
 }
 
 fn is_pytest_fixture_function(
@@ -108,7 +97,7 @@ fn for_each_pytest_function(
                 f(function_def, class_key);
             }
             Stmt::ClassDef(class_def) => {
-                let nested_class_key = class_key_for_definition(bindings, class_def);
+                let nested_class_key = bindings.class_of_statement(class_def);
                 let class_is_test = is_pytest_test_class(class_def);
                 for_each_pytest_function(
                     &class_def.body,
@@ -176,7 +165,7 @@ fn collect_pytest_fixture_definitions_for_name(
                 });
             }
             Stmt::ClassDef(class_def) => {
-                let nested_class_key = class_key_for_definition(bindings, class_def);
+                let nested_class_key = bindings.class_of_statement(class_def);
                 collect_pytest_fixture_definitions_for_name(
                     &class_def.body,
                     bindings,
@@ -216,7 +205,7 @@ fn find_pytest_fixture_definition_class_key(
                     pytest_info,
                     definition_range,
                     expected_name,
-                    class_key_for_definition(bindings, class_def),
+                    bindings.class_of_statement(class_def),
                 ) {
                     return Some(class_key);
                 }
@@ -244,7 +233,7 @@ pub(crate) fn find_pytest_fixture_definitions_for_parameter(
         AnyNodeRef::StmtClassDef(stmt) => Some(stmt),
         _ => None,
     });
-    let class_key = class_def.and_then(|def| class_key_for_definition(bindings, def));
+    let class_key = class_def.and_then(|def| bindings.class_of_statement(def));
     let Some(fixture_class_key) =
         pytest_info.visible_fixture_class_key(identifier.id(), class_key.as_ref())
     else {
@@ -281,7 +270,7 @@ pub(crate) fn is_pytest_fixture_parameter_context(
         _ => None,
     });
     let class_is_test = class_def.map(|def| is_pytest_test_class(def));
-    let class_key = class_def.and_then(|def| class_key_for_definition(bindings, def));
+    let class_key = class_def.and_then(|def| bindings.class_of_statement(def));
 
     bindings
         .pytest_info()

@@ -1673,14 +1673,10 @@ impl Transaction<'_> {
                             _ => {}
                         }
                     }
-                    // The binder may have skipped the class, as in the suite of `if False:`. Then
-                    // the innermost class that it bound here is a class around it, if any.
                     if let Some(class_def) = enclosing_class
                         && (enclosing_function.is_none() || is_method_def)
                         && let Some(answers) = self.get_answers(handle)
-                        && let Some(class_idx) =
-                            answers.bindings().enclosing_class(identifier.range)
-                        && answers.bindings().idx_to_key(class_idx).range() == class_def.name.range
+                        && let Some(class_idx) = answers.bindings().class_of_statement(class_def)
                         && let Some(class) = answers.get_idx(class_idx).and_then(|x| x.0.dupe())
                     {
                         self.add_attribute_completions_for_type(

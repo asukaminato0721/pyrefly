@@ -1176,16 +1176,6 @@ impl<'a> Transaction<'a> {
         )
     }
 
-    fn get_type_for_surface(&self, handle: &Handle, key: &Key) -> Option<Type> {
-        let answers = self.get_answers(handle)?;
-        let idx = answers.bindings().key_to_idx(key);
-        answers.get_type_at(idx)
-    }
-
-    pub(crate) fn get_type(&self, handle: &Handle, key: &Key) -> Option<Type> {
-        self.get_type_for_surface(handle, key)
-    }
-
     /// The type that the solver recorded for the expression at `range`. An IDE feature that has a
     /// `Transaction` reads expression types through this method rather than from `Answers`.
     pub(crate) fn get_type_trace(&self, handle: &Handle, range: TextRange) -> Option<Type> {

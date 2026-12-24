@@ -5199,6 +5199,29 @@ class Container[T]:
     );
 }
 
+// The binder skips a suite that a static test rules out, so a class there has no variance to show,
+// and that of the class around it is not its own.
+#[test]
+fn hover_on_type_parameter_of_class_in_skipped_suite() {
+    let code = r#"
+class Foo[T]:
+    if False:
+        class Bar[T]: ...
+#                 ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert_eq!(
+        report.trim(),
+        r#"
+# main.py
+4 |         class Bar[T]: ...
+                      ^
+None
+"#
+        .trim()
+    );
+}
+
 #[test]
 fn hover_on_unused_class_type_parameter_shows_covariance() {
     let code = r#"
