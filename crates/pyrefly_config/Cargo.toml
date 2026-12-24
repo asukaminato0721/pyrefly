@@ -30,7 +30,7 @@ serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw
 serde_jsonrc = "0.1"
 serde_with = { version = "3.25.0", features = ["hex", "json", "macros"], default-features = false }
 starlark_map = "0.14.2"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 toml = { version = "1.2.1", features = ["preserve_order"] }
 toml_edit = { version = "0.25.22", features = ["serde"] }
 tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
