@@ -432,17 +432,29 @@ impl Params {
                 keyword: ArgCount::any_allowed(),
                 overall: ArgCount::any_allowed(),
             },
-            Self::ParamSpec(prefix, _) => ArgCounts {
-                positional: ArgCount {
-                    min: prefix.len(),
-                    max: None,
-                },
-                keyword: ArgCount::any_allowed(),
-                overall: ArgCount {
-                    min: prefix.len(),
-                    max: None,
-                },
-            },
+            Self::ParamSpec(prefix, _) => {
+                let required = prefix
+                    .iter()
+                    .filter(|param| {
+                        matches!(
+                            param,
+                            PrefixParam::PosOnly(_, _, Required::Required)
+                                | PrefixParam::Pos(_, _, Required::Required)
+                        )
+                    })
+                    .count();
+                ArgCounts {
+                    positional: ArgCount {
+                        min: required,
+                        max: None,
+                    },
+                    keyword: ArgCount::any_allowed(),
+                    overall: ArgCount {
+                        min: required,
+                        max: None,
+                    },
+                }
+            }
         }
     }
 }

@@ -1171,3 +1171,30 @@ def f(cb: Callable[Concatenate[int, P], None], *args: P.args, **kwargs: P.kwargs
     cb("wrong")  # E: Expected *-unpacked P.args and **-unpacked P.kwargs # E: Argument `Literal['wrong']` is not assignable to parameter with type `int`
 "#,
 );
+
+// See https://github.com/pyrefly-org/pyrefly/issues/5769
+testcase!(
+    test_overload_default_before_paramspec_args,
+    r#"
+from typing import Callable, Literal, ParamSpec, assert_type, overload
+
+P = ParamSpec("P")
+
+@overload
+def f(g: Callable[P, None], flag: Literal[False] = False, *args: P.args, **kwargs: P.kwargs) -> int: ...
+@overload
+def f(g: Callable[P, None], flag: Literal[True], *args: P.args, **kwargs: P.kwargs) -> str: ...
+def f(g: Callable[P, None], flag: bool = False, *args: P.args, **kwargs: P.kwargs) -> int | str: ...
+
+def no_args() -> None: ...
+def keyword_only(*, key: str) -> None: ...
+def positional(x: int) -> None: ...
+
+assert_type(f(no_args), int)
+assert_type(f(no_args, True), str)
+assert_type(f(keyword_only, key=""), int)
+assert_type(f(positional, False, 1), int)
+f()  # E: No matching overload
+f(positional)  # E: Missing argument `x`
+    "#,
+);
