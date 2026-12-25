@@ -7,6 +7,7 @@
 
 use std::iter;
 
+use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::is_python_identifier;
@@ -446,12 +447,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         keywords: &[CallKeyword],
         errors: &ErrorCollector,
-    ) -> Option<SmallMap<Name, Type>> {
+    ) -> Option<SmallMap<Name, (TextRange, Type)>> {
         // Positional annotations require Django's generated expression aliases.
         let attributes: SmallMap<_, _> = keywords
             .iter()
             .filter_map(|keyword| {
-                Some((keyword.arg?.id.clone(), keyword.value.infer(self, errors)))
+                let arg = keyword.arg?;
+                Some((
+                    arg.id.clone(),
+                    (arg.range, keyword.value.infer(self, errors)),
+                ))
             })
             .collect();
         if attributes.is_empty() {
@@ -464,36 +469,59 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn apply_django_annotate_call(
         &self,
         result: Type,
-        attributes: Option<SmallMap<Name, Type>>,
+        attributes: Option<SmallMap<Name, (TextRange, Type)>>,
+        errors: &ErrorCollector,
     ) -> Type {
         let Some(attributes) = attributes else {
             return result;
         };
-        let queryset = match result {
-            Type::ClassType(queryset) => queryset,
+        let (queryset, is_self) = match result {
+            Type::ClassType(queryset) => (queryset, false),
+            Type::SelfType(queryset) => (queryset, true),
             result => return result,
         };
+        let wrap = |queryset| {
+            if is_self {
+                self.heap.mk_self_type(queryset)
+            } else {
+                self.heap.mk_class_type(queryset)
+            }
+        };
         let Some(mut base) = self.django_queryset_base(&queryset) else {
-            return self.heap.mk_class_type(queryset);
+            return wrap(queryset);
         };
         if base.targs().len() != 2 {
-            return self.heap.mk_class_type(queryset);
+            return wrap(queryset);
         }
         let Type::ClassType(row) = &base.targs().as_slice()[1] else {
-            return self.heap.mk_class_type(queryset);
+            return wrap(queryset);
         };
-        if !self
-            .get_metadata_for_class(row.class_object())
-            .is_django_model()
-        {
-            return self.heap.mk_class_type(queryset);
+        let model = row.class_object();
+        if !self.get_metadata_for_class(model).is_django_model() {
+            return wrap(queryset);
         }
         // The added fields live on the row's class type, so they survive every operation that
         // passes the row along as a type, including solving the type variables of generic
         // `QuerySet` methods. A later `annotate` overrides a field of the same name.
         let mut fields = row.instance_fields().cloned().unwrap_or_default();
+        let mut added = false;
         // Later annotations can reference the fields introduced by earlier keywords.
-        for (name, expression) in attributes {
+        for (name, (range, expression)) in attributes {
+            if self.django_model_has_field(model, &name) {
+                self.error(
+                    errors,
+                    range,
+                    ErrorKind::BadKeywordArgumentDjangoAnnotate,
+                    format!(
+                        "Annotation `{name}` conflicts with a field on model `{}`",
+                        model.name(self),
+                    ),
+                );
+                continue;
+            }
+            if is_self {
+                continue;
+            }
             let context = self
                 .heap
                 .mk_class_type(row.clone().with_instance_fields(fields.clone()));
@@ -510,10 +538,72 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some((_, existing)) => *existing = field,
                 None => fields.fields.push((name, field)),
             }
+            added = true;
+        }
+        if !added {
+            return wrap(queryset);
         }
         let row = row.clone().with_instance_fields(fields);
         base.targs_mut().as_mut()[1] = self.heap.mk_class_type(row);
         self.heap.mk_class_type(queryset.with_django_base(base))
+    }
+
+    /// Whether `name` is a declared field, auto-generated `id` primary key, or
+    /// `<fk>_id` attribute name on `model`, which Django rejects in `annotate()`.
+    fn django_model_has_field(&self, model: &Class, name: &Name) -> bool {
+        if *name == ID
+            && self
+                .get_metadata_for_class(model)
+                .django_model_metadata()
+                .is_some_and(|meta| meta.custom_primary_key_field.is_none())
+        {
+            return true;
+        }
+        if let Some(member) = self.get_non_synthesized_class_member(model, name)
+            && self.is_django_field_type(&member.ty())
+        {
+            return true;
+        }
+        if let Some(base_name) = name.as_str().strip_suffix("_id")
+            && !base_name.is_empty()
+            && let Some(member) =
+                self.get_non_synthesized_class_member(model, &Name::new(base_name))
+            && self.is_django_foreign_key_like_type(&member.ty())
+        {
+            return true;
+        }
+        false
+    }
+
+    fn is_django_field_type(&self, ty: &Type) -> bool {
+        match ty {
+            Type::ClassType(cls) => {
+                cls.is(KnownClass::DjangoField)
+                    || self.inherits_from_django_field(cls.class_object())
+            }
+            Type::Union(union) => union
+                .members
+                .iter()
+                .all(|member| self.is_django_field_type(member)),
+            _ => false,
+        }
+    }
+
+    fn is_django_foreign_key_like_type(&self, ty: &Type) -> bool {
+        match ty {
+            Type::ClassType(cls) => {
+                self.is_foreign_key_like_field(cls.class_object())
+                    || self
+                        .get_mro_for_class(cls.class_object())
+                        .ancestors(self.stdlib)
+                        .any(|ancestor| self.is_foreign_key_like_field(ancestor.class_object()))
+            }
+            Type::Union(union) => union
+                .members
+                .iter()
+                .all(|member| self.is_django_foreign_key_like_type(member)),
+            _ => false,
+        }
     }
 
     /// Preserve constructor arguments whose meaning depends on the receiving query.

@@ -4269,7 +4269,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 result
             }
         };
-        let result = self.apply_django_annotate_call(result, django_annotate_call);
+        let result = self.apply_django_annotate_call(result, django_annotate_call, errors);
         let result = self.apply_django_aggregate_call(result, django_aggregate_call);
         self.apply_polars_call_specialization(result, polars_call)
     }

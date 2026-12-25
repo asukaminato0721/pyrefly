@@ -152,6 +152,11 @@ pub enum ErrorKind {
     /// Attempting to call a function with an incorrect keyword argument.
     /// e.g. f(x=1, x=2), or perhaps f(y=1) (where `f` has no parameter `y`).
     BadKeywordArgument,
+    /// A keyword argument to Django's `QuerySet.annotate()` or `Manager.annotate()` conflicts
+    /// with a field on the model, which raises `ValueError` at runtime.
+    /// This is a sub-kind of [BadKeywordArgument]: suppressing `bad-keyword-argument` also
+    /// suppresses this error.
+    BadKeywordArgumentDjangoAnnotate,
     /// An error caused by a bad match statement.
     /// e.g. Writing a Foo(x, y, z) pattern when Foo only matches on (x, y).
     BadMatch,
@@ -669,6 +674,7 @@ impl ErrorKind {
     pub(crate) fn parent_kind(self) -> Option<ErrorKind> {
         match self {
             ErrorKind::AssertTypeUnspellableSubtype => Some(ErrorKind::AssertType),
+            ErrorKind::BadKeywordArgumentDjangoAnnotate => Some(ErrorKind::BadKeywordArgument),
             ErrorKind::DirectAbstractBaseInstantiation => Some(ErrorKind::BadInstantiation),
             ErrorKind::BadOverrideDescriptor
             | ErrorKind::BadOverrideExplicit
