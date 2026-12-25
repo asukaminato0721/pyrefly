@@ -5221,7 +5221,7 @@ output-format = "omit-errors"
             errors.severity(ErrorKind::UnannotatedReturn),
             Severity::Ignore
         );
-        assert!(config.strict_callable_subtyping(&path));
+        assert!(!config.strict_callable_subtyping(&path));
         assert!(config.strict_partial_subtyping(&path));
     }
 
@@ -5300,9 +5300,12 @@ output-format = "omit-errors"
         };
         config.configure();
 
-        let errors = config.errors(&test_path("foo.py"));
+        let path = test_path("foo.py");
+        let errors = config.errors(&path);
         assert_eq!(errors.severity(ErrorKind::UnusedIgnore), Severity::Error);
         assert_eq!(errors.severity(ErrorKind::UnusedParameter), Severity::Hint);
+        assert!(!config.strict_callable_subtyping(&path));
+        assert!(config.strict_partial_subtyping(&path));
     }
 
     #[test]

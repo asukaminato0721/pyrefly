@@ -915,7 +915,7 @@ impl TestEnv {
         config.root.class_decorator_behavior = Some(self.class_decorator_behavior);
         config.root.infer_with_first_use = Some(self.infer_with_first_use);
         config.root.recursion_depth_limit = self.recursion_depth_limit;
-        config.root.strict_callable_subtyping = Some(self.strict_callable_subtyping);
+        config.root.strict_callable_subtyping = self.strict_callable_subtyping.then_some(true);
         config.root.strict_partial_subtyping = Some(self.strict_partial_subtyping);
         config.root.legacy_overload_expansion = Some(self.legacy_overload_expansion);
         config.root.legacy_generator_send_type = Some(self.legacy_generator_send_type);

@@ -246,7 +246,6 @@ impl Preset {
                 ]);
                 ConfigBase {
                     errors: Some(ErrorDisplayConfig::new(errors)),
-                    strict_callable_subtyping: Some(true),
                     strict_partial_subtyping: Some(true),
                     ..Default::default()
                 }
@@ -273,7 +272,6 @@ impl Preset {
                     .collect();
                 ConfigBase {
                     errors: Some(ErrorDisplayConfig::new(errors)),
-                    strict_callable_subtyping: Some(true),
                     strict_partial_subtyping: Some(true),
                     ..Default::default()
                 }

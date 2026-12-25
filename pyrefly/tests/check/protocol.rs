@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_config::base::Preset;
 use pyrefly_python::sys_info::PythonVersion;
 
 use crate::test::util::TestEnv;
@@ -3061,4 +3062,60 @@ class Wide:
 c: Proto = Narrow()  # E: `Narrow` is not assignable to `Proto`
 d: Proto = Wide()
     "#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5952
+// Per the typing spec, `*args: Any, **kwargs: Any` in a protocol method means any parameter
+// signature (equivalent to `...`), so `strict` and `all` presets must still accept concrete
+// implementations such as django-stubs' `_Resolvable`.
+testcase!(
+    test_protocol_gradual_variadic_method_strict_preset,
+    TestEnv::new().with_preset(Preset::Strict),
+    r#"
+from typing import Any, Protocol, Self
+
+class _Resolvable(Protocol):
+    def resolve_expression(self, *args: Any, **kwargs: Any) -> object: ...
+
+class Value:
+    def resolve_expression(
+        self,
+        query: Any | None = None,
+        allow_joins: bool = True,
+        reuse: set[str] | None = None,
+        summarize: bool = False,
+        for_save: bool = False,
+    ) -> Self:
+        return self
+
+def annotate(*args: _Resolvable, **kwargs: _Resolvable) -> None: ...
+
+annotate(foo=Value())
+"#,
+);
+
+testcase!(
+    test_protocol_gradual_variadic_method_all_preset,
+    TestEnv::new().with_preset(Preset::All),
+    r#"
+from typing import Any, Protocol, Self
+
+class _Resolvable(Protocol):
+    def resolve_expression(self, *args: Any, **kwargs: Any) -> object: ...  # pyrefly: ignore[explicit-any]
+
+class Value:
+    def resolve_expression(
+        self,
+        query: object | None = None,
+        allow_joins: bool = True,
+        reuse: set[str] | None = None,
+        summarize: bool = False,
+        for_save: bool = False,
+    ) -> Self:
+        return self
+
+def annotate(*args: _Resolvable, **kwargs: _Resolvable) -> None: ...
+
+annotate(foo=Value())
+"#,
 );
