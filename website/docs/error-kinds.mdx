@@ -379,6 +379,25 @@ f(x=1, x=2)
 
 However, this is often accompanied by a `parse-error` for the same issue.
 
+<Since version="1.6.0">
+
+## bad-keyword-argument-django-annotate
+
+A keyword argument passed to Django's `QuerySet.annotate()` or `Manager.annotate()` conflicts with a field on the model, which raises `ValueError` at runtime.
+
+```python
+from django.db import models
+
+class Article(models.Model):
+  title = models.CharField(max_length=100)
+
+Article.objects.annotate(title=models.Value("x"))  # bad-keyword-argument-django-annotate
+```
+
+This is a sub-kind of [bad-keyword-argument](#bad-keyword-argument): suppressing `bad-keyword-argument` also suppresses this error.
+
+</Since>
+
 ## bad-match
 
 This error is used in two cases.

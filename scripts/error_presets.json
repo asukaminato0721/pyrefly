@@ -23,6 +23,7 @@
     "bad-index": ["legacy", "default", "strict", "all"],
     "bad-instantiation": ["basic", "legacy", "default", "strict", "all"],
     "bad-keyword-argument": ["basic", "legacy", "default", "strict", "all"],
+    "bad-keyword-argument-django-annotate": ["legacy", "default", "strict", "all"],
     "bad-match": ["legacy", "default", "strict", "all"],
     "bad-override": ["legacy", "default", "strict", "all"],
     "bad-override-descriptor": ["strict", "all"],
