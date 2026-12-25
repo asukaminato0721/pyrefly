@@ -2798,12 +2798,146 @@ class DC2:
     y: Desc2[str]
     z: Desc2[str] = Desc2()  # E: Cannot set field `z` to non-data descriptor `Desc2`
 
-assert_type(DC2.x, list[int])
-assert_type(DC2.y, list[str])
+assert_type(DC2.z, list[str])
 
 dc2 = DC2(Desc2(), Desc2(), Desc2())
-assert_type(dc2.x, int)
-assert_type(dc2.y, str)
+assert_type(dc2.x, Desc2[int])
+assert_type(dc2.y, Desc2[str])
+"#,
+);
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5189
+// Dataclass fields without a class-level default live only on instances, so
+// Python's descriptor protocol does not run when they are accessed.
+testcase!(
+    test_dataclass_instance_field_descriptor_not_resolved,
+    r#"
+from dataclasses import dataclass, field
+from typing import ClassVar, assert_type
+
+class NonDataDescriptor:
+    def __get__(self, instance: object, owner: type[object]) -> int:
+        return 4
+
+class DataDescriptor:
+    def __get__(self, instance: object, owner: type[object]) -> int:
+        return 4
+    def __set__(self, instance: object, value: int) -> None:
+        pass
+
+@dataclass
+class Wrapper:
+    member: NonDataDescriptor
+
+    def __get__(self, instance: object, owner: type[object]) -> int:
+        return self.member.__get__(instance, owner)
+
+w = Wrapper(NonDataDescriptor())
+assert_type(w.member, NonDataDescriptor)
+w.member = NonDataDescriptor()
+
+class Holder:
+    wrapped = Wrapper(NonDataDescriptor())
+
+assert_type(Holder().wrapped, int)
+
+@dataclass
+class Fields:
+    plain_non_data: NonDataDescriptor
+    plain_data: DataDescriptor
+    optional_desc: NonDataDescriptor | None
+    bare_field: NonDataDescriptor = field()
+    factory_non_data: NonDataDescriptor = field(default_factory=NonDataDescriptor)
+    factory_data: DataDescriptor = field(default_factory=DataDescriptor)
+    no_init: NonDataDescriptor = field(init=False)
+    class_default_data: DataDescriptor = field(default=DataDescriptor())
+    class_default_no_init: NonDataDescriptor = field(default=NonDataDescriptor(), init=False)
+    class_default_non_data: NonDataDescriptor = field(default=NonDataDescriptor())  # E: Cannot set field `class_default_non_data` to non-data descriptor `NonDataDescriptor`
+    cv: ClassVar[NonDataDescriptor]
+
+f = Fields(
+    plain_non_data=NonDataDescriptor(),
+    plain_data=DataDescriptor(),
+    optional_desc=None,
+    bare_field=NonDataDescriptor(),
+    factory_data=DataDescriptor(),
+    class_default_data=42,
+)
+assert_type(f.plain_non_data, NonDataDescriptor)
+assert_type(f.plain_data, DataDescriptor)
+assert_type(f.optional_desc, NonDataDescriptor | None)
+assert_type(f.bare_field, NonDataDescriptor)
+assert_type(f.factory_non_data, NonDataDescriptor)
+assert_type(f.factory_data, DataDescriptor)
+assert_type(f.no_init, NonDataDescriptor)
+assert_type(f.class_default_data, int)
+assert_type(f.class_default_no_init, int)
+assert_type(f.cv, int)
+assert_type(Fields.cv, int)
+
+f.plain_data = DataDescriptor()
+f.plain_data = 42  # E: `Literal[42]` is not assignable to attribute `plain_data` with type `DataDescriptor`
+f.class_default_data = 42
+
+Fields(
+    plain_non_data=NonDataDescriptor(),
+    plain_data=42,  # E: Argument `Literal[42]` is not assignable to parameter `plain_data` with type `DataDescriptor`
+    optional_desc=None,
+    bare_field=NonDataDescriptor(),
+)
+
+@dataclass(frozen=True)
+class Frozen:
+    member: NonDataDescriptor
+
+fr = Frozen(NonDataDescriptor())
+assert_type(fr.member, NonDataDescriptor)
+fr.member = NonDataDescriptor()  # E: Cannot set field `member`
+"#,
+);
+
+fn stub_dataclass_descriptor_env() -> TestEnv {
+    let mut env = TestEnv::new();
+    env.add_with_path(
+        "stub_dc",
+        "stub_dc.pyi",
+        r#"
+from dataclasses import dataclass, field
+from typing import ClassVar
+
+class NonDataDescriptor:
+    def __get__(self, instance: object, owner: type[object]) -> int: ...
+
+class DataDescriptor:
+    def __get__(self, instance: object, owner: type[object]) -> int: ...
+    def __set__(self, instance: object, value: int) -> None: ...
+
+@dataclass
+class StubDC:
+    required_non_data: NonDataDescriptor
+    required_data: DataDescriptor
+    factory_data: DataDescriptor = field(default_factory=DataDescriptor)
+    defaulted_data: DataDescriptor = ...
+    cv: ClassVar[NonDataDescriptor]
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_stub_dataclass_instance_field_descriptor_not_resolved,
+    stub_dataclass_descriptor_env(),
+    r#"
+from typing import assert_type
+from stub_dc import DataDescriptor, NonDataDescriptor, StubDC
+
+s = StubDC(NonDataDescriptor(), DataDescriptor())
+assert_type(s.required_non_data, NonDataDescriptor)
+assert_type(s.required_data, DataDescriptor)
+assert_type(s.factory_data, DataDescriptor)
+assert_type(s.defaulted_data, int)
+assert_type(s.cv, int)
+assert_type(StubDC.cv, int)
 "#,
 );
 
