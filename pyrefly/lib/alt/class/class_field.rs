@@ -2629,16 +2629,45 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } => *initialized_in_recognized_method,
             _ => false,
         };
+        // A stdlib dataclass instance field without a class-level default value
+        // (annotation-only, or `field()` without `default=`, including `default_factory=`)
+        // lives only in the instance `__dict__` or slots, so Python's descriptor protocol
+        // never runs on access.
+        let is_dataclass_instance_only_field = metadata.dataclass_metadata().is_some_and(|dm| {
+            !dm.is_inherited
+                && matches!(
+                    dm.kind,
+                    DataclassKind::Dataclass {
+                        is_stdlib_dataclass: true,
+                        ..
+                    }
+                )
+                && dm.fields.contains_key(name)
+                && !dm.pseudo_field_names.contains(name)
+                && match &initialization {
+                    ClassFieldInitialization::Uninitialized { .. }
+                    | ClassFieldInitialization::Magic => true,
+                    ClassFieldInitialization::ClassBody(Some(flags)) => !matches!(
+                        flags.default,
+                        Some(DataclassFieldDefault::Value { .. } | DataclassFieldDefault::Unknown)
+                    ),
+                    ClassFieldInitialization::ClassBody(None)
+                    | ClassFieldInitialization::Method
+                    | ClassFieldInitialization::ClassMethod => false,
+                }
+        });
         // Descriptor semantics apply when the field is modeled as class-level:
         // either by a class-body definition, by `Magic` for stub/interface
         // declarations where the runtime initializer is omitted, or by an
         // annotation-only declaration in the class body (`Uninitialized`).
-        if matches!(
-            initialization,
-            ClassFieldInitialization::ClassBody(_)
-                | ClassFieldInitialization::Magic
-                | ClassFieldInitialization::Uninitialized { .. }
-        ) {
+        if !is_dataclass_instance_only_field
+            && matches!(
+                initialization,
+                ClassFieldInitialization::ClassBody(_)
+                    | ClassFieldInitialization::Magic
+                    | ClassFieldInitialization::Uninitialized { .. }
+            )
+        {
             match &ty {
                 Type::ClassType(cls) => {
                     let has_getter = self.has_instance_special_method(cls, &dunder::GET);
