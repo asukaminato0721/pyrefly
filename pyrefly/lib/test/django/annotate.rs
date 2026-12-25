@@ -465,3 +465,170 @@ for book in Book.objects.annotate(
     assert_type(book.tally, str)
 "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/5811
+django_testcase!(
+    test_annotate_field_conflict,
+    r#"
+from typing import assert_type
+
+from django.db import models
+from django.db.models import F, Value
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Profile(models.Model):
+    bio = models.TextField()
+
+class Tag(models.Model):
+    label = models.CharField(max_length=50)
+
+class Article(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    profile = models.OneToOneField(Profile, on_delete=models.CASCADE)
+    tags = models.ManyToManyField(Tag)
+
+Article.objects.annotate(title=Value("x"))  # E: Annotation `title` conflicts with a field on model `Article`
+Article.objects.annotate(id=Value(1))  # E: Annotation `id` conflicts with a field on model `Article`
+Article.objects.annotate(author=Value(1))  # E: Annotation `author` conflicts with a field on model `Article`
+Article.objects.annotate(author_id=Value(1))  # E: Annotation `author_id` conflicts with a field on model `Article`
+Article.objects.annotate(profile=Value(1))  # E: Annotation `profile` conflicts with a field on model `Article`
+Article.objects.annotate(profile_id=Value(1))  # E: Annotation `profile_id` conflicts with a field on model `Article`
+Article.objects.annotate(tags=Value(1))  # E: Annotation `tags` conflicts with a field on model `Article`
+
+# Accepted or not a ValueError at annotate() time
+Article.objects.annotate(pk=Value(1))
+Article.objects.annotate(title_id=Value(1))
+Article.objects.annotate(tags_id=Value(1))
+Author.objects.annotate(article_set=Value(1))
+
+# Non-model rows (values / values_list) do not conflict with model fields
+Article.objects.values("author").annotate(title=models.Count("id"))
+Article.objects.values_list("author").annotate(title=models.Count("id"))
+
+# QuerySet methods and related managers preserve the model row
+Article.objects.filter(title="a").annotate(title=Value("x"))  # E: Annotation `title` conflicts with a field on model `Article`
+Article.objects.only("title").annotate(author=Value(1))  # E: Annotation `author` conflicts with a field on model `Article`
+Author().article_set.annotate(title=Value("x"))  # E: Annotation `title` conflicts with a field on model `Article`
+
+# Conflicting annotations do not clobber the model field or block valid annotations
+mixed = Article.objects.annotate(
+    title=Value(1),  # E: Annotation `title` conflicts with a field on model `Article`
+    title_copy=F("title"),
+    extra=Value(42),
+).get()
+assert_type(mixed.title, str)
+assert_type(mixed.title_copy, str)
+assert_type(mixed.extra, int)
+
+# Re-annotating a prior annotation is allowed
+reannotated = Article.objects.annotate(extra=Value(1)).annotate(extra=Value("x")).get()
+assert_type(reannotated.extra, str)
+"#,
+);
+
+django_testcase!(
+    test_annotate_field_conflict_custom_pk_inheritance_and_subclasses,
+    r#"
+from typing import ClassVar, Self
+
+from django.db import models
+from django.db.models import Value
+
+class CustomField(models.Field): ...
+class CustomForeignKey(models.ForeignKey): ...
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class CustomPkModel(models.Model):
+    uuid = models.UUIDField(primary_key=True)
+    title = models.CharField(max_length=100)
+
+class CustomPkChild(CustomPkModel):
+    pass
+
+class ExplicitIdPkModel(models.Model):
+    id = models.UUIDField(primary_key=True)
+
+class AbstractBase(models.Model):
+    created = models.DateTimeField()
+    author = CustomForeignKey(Author, on_delete=models.CASCADE)
+    custom = CustomField()
+    status = models.CharField(max_length=1, choices=(("a", "A"), ("b", "B")))
+
+    class Meta:
+        abstract = True
+
+class ConcreteChild(AbstractBase):
+    plain_attr: ClassVar[int] = 1
+    non_field: str = "ok"
+
+    def helper(self) -> int:
+        return 0
+
+    @property
+    def computed(self) -> str:
+        return ""
+
+class ArticleQuerySet(models.QuerySet[CustomPkModel]):
+    def with_bad(self) -> Self:
+        return self.annotate(title=Value("x"))  # E: Annotation `title` conflicts with a field on model `CustomPkModel`
+
+    def with_good(self) -> Self:
+        return self.annotate(extra=Value("x"))
+
+# Custom primary key suppresses auto-generated `id`
+CustomPkModel.objects.annotate(id=Value(1))
+CustomPkModel.objects.annotate(pk=Value(1))
+CustomPkModel.objects.annotate(uuid=Value("x"))  # E: Annotation `uuid` conflicts with a field on model `CustomPkModel`
+CustomPkChild.objects.annotate(id=Value(1))
+CustomPkChild.objects.annotate(uuid=Value("x"))  # E: Annotation `uuid` conflicts with a field on model `CustomPkChild`
+CustomPkChild.objects.annotate(title=Value("x"))  # E: Annotation `title` conflicts with a field on model `CustomPkChild`
+ExplicitIdPkModel.objects.annotate(id=Value("x"))  # E: Annotation `id` conflicts with a field on model `ExplicitIdPkModel`
+
+# Inherited fields, custom Field/ForeignKey subclasses, and non-field members
+ConcreteChild.objects.annotate(created=Value(1))  # E: Annotation `created` conflicts with a field on model `ConcreteChild`
+ConcreteChild.objects.annotate(author=Value(1))  # E: Annotation `author` conflicts with a field on model `ConcreteChild`
+ConcreteChild.objects.annotate(author_id=Value(1))  # E: Annotation `author_id` conflicts with a field on model `ConcreteChild`
+ConcreteChild.objects.annotate(custom=Value(1))  # E: Annotation `custom` conflicts with a field on model `ConcreteChild`
+ConcreteChild.objects.annotate(status=Value(1))  # E: Annotation `status` conflicts with a field on model `ConcreteChild`
+ConcreteChild.objects.annotate(
+    plain_attr=Value(1),
+    non_field=Value(1),
+    helper=Value(1),
+    computed=Value(1),
+    objects=Value(1),
+    get_status_display=Value(1),
+)
+"#,
+);
+
+django_testcase!(
+    test_annotate_field_conflict_suppression_and_location,
+    r#"
+from django.db import models
+from django.db.models import Value
+
+class Article(models.Model):
+    title = models.CharField(max_length=100)
+
+# Error is reported at the keyword, not on the outer call or closing line of a multiline value.
+Article.objects.annotate(
+    title=models.Case(  # E: Annotation `title` conflicts with a field on model `Article`
+        models.When(title="a", then=Value("b")),
+        default=Value("c"),
+    ),
+)
+
+# Suppressible by both the specific error kind and its parent `bad-keyword-argument`.
+Article.objects.annotate(
+    title=Value("x"),  # pyrefly: ignore[bad-keyword-argument-django-annotate]
+)
+Article.objects.annotate(
+    title=Value("x"),  # pyrefly: ignore[bad-keyword-argument]
+)
+"#,
+);
