@@ -4210,38 +4210,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     type_form_context,
                     errors,
                 ),
-                Type::Type(f) if matches!(&*f, Type::Quantified(q) if q.is_type_var()) => {
+                Type::Type(f)
+                    if matches!(&*f, Type::Quantified(q) if q.is_type_var() && self.is_restricted_to_enum_class_def_type(q)) =>
+                {
                     // Repeated match because pattern guards cannot move out of bindings.
                     let Type::Quantified(quantified) = *f else {
                         unreachable!("guarded by matches! above")
                     };
-                    let base_display_ty =
-                        self.heap.mk_type_of(self.heap.mk_quantified(quantified.clone()));
-                    if self.is_restricted_to_enum_class_def_type(&quantified) {
-                        if self.is_subset_eq(
-                            &self.expr_check(slice, None, errors),
-                            &self.heap.mk_class_type(self.stdlib.str().clone()),
-                        ) {
-                            quantified.to_type(self.heap)
-                        } else {
-                            self.error(
-                                errors,
-                                slice.range(),
-                                ErrorKind::BadIndex,
-                                format!(
-                                    "Enum type `{}` can only be indexed by strings",
-                                    self.display(base_display_ty)
-                                ),
-                            )
-                        }
+                    if self.is_subset_eq(
+                        &self.expr_check(slice, None, errors),
+                        &self.heap.mk_class_type(self.stdlib.str().clone()),
+                    ) {
+                        quantified.to_type(self.heap)
                     } else {
                         self.error(
                             errors,
-                            range,
-                            ErrorKind::UnsupportedOperation,
+                            slice.range(),
+                            ErrorKind::BadIndex,
                             format!(
-                                "`{}` is not subscriptable",
-                                self.display(base_display_ty)
+                                "Enum type `{}` can only be indexed by strings",
+                                self.display(
+                                    self.heap.mk_type_of(self.heap.mk_quantified(quantified))
+                                )
                             ),
                         )
                     }
@@ -4274,6 +4264,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         type_form_context,
                         errors,
                     )
+                }
+                // As in `class_subscript_infer`, a generic class takes type arguments.
+                Type::Type(ref inner)
+                    if !matches!(&**inner, Type::ClassType(cls) if !cls.targs().is_empty())
+                        && let Some(result) =
+                            self.call_class_getitem(&base, slice, range, errors) =>
+                {
+                    result
                 }
                 Type::Tuple(ref tuple) => self.infer_tuple_subscript(
                     tuple.clone(),
@@ -5213,6 +5211,43 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .mk_type_of(self.specialize(cls, vec![target_ty], range, errors))
     }
 
+    /// Subscript the class object `class_ty` with its `__class_getitem__`, or the `__getitem__` of
+    /// its metaclass, if it has either.
+    fn call_class_getitem(
+        &self,
+        class_ty: &Type,
+        slice: &Expr,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        let args = [CallArg::expr(slice)];
+        let context = || ErrorContext::Index(self.for_display(class_ty.clone()));
+        // TODO(stroxler): Add a new API, similar to `type_of_attr_get` but returning a
+        // LookupResult or an Optional type, that we could use here to avoid the double lookup.
+        if self.has_attr(class_ty, &dunder::CLASS_GETITEM) {
+            Some(self.call_method_or_error(
+                class_ty,
+                &dunder::CLASS_GETITEM,
+                range,
+                &args,
+                &[],
+                errors,
+                Some(&context),
+            ))
+        } else {
+            self.call_magic_dunder_method(
+                class_ty,
+                &dunder::GETITEM,
+                range,
+                &args,
+                &[],
+                errors,
+                Some(&context),
+                true,
+            )
+        }
+    }
+
     fn class_subscript_infer(
         &self,
         cls: &Class,
@@ -5231,41 +5266,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let metadata = self.get_metadata_for_class(cls);
                 !metadata.has_base_any() && !metadata.is_new_type()
             };
-        let class_getitem_result = if allow_dunder_lookup {
-            let class_ty = self.heap.mk_class_def(cls.dupe());
-            // TODO(stroxler): Add a new API, similar to `type_of_attr_get` but returning a
-            // LookupResult or an Optional type, that we could use here to avoid the double lookup.
-            if self.has_attr(&class_ty, &dunder::CLASS_GETITEM) {
-                Some(self.call_method_or_error(
-                    &class_ty,
-                    &dunder::CLASS_GETITEM,
-                    range,
-                    &[CallArg::expr(slice)],
-                    &[],
-                    errors,
-                    Some(&|| ErrorContext::Index(self.for_display(class_ty.clone()))),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let metaclass_getitem_result = if class_getitem_result.is_none() && allow_dunder_lookup {
-            self.call_magic_dunder_method(
-                &class_ty,
-                &dunder::GETITEM,
-                range,
-                &[CallArg::expr(slice)],
-                &[],
-                errors,
-                Some(&|| ErrorContext::Index(self.for_display(class_ty.clone()))),
-                true,
-            )
-        } else {
-            None
-        };
-        if let Some(result) = class_getitem_result.or(metaclass_getitem_result) {
+        if allow_dunder_lookup
+            && let Some(result) = self.call_class_getitem(&class_ty, slice, range, errors)
+        {
             result
         } else {
             let targs = self.parse_class_type_args(cls, xs.iter(), type_form_context, errors);
