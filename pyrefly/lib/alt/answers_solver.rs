@@ -1312,9 +1312,13 @@ impl CalcStack {
             let needs_completion_check =
                 matches!(top_scc.owner, SccOwner::Phase0(_) | SccOwner::Caller(_));
             let answer = top_scc.iterative.answers.insert_current(target, answer);
-            top_scc
-                .node_state
-                .insert(target.dupe(), SccNodeState::Done { errors, traces });
+            top_scc.node_state.insert(
+                target.dupe(),
+                SccNodeState::Done {
+                    errors,
+                    traces: Box::new(traces),
+                },
+            );
             (needs_completion_check, answer_scope.retain_answer(answer))
         };
         // Without a driver, SCC members are completing through the normal
@@ -1528,7 +1532,7 @@ enum SccNodeState {
         /// Errors collected during solving. None during Phase 0 (cold start).
         errors: Option<ErrorCollector>,
         /// Trace side effects collected during solving. None during Phase 0.
-        traces: Option<TraceSideEffects>,
+        traces: Box<Option<TraceSideEffects>>,
     },
 }
 
@@ -1809,7 +1813,10 @@ impl Scc {
                 .expect("Done SCC node must have a current answer")
         } else {
             let answer = self.iterative.answers.insert_current(current, answer);
-            *state = SccNodeState::Done { errors, traces };
+            *state = SccNodeState::Done {
+                errors,
+                traces: Box::new(traces),
+            };
             answer
         }
     }
@@ -1980,7 +1987,7 @@ impl Scc {
                     .take()
                     .expect("answer generation index must identify one answer");
                 match node_state {
-                    SccNodeState::Done { errors, traces } => (calc_id, answer, errors, traces),
+                    SccNodeState::Done { errors, traces } => (calc_id, answer, errors, *traces),
                     SccNodeState::Fresh
                     | SccNodeState::InProgress
                     | SccNodeState::HasPlaceholder(_) => {
@@ -4879,7 +4886,7 @@ mod scc_tests {
     fn done_for_test() -> SccNodeState {
         SccNodeState::Done {
             errors: None,
-            traces: None,
+            traces: Box::new(None),
         }
     }
 
