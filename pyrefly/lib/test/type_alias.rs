@@ -1083,7 +1083,7 @@ x2: TA = val1
 x3: TA = val2
 c1: Callable[[int], int] = f  # E: `(x: TA) -> TA` is not assignable to `(int) -> int`
 
-# Union names are lost when flattened into another union
+# Union names are kept when flattened into another union
 
 class C: pass
 def f2(x: TA | C) -> TA | C:
@@ -1097,7 +1097,7 @@ x4: TA | C = object()  # E: `object` is not assignable to `C | int | str`
 x5: TA | C = val1
 x6: TA | C = val2
 x7: TA | C = C()
-c2: Callable[[int], int] = f2  # E: `(x: C | int | str) -> C | int | str` is not assignable to `(int) -> int`
+c2: Callable[[int], int] = f2  # E: `(x: TA | C) -> TA | C` is not assignable to `(int) -> int`
     "#,
 );
 
@@ -1129,7 +1129,7 @@ def pair[T](x: T) -> list[Alias | T]:
 def probe(x: Alias) -> None:
     value = pair(x)
     assert_type(value, list[Alias])
-    reveal_type(value)  # E: revealed type: list[bytes | int | str]
+    reveal_type(value)  # E: revealed type: list[Alias]
     "#,
 );
 

@@ -9425,11 +9425,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut aliased_type =
                     self.untype_opt_impl(ta.as_type(), range, errors, context, annotated_metadata)?;
                 if let Type::Union(f) = &mut aliased_type {
-                    if ta.is_generic.0 {
-                        drop(f.take_display());
-                    } else {
-                        f.set_display_name((self.module().name(), (*ta.name).clone()));
-                    }
+                    f.set_alias(
+                        (!ta.is_generic.0).then(|| (self.module().name(), (*ta.name).clone())),
+                    );
                 }
                 Some(aliased_type)
             }

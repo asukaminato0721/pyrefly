@@ -1126,17 +1126,30 @@ pub enum SuperObj {
     Class(ClassType, SuperReceiver),
 }
 
-/// Presentation metadata for a union that contains a named alias plus additional members.
-#[derive(Debug, Clone)]
+/// Records that a union was written with a named type alias, so it can be displayed by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnionDisplay {
     pub name: (ModuleName, Name),
-    /// Indices into `Union::members` for the members displayed after the alias name.
-    pub extras: Box<[usize]>,
+    alias_members: Arc<[Type]>,
 }
 
 impl UnionDisplay {
-    pub fn new(name: (ModuleName, Name), extras: Box<[usize]>) -> Self {
-        Self { name, extras }
+    /// The members of `members` that are not in the alias, or `None` if `members` no longer
+    /// contains every member of the alias.
+    pub fn extras<'a>(&self, members: &'a [Type]) -> Option<Vec<&'a Type>> {
+        // Fast path for a union that is exactly the alias, the common case.
+        if *self.alias_members == *members {
+            return Some(Vec::new());
+        }
+        if !self.alias_members.iter().all(|m| members.contains(m)) {
+            return None;
+        }
+        Some(
+            members
+                .iter()
+                .filter(|m| !self.alias_members.contains(m))
+                .collect(),
+        )
     }
 }
 
@@ -1149,16 +1162,13 @@ pub struct Union {
 
 impl Union {
     pub fn new(members: Vec<Type>) -> Self {
-        Self {
-            members,
-            display: IdentityIgnored(None),
-        }
+        Self::with_display(members, None)
     }
 
-    pub fn with_display(members: Vec<Type>, display: UnionDisplay) -> Self {
+    pub fn with_display(members: Vec<Type>, display: Option<UnionDisplay>) -> Self {
         Self {
             members,
-            display: IdentityIgnored(Some(display)),
+            display: IdentityIgnored(display),
         }
     }
 
@@ -1166,51 +1176,22 @@ impl Union {
         self.display.as_ref()
     }
 
-    pub fn set_display_name(&mut self, name: (ModuleName, Name)) {
-        self.display.0 = Some(UnionDisplay::new(name, Box::new([])));
+    /// Record that this union is the type alias `name`, or clear its alias if `name` is `None`.
+    pub fn set_alias(&mut self, name: Option<(ModuleName, Name)>) {
+        self.display.0 = name.map(|name| UnionDisplay {
+            name,
+            alias_members: self.members.as_slice().into(),
+        });
     }
 
-    pub fn take_display(&mut self) -> Option<UnionDisplay> {
-        self.display.0.take()
-    }
-
-    pub fn set_display(&mut self, display: UnionDisplay) {
-        self.display.0 = Some(display);
-    }
-
-    /// Rebuild the union and retain its display when the alias still covers the same members.
+    /// Rebuild the union with `f`, keeping its alias.
     pub fn map_members(&mut self, f: impl FnOnce(Vec<Type>) -> Type) -> Type {
-        let display = self.take_display();
-        let original_members = display
-            .as_ref()
-            .filter(|display| !display.extras.is_empty())
-            .map(|_| self.members.clone());
+        let display = self.display.0.take();
         let mut result = f(mem::take(&mut self.members));
         if let Type::Union(union) = &mut result
-            && let Some(mut display) = display
+            && let Some(display) = display
         {
-            if let Some(original_members) = original_members {
-                let positions: SmallMap<_, _> = union
-                    .members
-                    .iter()
-                    .enumerate()
-                    .map(|(index, member)| (member, index))
-                    .collect();
-                if original_members.len() != union.members.len()
-                    || original_members
-                        .iter()
-                        .any(|member| !positions.contains_key(member))
-                {
-                    drop(positions);
-                    return result;
-                }
-                for index in &mut display.extras {
-                    *index = *positions
-                        .get(&original_members[*index])
-                        .expect("All original members are present in the rebuilt union");
-                }
-            }
-            union.set_display(display);
+            union.display.0 = Some(display);
         }
         result
     }
@@ -3230,7 +3211,6 @@ mod tests {
     use crate::types::TParams;
     use crate::types::Type;
     use crate::types::Union;
-    use crate::types::UnionDisplay;
     use crate::types::Var;
 
     fn test_quantified(module: &'static str, name: &'static str) -> Quantified {
@@ -3454,13 +3434,8 @@ mod tests {
     #[test]
     fn test_union_display_name_ignored_by_comparisons() {
         let members = vec![Type::None, Type::LiteralString(LitStyle::Implicit)];
-        let named = Union::with_display(
-            members.clone(),
-            UnionDisplay::new(
-                (ModuleName::builtins(), Name::new_static("TA")),
-                vec![1].into_boxed_slice(),
-            ),
-        );
+        let mut named = Union::new(members.clone());
+        named.set_alias(Some((ModuleName::builtins(), Name::new_static("TA"))));
         let anonymous = Union::new(members);
 
         assert_eq!(named, anonymous);
@@ -3469,29 +3444,20 @@ mod tests {
     }
 
     #[test]
-    fn test_union_display_indices_follow_reordered_members() {
-        let mut union = Union::with_display(
-            vec![Type::None, Type::LiteralString(LitStyle::Implicit)],
-            UnionDisplay::new(
-                (ModuleName::unknown(), Name::new_static("Alias")),
-                vec![0].into_boxed_slice(),
-            ),
-        );
-        let reordered = union.map_members(|mut members| {
-            members.reverse();
-            Type::union(members)
-        });
-        let Type::Union(mut reordered) = reordered else {
-            panic!("Expected a union");
-        };
-        assert_eq!(reordered.display().unwrap().extras.as_ref(), &[1]);
-        assert_eq!(reordered.members[1], Type::None);
+    fn test_union_display_extras() {
+        let mut alias = Union::new(vec![Type::None, Type::LiteralString(LitStyle::Implicit)]);
+        alias.set_alias(Some((ModuleName::unknown(), Name::new_static("Alias"))));
+        let display = alias.display().unwrap();
 
-        let changed = reordered.map_members(|_| Type::union(vec![Type::None, Type::Ellipsis]));
-        let Type::Union(changed) = changed else {
-            panic!("Expected a union");
-        };
-        assert!(changed.display().is_none());
+        let members = [
+            Type::Ellipsis,
+            Type::LiteralString(LitStyle::Implicit),
+            Type::None,
+        ];
+        assert_eq!(display.extras(&members), Some(vec![&Type::Ellipsis]));
+        assert_eq!(display.extras(&members[1..]), Some(vec![]));
+        // The alias is no longer covered once one of its members is gone.
+        assert_eq!(display.extras(&members[..2]), None);
     }
 
     #[test]

@@ -187,7 +187,6 @@ pub struct TypeDisplayContext<'a> {
     /// Reads the definition data of the types being displayed.
     env: &'a dyn TypeEnv,
     qnames: SmallMap<Name, QNameInfo>,
-    references: SmallMap<Name, SmallSet<ModuleName>>,
     /// Display mode for formatting
     lsp_display_mode: LspDisplayMode,
     always_display_module_name: bool,
@@ -216,7 +215,6 @@ impl<'a> TypeDisplayContext<'a> {
         let mut res = Self {
             env,
             qnames: SmallMap::new(),
-            references: SmallMap::new(),
             lsp_display_mode: LspDisplayMode::default(),
             always_display_module_name: false,
             always_display_builtins_module_name: false,
@@ -260,13 +258,6 @@ impl<'a> TypeDisplayContext<'a> {
         }
     }
 
-    fn add_reference(&mut self, module: ModuleName, name: &Name) {
-        self.references
-            .entry(name.clone())
-            .or_default()
-            .insert(module);
-    }
-
     pub fn add(&mut self, t: &'a Type) {
         self.add_names(t, true);
     }
@@ -282,11 +273,6 @@ impl<'a> TypeDisplayContext<'a> {
         let mut restrictions = Vec::new();
         let mut defaults = Vec::new();
         t.universe(&mut |t| {
-            if let Type::Union(union) = t
-                && let Some(display) = union.display()
-            {
-                self.add_reference(display.name.0, &display.name.1);
-            }
             if let Type::DataFrame(schema) = t {
                 self.add_qname(schema.underlying.qname(env));
             }
@@ -361,9 +347,6 @@ impl<'a> TypeDisplayContext<'a> {
         for c in self.qnames.values_mut() {
             c.info.insert(fake_module, None);
         }
-        for modules in self.references.values_mut() {
-            modules.insert(fake_module);
-        }
         self.always_display_module_name = true;
         self.always_display_builtins_module_name = true;
     }
@@ -392,11 +375,6 @@ impl<'a> TypeDisplayContext<'a> {
                     .any(|module| unqualified_modules.contains(module))
             {
                 c.info.insert(fake_module, None);
-            }
-        }
-        for modules in self.references.values_mut() {
-            if modules.len() == 1 && !modules.iter().any(|m| unqualified_modules.contains(m)) {
-                modules.insert(fake_module);
             }
         }
     }
@@ -439,29 +417,10 @@ impl<'a> TypeDisplayContext<'a> {
     }
 
     pub(crate) fn qname_needs_module(&self, qname: &QName) -> bool {
-        if self
-            .references
-            .get(qname.id())
-            .is_some_and(|modules| modules.iter().any(|module| *module != qname.module_name()))
-        {
-            return true;
-        }
         match self.qnames.get(qname.id()) {
             Some(info) => info.needs_qualification(qname),
             None => true,
         }
-    }
-
-    fn reference_needs_module(&self, module: ModuleName, name: &Name) -> bool {
-        let reference_conflict = self
-            .references
-            .get(name)
-            .is_none_or(|modules| modules.len() != 1 || !modules.contains(&module));
-        let qname_conflict = self
-            .qnames
-            .get(name)
-            .is_some_and(|info| info.info.len() != 1 || !info.info.contains_key(&module));
-        reference_conflict || qname_conflict
     }
 
     /// Get the QName for a special form, enabling go-to-definition functionality.
@@ -1555,27 +1514,18 @@ impl<'a> TypeDisplayContext<'a> {
             }
             Type::Union(u)
                 if !(self.always_display_expanded_unions || is_toplevel)
-                    && let Some(display) = u.display() =>
+                    && let Some(display) = u.display()
+                    && let Some(extras) = display.extras(&u.members) =>
             {
                 let (module, name) = &display.name;
-                let needs_module = if display.extras.is_empty() {
-                    self.always_display_module_name
-                } else {
-                    self.reference_needs_module(*module, name)
-                };
-                if *module != ModuleName::unknown() && needs_module {
+                if self.always_display_module_name && *module != ModuleName::unknown() {
                     output.write_reference(*module, name.as_ref())?;
                 } else {
                     output.write_str(name.as_str())?;
                 }
-                if !display.extras.is_empty() {
+                if !extras.is_empty() {
                     output.write_str(" | ")?;
-                    self.fmt_type_sequence(
-                        display.extras.iter().map(|index| &u.members[*index]),
-                        " | ",
-                        true,
-                        output,
-                    )?;
+                    self.fmt_type_sequence(extras, " | ", true, output)?;
                 }
                 Ok(())
             }
@@ -2178,7 +2128,6 @@ pub(crate) mod tests {
     use crate::types::OverloadType;
     use crate::types::TParams;
     use crate::types::Union;
-    use crate::types::UnionDisplay;
 
     pub(crate) fn fake_class(env: &TestTypeEnv, name: &str, module: &str, range: u32) -> Class {
         let mi = Module::new(
@@ -3182,10 +3131,11 @@ pub(crate) mod tests {
             "None | Literal[True, 'test'] | LiteralString"
         );
         assert_eq!(
-            Type::type_of(Type::Union(Box::new(Union::with_display(
-                vec![nonlit1, nonlit2],
-                UnionDisplay::new((ModuleName::unknown(), Name::new("MyUnion")), Box::new([]),),
-            ))))
+            Type::type_of({
+                let mut union = Union::new(vec![nonlit1, nonlit2]);
+                union.set_alias(Some((ModuleName::unknown(), Name::new("MyUnion"))));
+                Type::Union(Box::new(union))
+            })
             .display_with(&env)
             .to_string(),
             "type[MyUnion]"
@@ -3193,39 +3143,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_display_union_alias_with_extras_uses_context() {
+    fn test_display_union_alias_with_extras() {
         let env = TestTypeEnv::new();
-        let make_union = |module: &str, range| {
-            let extra = Type::ClassType(ClassType::new(
-                fake_class(&env, "Extra", module, range),
-                TArgs::default(),
-            ));
+        let extra = Type::ClassType(ClassType::new(
+            fake_class(&env, "Extra", "mod", 1),
+            TArgs::default(),
+        ));
+        let mut alias = Union::new(vec![Type::None, Type::LiteralString(LitStyle::Implicit)]);
+        alias.set_alias(Some((ModuleName::unknown(), Name::new_static("Alias"))));
+        let display = alias.display().cloned();
+        let with_display = |members| {
             Type::type_of(Type::Union(Box::new(Union::with_display(
-                vec![
-                    Type::None,
-                    Type::LiteralString(LitStyle::Implicit),
-                    extra.clone(),
-                ],
-                UnionDisplay::new(
-                    (ModuleName::from_str(module), Name::new_static("Alias")),
-                    vec![2].into_boxed_slice(),
-                ),
+                members,
+                display.clone(),
             ))))
         };
-        let first = make_union("first", 1);
-        let second = make_union("second", 2);
 
-        let ctx = TypeDisplayContext::new(&env, &[&first]);
-        assert_eq!(ctx.display(&first).to_string(), "type[Alias | Extra]");
-
-        let ctx = TypeDisplayContext::new(&env, &[&first, &second]);
+        let extended = with_display(vec![
+            Type::None,
+            Type::LiteralString(LitStyle::Implicit),
+            extra.clone(),
+        ]);
         assert_eq!(
-            ctx.display(&first).to_string(),
-            "type[first.Alias | first.Extra]"
+            extended.display_with(&env).to_string(),
+            "type[Alias | Extra]"
         );
+
+        // Once a member of the alias is gone, the union is displayed in full.
+        let narrowed = with_display(vec![Type::None, extra]);
         assert_eq!(
-            ctx.display(&second).to_string(),
-            "type[second.Alias | second.Extra]"
+            narrowed.display_with(&env).to_string(),
+            "type[None | Extra]"
         );
     }
 

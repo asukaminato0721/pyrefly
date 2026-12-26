@@ -77,8 +77,8 @@ impl TypeHeap {
         Type::Union(Box::new(Union::new(members)))
     }
 
-    /// Create a `Type::Union` with structured presentation metadata.
-    pub fn mk_union_with_display(&self, members: Vec<Type>, display: UnionDisplay) -> Type {
+    /// Create a `Type::Union` from members, with an optional alias display.
+    pub fn mk_union_with_display(&self, members: Vec<Type>, display: Option<UnionDisplay>) -> Type {
         Type::Union(Box::new(Union::with_display(members, display)))
     }
 
