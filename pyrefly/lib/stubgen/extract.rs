@@ -10,6 +10,7 @@
 //! Walks the module's AST in source order and uses solved answers to resolve
 //! types for each declaration.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -18,16 +19,19 @@ use pyrefly_build::handle::Handle;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
 use pyrefly_python::module::Module;
+use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::callable::Param;
 use pyrefly_types::callable::Params;
 use pyrefly_types::callable::Required;
 use pyrefly_types::env::TypeEnv;
+use pyrefly_types::type_output::AnnotationPart;
 use pyrefly_types::types::Type;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprName;
+use ruff_python_ast::ModModule;
 use ruff_python_ast::Operator;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtClassDef;
@@ -38,7 +42,9 @@ use ruff_text_size::TextRange;
 use starlark_map::Hashed;
 
 use crate::alt::answers::Answers;
-use crate::annotation::format_annotation;
+use crate::annotation::format_annotation_parts;
+use crate::annotation::incomplete_part;
+use crate::annotation::typing_part;
 use crate::binding::binding::Binding;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyClassField;
@@ -49,16 +55,17 @@ use crate::binding::bindings::Bindings;
 use crate::export::definitions::Definitions;
 use crate::export::definitions::DunderAllEntry;
 use crate::export::definitions::DunderAllKind;
+use crate::export::exports::ExportLocation;
+use crate::state::import_tracker::ImportTracker;
 use crate::state::state::Transaction;
 
 /// A single module's stub content, in source order.
 pub(crate) struct ModuleStub {
     pub(crate) items: Vec<StubItem>,
-    /// Whether any item uses `Incomplete` (so we know whether to
-    /// emit `from _typeshed import Incomplete`).
-    pub(crate) uses_incomplete: bool,
-    /// Names used by generated annotations that must be imported from `typing`.
-    pub(crate) typing_imports: BTreeSet<&'static str>,
+    /// Generated `import <module>` statements needed by inferred types.
+    pub(crate) module_imports: BTreeSet<String>,
+    /// Generated `from <module> import <names>` statements needed by inferred types.
+    pub(crate) from_imports: BTreeMap<String, BTreeSet<String>>,
 }
 
 pub(crate) enum StubItem {
@@ -135,14 +142,18 @@ pub(crate) fn extract_module_stub(
 
     let dunder_all = resolve_dunder_all(&ast.body, &module_info);
     let type_env = transaction.type_env(handle);
+    let import_tracker = build_import_tracker(transaction, handle, &ast);
 
     let mut ctx = ExtractionContext {
+        transaction,
+        handle,
         answers: &answers,
         type_env: &type_env,
         module_info: &module_info,
         config,
-        uses_incomplete: false,
-        typing_imports: BTreeSet::new(),
+        import_tracker,
+        module_imports: BTreeSet::new(),
+        from_imports: BTreeMap::new(),
         function_map: &function_map,
         dunder_all: &dunder_all,
     };
@@ -151,27 +162,200 @@ pub(crate) fn extract_module_stub(
 
     Some(ModuleStub {
         items,
-        uses_incomplete: ctx.uses_incomplete,
-        typing_imports: ctx.typing_imports,
+        module_imports: ctx.module_imports,
+        from_imports: ctx.from_imports,
     })
 }
 
-struct ExtractionContext<'a> {
+fn build_import_tracker(
+    transaction: &Transaction,
+    handle: &Handle,
+    ast: &ModModule,
+) -> ImportTracker {
+    let current_module = handle.module();
+    let is_init = handle.path().is_init();
+    let mut tracker = ImportTracker::from_ast(ast, current_module, is_init, *handle.sys_info());
+    // Stubgen flattens top-level `if TYPE_CHECKING:` and `try:` bodies into module scope,
+    // so imports inside those blocks are available throughout the generated stub.
+    record_flattened_imports(&ast.body, &mut tracker, current_module, is_init);
+    resolve_reexported_imports(transaction, handle, &mut tracker);
+    tracker
+}
+
+fn record_flattened_imports(
+    stmts: &[Stmt],
+    tracker: &mut ImportTracker,
+    current_module: ModuleName,
+    is_init: bool,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                tracker.record_import_stmt(stmt, current_module, is_init);
+            }
+            Stmt::If(if_stmt) if is_type_checking_guard(&if_stmt.test) => {
+                record_flattened_imports(&if_stmt.body, tracker, current_module, is_init);
+            }
+            Stmt::Try(try_stmt) => {
+                record_flattened_imports(&try_stmt.body, tracker, current_module, is_init);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Follow re-export chains on existing `from` imports (e.g. `from collections.abc import Mapping`,
+/// which typeshed defines in `typing`) so inferred references to the defining module reuse the
+/// source's existing import instead of adding a redundant one.
+fn resolve_reexported_imports(
+    transaction: &Transaction,
+    handle: &Handle,
+    tracker: &mut ImportTracker,
+) {
+    let initial = tracker.imported_name_entries();
+    for (module, name, local) in initial {
+        let mut cur_module = module;
+        let mut cur_name = Name::new(&name);
+        for _ in 0..10 {
+            let Some(mod_handle) = transaction
+                .import_handle(handle, cur_module, None)
+                .finding()
+            else {
+                break;
+            };
+            // Stop at module imports (`from pkg import sub`) so we do not confuse
+            // a submodule binding with a symbol exported from that submodule.
+            if transaction
+                .get_exports_data(&mod_handle)
+                .imported_module(&cur_name)
+                .is_some()
+            {
+                break;
+            }
+            let exports = transaction.get_exports(&mod_handle);
+            let Some(ExportLocation::OtherModule(next_module, orig_name)) = exports.get(&cur_name)
+            else {
+                break;
+            };
+            let next_name = orig_name.clone().unwrap_or_else(|| cur_name.clone());
+            if *next_module == cur_module && next_name == cur_name {
+                break;
+            }
+            cur_module = *next_module;
+            cur_name = next_name;
+            tracker.record_reexported_name(cur_module, cur_name.to_string(), local.clone());
+        }
+    }
+}
+
+struct ExtractionContext<'a, 'state> {
+    transaction: &'a Transaction<'state>,
+    handle: &'a Handle,
     answers: &'a Answers,
     type_env: &'a dyn TypeEnv,
     module_info: &'a Module,
     config: &'a ExtractConfig,
-    uses_incomplete: bool,
-    typing_imports: BTreeSet<&'static str>,
+    import_tracker: ImportTracker,
+    module_imports: BTreeSet<String>,
+    from_imports: BTreeMap<String, BTreeSet<String>>,
     function_map: &'a HashMap<TextRange, Idx<KeyDecoratedFunction>>,
     /// When `__all__` is explicitly defined, only these names are exported
     /// at module level. `None` means no explicit `__all__` — use convention.
     dunder_all: &'a Option<HashSet<Name>>,
 }
 
-impl ExtractionContext<'_> {
+impl ExtractionContext<'_, '_> {
     fn bindings(&self) -> &Bindings {
         self.answers.bindings()
+    }
+
+    /// Resolve structured annotation parts against existing and generated stub imports.
+    /// Returns `None` if an annotation requires an unimportable or shadowed module import.
+    fn resolve_parts(&mut self, parts: &[AnnotationPart]) -> Option<String> {
+        let current_module = self.handle.module();
+        let mut direct_imports = Vec::<(ModuleName, ModuleName, String)>::new();
+        for (module, head) in self
+            .import_tracker
+            .direct_import_candidates(parts, current_module)
+        {
+            let Some(module_handle) = self
+                .transaction
+                .import_handle(self.handle, module, None)
+                .finding()
+            else {
+                continue;
+            };
+            let name = Name::new(&head);
+            if !self
+                .transaction
+                .get_exports(&module_handle)
+                .contains_key(&name)
+                || self
+                    .transaction
+                    .builtin_module_for_name(self.handle, &name)
+                    .is_some()
+            {
+                continue;
+            }
+            let import_module = if module.is_importable() {
+                module
+            } else if let Some(relative) = ModuleName::relative_module_name_between(
+                self.handle.path().as_path(),
+                module_handle.path().as_path(),
+            ) {
+                relative
+            } else {
+                continue;
+            };
+            direct_imports.push((module, import_module, head));
+        }
+        let direct_refs: Vec<(ModuleName, &str)> = direct_imports
+            .iter()
+            .map(|(module, _, head)| (*module, head.as_str()))
+            .collect();
+        let (text, missing_modules) =
+            self.import_tracker
+                .resolve_annotation(parts, current_module, &direct_refs)?;
+        for module in &missing_modules {
+            let module_head = module.as_str().split('.').next().unwrap_or("");
+            if !module.is_importable()
+                || direct_imports
+                    .iter()
+                    .any(|(_, _, head)| head == module_head)
+                || self
+                    .transaction
+                    .import_handle(self.handle, *module, None)
+                    .finding()
+                    .is_none()
+            {
+                return None;
+            }
+        }
+        for (module, import_module, head) in direct_imports {
+            self.import_tracker
+                .add_generated_from_import(module, head.clone());
+            self.from_imports
+                .entry(import_module.as_str().to_owned())
+                .or_default()
+                .insert(head);
+        }
+        for module in missing_modules {
+            self.import_tracker.add_generated_module_import(module);
+            self.module_imports.insert(module.as_str().to_owned());
+        }
+        Some(text)
+    }
+
+    fn resolve_incomplete(&mut self) -> String {
+        self.resolve_parts(&[incomplete_part()])
+            .unwrap_or_else(|| "Incomplete".to_owned())
+    }
+
+    fn resolve_class_var_type(&mut self, inner: &str) -> String {
+        let class_var = self
+            .resolve_parts(&[typing_part("ClassVar")])
+            .unwrap_or_else(|| "ClassVar".to_owned());
+        format!("{class_var}[{inner}]")
     }
 }
 
@@ -459,12 +643,11 @@ fn format_param_type(param: &Param, ctx: &mut ExtractionContext) -> Option<Strin
 
 /// Returns `Incomplete` for Any and unresolvable types.
 fn format_type(ty: &Type, ctx: &mut ExtractionContext) -> Option<String> {
-    Some(format_annotation(
-        ctx.type_env,
-        ty,
-        &mut ctx.typing_imports,
-        &mut ctx.uses_incomplete,
-    ))
+    let parts = format_annotation_parts(ctx.type_env, ty);
+    Some(
+        ctx.resolve_parts(&parts)
+            .unwrap_or_else(|| ctx.resolve_incomplete()),
+    )
 }
 
 /// Uses source text for simple literals, `...` for everything else.
@@ -956,14 +1139,12 @@ fn extract_assign_name(
 
     // Keep assignments without inferred types when no literal value is available.
     if annotation.is_none() && value.is_none() {
-        ctx.uses_incomplete = true;
-        annotation = Some("Incomplete".to_owned());
+        annotation = Some(ctx.resolve_incomplete());
     }
 
     // A bare assignment in a class body is an implicit class variable.
     if in_class && let Some(ann) = &annotation {
-        ctx.typing_imports.insert("ClassVar");
-        annotation = Some(format!("ClassVar[{ann}]"));
+        annotation = Some(ctx.resolve_class_var_type(ann));
     }
 
     Some(StubVariable {
@@ -1178,20 +1359,23 @@ mod tests {
             ),
         ] {
             let mut ctx = ExtractionContext {
+                transaction: &transaction,
+                handle: &handle,
                 answers: &answers,
                 type_env: &type_env,
                 module_info: &module_info,
                 config: &config,
-                uses_incomplete: false,
-                typing_imports: BTreeSet::new(),
+                import_tracker: build_import_tracker(&transaction, &handle, &ast),
+                module_imports: BTreeSet::new(),
+                from_imports: BTreeMap::new(),
                 function_map: &HashMap::new(),
                 dunder_all: &None,
             };
             let items = extract_stmts(&if_stmt.body, &mut ctx, in_class, false);
             let stub = ModuleStub {
                 items,
-                uses_incomplete: ctx.uses_incomplete,
-                typing_imports: ctx.typing_imports,
+                module_imports: ctx.module_imports,
+                from_imports: ctx.from_imports,
             };
             pretty_assertions::assert_str_eq!(expected, emit_stub(&stub));
         }

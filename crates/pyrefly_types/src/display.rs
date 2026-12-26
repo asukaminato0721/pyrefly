@@ -1738,7 +1738,9 @@ impl<'a> TypeDisplayContext<'a> {
                 if self.always_display_builtins_module_name {
                     output.write_str("builtins.")?;
                 }
-                output.write_str("type[Any]")
+                output.write_str("type[")?;
+                self.maybe_fmt_with_module("typing", "Any", output)?;
+                output.write_str("]")
             }
             Type::Type(ty) | Type::LiteralAlias(ty) => {
                 if self.always_display_builtins_module_name {
@@ -1748,9 +1750,17 @@ impl<'a> TypeDisplayContext<'a> {
                 self.fmt_helper_generic(ty, false, output)?;
                 output.write_str("]")
             }
-            Type::TypeForm(inner) if inner.is_any() => output.write_str("TypeForm[Any]"),
+            Type::TypeForm(inner) if inner.is_any() => {
+                let qname = self.get_special_form_qname("TypeForm");
+                output.write_special_form("TypeForm", qname)?;
+                output.write_str("[")?;
+                self.maybe_fmt_with_module("typing", "Any", output)?;
+                output.write_str("]")
+            }
             Type::TypeForm(ty) => {
-                output.write_str("TypeForm[")?;
+                let qname = self.get_special_form_qname("TypeForm");
+                output.write_special_form("TypeForm", qname)?;
+                output.write_str("[")?;
                 self.fmt_helper_generic(ty, false, output)?;
                 output.write_str("]")
             }
@@ -1789,15 +1799,12 @@ impl<'a> TypeDisplayContext<'a> {
             Type::Concatenate(args, pspec) => {
                 self.maybe_fmt_with_module("typing", "Concatenate", output)?;
                 output.write_str("[")?;
-                write!(
-                    output,
-                    "{}",
-                    commas_iter(|| args
-                        .iter()
-                        .map(|x| x.ty())
-                        .chain([&**pspec])
-                        .map(|t| t.display_with(self.env)))
-                )?;
+                for (i, t) in args.iter().map(|x| x.ty()).chain([&**pspec]).enumerate() {
+                    if i > 0 {
+                        output.write_str(", ")?;
+                    }
+                    self.fmt_helper_generic(t, false, output)?;
+                }
                 output.write_str("]")
             }
             Type::Module(m) => {
@@ -3037,6 +3044,18 @@ pub(crate) mod tests {
             ty.get_annotation_parts(&env),
             vec![
                 AnnotationPart::Text("tuple[".to_owned()),
+                AnnotationPart::Reference {
+                    module: ModuleName::from_str("typing"),
+                    name: "Any".to_owned(),
+                },
+                AnnotationPart::Text("]".to_owned()),
+            ]
+        );
+        let type_any = Type::type_of(Type::any_explicit());
+        assert_eq!(
+            type_any.get_annotation_parts(&env),
+            vec![
+                AnnotationPart::Text("type[".to_owned()),
                 AnnotationPart::Reference {
                     module: ModuleName::from_str("typing"),
                     name: "Any".to_owned(),

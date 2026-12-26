@@ -259,6 +259,10 @@ class BaseModel:
     fn test_stubgen_dataframe_uses_plain_class() {
         let actual = run_stubgen_polars("import polars as pl\ndf = pl.DataFrame({\"a\": [1]})\n");
         assert!(
+            actual.contains("from polars.dataframe.frame import DataFrame"),
+            "the plain class import must be added, got:\n{actual}"
+        );
+        assert!(
             actual.contains("df: DataFrame"),
             "expected a plain class annotation, got:\n{actual}"
         );
@@ -299,8 +303,437 @@ class BaseModel:
         let actual = run_stubgen_inner(&mut t, includes, &config);
 
         assert!(
+            actual.contains("from dep import Widget"),
+            "an inferred type from an imported module must import the class, got:\n{actual}"
+        );
+        assert!(
             actual.contains("widget: Widget"),
             "an inferred type from an imported module should name the class, got:\n{actual}"
+        );
+    }
+
+    /// Run stubgen on `target_module` in a multi-file package layout, where `files`
+    /// maps `(module_name, relative_path, source)`.
+    fn run_stubgen_package(files: &[(&str, &str, &str)], target_rel_path: &str) -> String {
+        let config = ExtractConfig {
+            include_private: false,
+            include_docstrings: false,
+        };
+        let tdir = tempfile::tempdir().unwrap();
+        let mut t = TestEnv::new();
+        let mut target_path = None;
+        for &(module_name, rel_path, content) in files {
+            let full_path = tdir.path().join(rel_path);
+            if let Some(parent) = full_path.parent() {
+                fs_anyhow::create_dir_all(parent).unwrap();
+            }
+            fs_anyhow::write(&full_path, content).unwrap();
+            if rel_path == target_rel_path {
+                target_path = Some(full_path.clone());
+            }
+            t.add_real_path(module_name, full_path);
+        }
+        let target = target_path.expect("target_rel_path must appear in files");
+        let includes = Globs::new(vec![target.display().to_string()]).unwrap();
+        run_stubgen_inner(&mut t, includes, &config)
+    }
+
+    /// Regression test for <https://github.com/pyrefly-org/pyrefly/issues/5318>:
+    /// types referenced only in inferred annotations are either qualified through an
+    /// existing module import or imported directly, so consumers resolve real types.
+    #[test]
+    fn test_stubgen_inferred_external_imports_and_qualification() {
+        let dep_src = r#"
+class Widget: ...
+
+def make() -> Widget:
+    return Widget()
+"#;
+        let input_src = r#"
+import logging
+import re
+
+from pkg.dep import make
+
+logger = logging.getLogger(__name__)
+PAT = re.compile("a+")
+widget = make()
+"#;
+        let actual = run_stubgen_package(
+            &[
+                ("pkg", "pkg/__init__.py", ""),
+                ("pkg.dep", "pkg/dep.py", dep_src),
+                ("pkg.input", "pkg/input.py", input_src),
+            ],
+            "pkg/input.py",
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+from pkg.dep import Widget
+
+import logging
+import re
+from pkg.dep import make
+
+logger: logging.Logger
+PAT: re.Pattern[str]
+widget: Widget
+"#
+            .trim(),
+            actual.trim(),
+        );
+
+        // Verify a consumer importing the generated stub resolves the real types (not Unknown).
+        let mut consumer_env = TestEnv::new();
+        consumer_env.add("pkg", "");
+        consumer_env.add("pkg.dep", dep_src);
+        consumer_env.add_with_path("pkg.input", "pkg/input.pyi", &actual);
+        consumer_env.add(
+            "consumer",
+            r#"
+import logging
+import re
+from typing import assert_type
+from pkg.dep import Widget
+from pkg.input import PAT, logger, widget
+
+assert_type(logger, logging.Logger)
+assert_type(PAT, re.Pattern[str])
+assert_type(widget, Widget)
+"#,
+        );
+        let (state, handle) = consumer_env.to_state();
+        let errors = state.transaction().get_errors([&handle("consumer")]);
+        let collected = errors.collect_errors();
+        let shown: Vec<_> = collected.shown().collect();
+        assert!(
+            shown.is_empty(),
+            "consumer of generated stub should have no type errors, got: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn test_stubgen_inferred_imports_stdlib_typing_and_nested() {
+        let dep_src = r#"
+from datetime import date
+from decimal import Decimal
+from enum import Enum
+from queue import Queue
+from typing import Any, Iterable, Literal, Mapping
+
+class Color(Enum):
+    RED = 1
+
+class Outer:
+    class Inner:
+        pass
+
+def get_decimal() -> Decimal: ...
+def get_date() -> date: ...
+def get_queue() -> Queue[int]: ...
+def get_any_list() -> list[Any]: ...
+def get_any_type() -> type[Any]: ...
+def get_mapping() -> Mapping[str, int]: ...
+def get_iterable() -> Iterable[str]: ...
+def get_red() -> Literal[Color.RED]: ...
+def get_inner() -> Outer.Inner: ...
+def transform(x: Decimal) -> Outer.Inner: ...
+"#;
+        let input_src = r#"
+from dep import (
+    get_any_list,
+    get_any_type,
+    get_date,
+    get_decimal,
+    get_inner,
+    get_iterable,
+    get_mapping,
+    get_queue,
+    get_red,
+    transform,
+)
+
+d = get_decimal()
+day = get_date()
+q = get_queue()
+xs = get_any_list()
+cls = get_any_type()
+m = get_mapping()
+it = get_iterable()
+c = get_red()
+inner = get_inner()
+fn = transform
+"#;
+        let actual = run_stubgen_package(
+            &[("dep", "dep.py", dep_src), ("input", "input.py", input_src)],
+            "input.py",
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+from datetime import date
+from decimal import Decimal
+from dep import Color, Outer
+from queue import Queue
+from typing import Any, Callable, Iterable, Literal, Mapping
+
+from dep import (
+    get_any_list,
+    get_any_type,
+    get_date,
+    get_decimal,
+    get_inner,
+    get_iterable,
+    get_mapping,
+    get_queue,
+    get_red,
+    transform,
+)
+
+d: Decimal
+day: date
+q: Queue[int]
+xs: list[Any]
+cls: type[Any]
+m: Mapping[str, int]
+it: Iterable[str]
+c: Literal[Color.RED]
+inner: Outer.Inner
+fn: Callable[[Decimal], Outer.Inner]
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
+
+    #[test]
+    fn test_stubgen_inferred_imports_reuse_existing_aliases_and_reexports() {
+        let dep_src = r#"
+class Widget: ...
+class Extra: ...
+class Other: ...
+
+def make_widget() -> Widget: ...
+def make_extra() -> Extra: ...
+def make_other() -> Other: ...
+"#;
+        let pkg_init = "from pkg.dep import Extra as Extra\n";
+        let input_src = r#"
+import logging as log
+from collections.abc import Mapping
+from typing import Literal, TYPE_CHECKING
+from pkg import Extra, dep as d
+from pkg.dep import Widget as W, make_extra, make_other, make_widget
+
+if TYPE_CHECKING:
+    from pkg.dep import Other
+
+def pass_mapping(x: Mapping[str, int]):
+    return x
+
+logger = log.getLogger(__name__)
+widget = make_widget()
+extra = make_extra()
+other = make_other()
+flag = True
+"#;
+        let actual = run_stubgen_package(
+            &[
+                ("pkg", "pkg/__init__.py", pkg_init),
+                ("pkg.dep", "pkg/dep.py", dep_src),
+                ("pkg.input", "pkg/input.py", input_src),
+            ],
+            "pkg/input.py",
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+import logging as log
+from collections.abc import Mapping
+from typing import Literal, TYPE_CHECKING
+from pkg import Extra, dep as d
+from pkg.dep import Widget as W, make_extra, make_other, make_widget
+from pkg.dep import Other
+
+
+def pass_mapping(x: Mapping[str, int]) -> Mapping[str, int]: ...
+
+
+logger: log.Logger
+widget: W
+extra: Extra
+other: Other
+flag: Literal[True] = True
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
+
+    #[test]
+    fn test_stubgen_inferred_imports_collisions_and_fallbacks() {
+        let foo_src = r#"
+class Value: ...
+class Shared: ...
+class list: ...
+
+def make_foo() -> Value: ...
+def make_foo_shared() -> Shared: ...
+def make_list() -> list: ...
+"#;
+        let bar_src = r#"
+class Value: ...
+class Shared: ...
+
+def make_bar() -> Value: ...
+def make_bar_shared() -> Shared: ...
+"#;
+        let dep_src = r#"
+class Widget: ...
+
+def make_widget() -> Widget: ...
+"#;
+        let input_src = r#"
+from foo import make_foo, make_foo_shared, make_list
+from bar import make_bar, make_bar_shared
+from dep import make_widget
+
+class Widget:
+    pass
+
+a = make_foo()
+b = make_bar()
+c = make_widget()
+d = make_list()
+
+def make_union(flag: bool):
+    if flag:
+        return make_foo_shared()
+    return make_bar_shared()
+
+def make_local():
+    class Local:
+        pass
+    return Local()
+"#;
+        let actual = run_stubgen_package(
+            &[
+                ("foo", "foo.py", foo_src),
+                ("bar", "bar.py", bar_src),
+                ("dep", "dep.py", dep_src),
+                ("input", "input.py", input_src),
+            ],
+            "input.py",
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+import bar
+import dep
+import foo
+from foo import Value
+from _typeshed import Incomplete
+
+from foo import make_foo, make_foo_shared, make_list
+from bar import make_bar, make_bar_shared
+from dep import make_widget
+
+
+class Widget:
+    ...
+
+
+a: Value
+b: bar.Value
+c: dep.Widget
+d: foo.list
+
+
+def make_union(flag: bool) -> bar.Shared | foo.Shared: ...
+
+
+def make_local() -> Incomplete: ...
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
+
+    #[test]
+    fn test_stubgen_inferred_imports_double_collision_falls_back_to_incomplete() {
+        let dep_src = r#"
+class Widget: ...
+
+def make_widget() -> Widget: ...
+"#;
+        // Both `Widget` and `dep` are bound at module scope, so neither `from dep import Widget`
+        // nor `import dep` can be added safely.
+        let input_src = r#"
+from dep import make_widget
+
+dep = 1
+
+class Widget:
+    pass
+
+w = make_widget()
+"#;
+        let actual = run_stubgen_package(
+            &[("dep", "dep.py", dep_src), ("input", "input.py", input_src)],
+            "input.py",
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+from typing import Literal
+from _typeshed import Incomplete
+
+from dep import make_widget
+
+dep: Literal[1] = 1
+
+
+class Widget:
+    ...
+
+
+w: Incomplete
+"#
+            .trim(),
+            actual.trim(),
+        );
+    }
+
+    #[test]
+    fn test_stubgen_inferred_imports_relative() {
+        let dep_src = r#"
+class Widget: ...
+class Gadget: ...
+
+def make_widget() -> Widget: ...
+def make_gadget() -> Gadget: ...
+"#;
+        let input_src = r#"
+from .dep import Gadget, make_gadget, make_widget
+
+widget = make_widget()
+gadget = make_gadget()
+"#;
+        let actual = run_stubgen_package(
+            &[
+                ("pkg", "pkg/__init__.py", ""),
+                ("pkg.dep", "pkg/dep.py", dep_src),
+                ("pkg.input", "pkg/input.py", input_src),
+            ],
+            "pkg/input.py",
+        );
+        pretty_assertions::assert_str_eq!(
+            r#"
+from pkg.dep import Widget
+
+from .dep import Gadget, make_gadget, make_widget
+
+widget: Widget
+gadget: Gadget
+"#
+            .trim(),
+            actual.trim(),
         );
     }
 

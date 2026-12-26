@@ -11,7 +11,7 @@ mod epoch;
 pub(crate) mod errors;
 pub(crate) mod ide;
 mod import_cycles;
-mod import_tracker;
+pub(crate) mod import_tracker;
 pub(crate) mod load;
 pub(crate) mod loader;
 pub(crate) mod lsp;

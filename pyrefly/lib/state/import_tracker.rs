@@ -59,57 +59,111 @@ impl ImportTracker {
                 .map(|name| name.as_str().to_owned()),
         );
         for stmt in &ast.body {
-            match stmt {
-                Stmt::Import(stmt_import) => {
-                    for alias in &stmt_import.names {
-                        let module = ModuleName::from_str(alias.name.as_str());
-                        if let Some(asname) = &alias.asname {
-                            tracker.alias_modules.insert(module, asname.id.to_string());
-                        } else {
-                            tracker.canonical_modules.insert(module);
-                        }
-                    }
-                }
-                Stmt::ImportFrom(stmt_import_from) => {
-                    let module = if stmt_import_from.level == 0 {
-                        let Some(module) = &stmt_import_from.module else {
-                            continue;
-                        };
-                        ModuleName::from_str(module.as_str())
-                    } else {
-                        let suffix = stmt_import_from
-                            .module
-                            .as_ref()
-                            .map(|module| Name::new(module.as_str()));
-                        let Some(module) = current_module.new_maybe_relative(
-                            is_init,
-                            stmt_import_from.level,
-                            suffix.as_ref(),
-                        ) else {
-                            continue;
-                        };
-                        module
-                    };
-                    for alias in &stmt_import_from.names {
-                        let name = alias.name.as_str();
-                        if name != "*" {
-                            let local = alias
-                                .asname
-                                .as_ref()
-                                .map(|id| id.id.to_string())
-                                .unwrap_or_else(|| name.to_owned());
-                            tracker
-                                .imported_names
-                                .entry(module)
-                                .or_default()
-                                .insert(name.to_owned(), local);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            tracker.record_import_stmt(stmt, current_module, is_init);
         }
         tracker
+    }
+
+    /// Record a top-level import statement (or one flattened into module scope).
+    pub(crate) fn record_import_stmt(
+        &mut self,
+        stmt: &Stmt,
+        current_module: ModuleName,
+        is_init: bool,
+    ) {
+        match stmt {
+            Stmt::Import(stmt_import) => {
+                for alias in &stmt_import.names {
+                    let module = ModuleName::from_str(alias.name.as_str());
+                    if let Some(asname) = &alias.asname {
+                        self.alias_modules.insert(module, asname.id.to_string());
+                    } else {
+                        self.canonical_modules.insert(module);
+                    }
+                }
+            }
+            Stmt::ImportFrom(stmt_import_from) => {
+                let module = if stmt_import_from.level == 0 {
+                    let Some(module) = &stmt_import_from.module else {
+                        return;
+                    };
+                    ModuleName::from_str(module.as_str())
+                } else {
+                    let suffix = stmt_import_from
+                        .module
+                        .as_ref()
+                        .map(|module| Name::new(module.as_str()));
+                    let Some(module) = current_module.new_maybe_relative(
+                        is_init,
+                        stmt_import_from.level,
+                        suffix.as_ref(),
+                    ) else {
+                        return;
+                    };
+                    module
+                };
+                for alias in &stmt_import_from.names {
+                    let name = alias.name.as_str();
+                    if name != "*" {
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .map(|id| id.id.to_string())
+                            .unwrap_or_else(|| name.to_owned());
+                        self.imported_names
+                            .entry(module)
+                            .or_default()
+                            .insert(name.to_owned(), local);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Snapshot of all `(source_module, imported_name, local_name)` entries from `from` imports.
+    pub(crate) fn imported_name_entries(&self) -> Vec<(ModuleName, String, String)> {
+        self.imported_names
+            .iter()
+            .flat_map(|(module, names)| {
+                names
+                    .iter()
+                    .map(|(name, local)| (*module, name.clone(), local.clone()))
+            })
+            .collect()
+    }
+
+    /// Record that an existing local import also provides `(defining_module, defining_name)`
+    /// via re-export, without overriding any direct import already recorded for that pair.
+    pub(crate) fn record_reexported_name(
+        &mut self,
+        defining_module: ModuleName,
+        defining_name: String,
+        local_name: String,
+    ) {
+        self.imported_names
+            .entry(defining_module)
+            .or_default()
+            .entry(defining_name)
+            .or_insert(local_name);
+    }
+
+    /// Record a generated `from <module> import <name>` so subsequent annotations reuse it
+    /// and avoid binding the same local name from a different module.
+    pub(crate) fn add_generated_from_import(&mut self, module: ModuleName, name: String) {
+        self.imported_names
+            .entry(module)
+            .or_default()
+            .insert(name.clone(), name.clone());
+        self.module_scope_names.insert(name);
+    }
+
+    /// Record a generated `import <module>` so subsequent annotations reuse it and avoid
+    /// colliding with its top-level package name.
+    pub(crate) fn add_generated_module_import(&mut self, module: ModuleName) {
+        self.canonical_modules.insert(module);
+        self.module_scope_names
+            .insert(split_head(module.as_str()).0.to_owned());
     }
 
     /// The name a `from <module> import ...` would have to bind to render this
@@ -531,5 +585,42 @@ mod tests {
             .unwrap();
         assert_eq!(text, "foo.child.C");
         assert!(missing.contains(&ModuleName::from_str("foo.child")));
+    }
+
+    #[test]
+    fn generated_imports_are_reused_and_prevent_cross_annotation_collisions() {
+        let current_module = ModuleName::from_str("current");
+        let mut tracker = import_tracker("", current_module);
+        tracker.add_generated_from_import(ModuleName::from_str("foo"), "Value".to_owned());
+
+        // Same module reuses the generated direct import without adding another.
+        assert_eq!(
+            tracker.direct_import_candidates(&[reference("foo", "Value")], current_module),
+            Vec::new()
+        );
+        let (text, missing) = tracker
+            .resolve_annotation(&[reference("foo", "Value")], current_module, &[])
+            .unwrap();
+        assert_eq!(text, "Value");
+        assert!(missing.is_empty());
+
+        // Different module with the same name cannot bind `Value`, so it qualifies instead.
+        assert_eq!(
+            tracker.direct_import_candidates(&[reference("bar", "Value")], current_module),
+            Vec::new()
+        );
+        let (text, missing) = tracker
+            .resolve_annotation(&[reference("bar", "Value")], current_module, &[])
+            .unwrap();
+        assert_eq!(text, "bar.Value");
+        assert!(missing.contains(&ModuleName::from_str("bar")));
+
+        // Once `import bar` is recorded, other names from `bar` reuse it too.
+        tracker.add_generated_module_import(ModuleName::from_str("bar"));
+        let (text, missing) = tracker
+            .resolve_annotation(&[reference("bar", "Other")], current_module, &[])
+            .unwrap();
+        assert_eq!(text, "bar.Other");
+        assert!(missing.is_empty());
     }
 }

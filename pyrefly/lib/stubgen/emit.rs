@@ -18,7 +18,7 @@ use crate::stubgen::extract::StubVariable;
 pub(crate) fn emit_stub(stub: &ModuleStub) -> String {
     let mut out = String::new();
     let has_future_imports = stub.items.iter().any(is_future_import);
-    let has_generated_imports = !stub.typing_imports.is_empty() || stub.uses_incomplete;
+    let has_generated_imports = !stub.module_imports.is_empty() || !stub.from_imports.is_empty();
 
     for item in &stub.items {
         if let StubItem::Import(imp) = item
@@ -33,16 +33,23 @@ pub(crate) fn emit_stub(stub: &ModuleStub) -> String {
         out.push('\n');
     }
 
-    if !stub.typing_imports.is_empty() {
-        let names = stub.typing_imports.iter().copied().collect::<Vec<_>>();
-        out.push_str(&format!("from typing import {}\n", names.join(", ")));
+    for module in &stub.module_imports {
+        out.push_str(&format!("import {module}\n"));
     }
 
-    if stub.uses_incomplete {
-        out.push_str("from _typeshed import Incomplete\n");
+    // Emit `_typeshed` after regular modules so stub-only fallback imports stay at the end
+    // of the generated import block.
+    for (module, names) in stub
+        .from_imports
+        .iter()
+        .filter(|(module, _)| module.as_str() != "_typeshed")
+        .chain(stub.from_imports.get_key_value("_typeshed"))
+    {
+        let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+        out.push_str(&format!("from {module} import {}\n", names.join(", ")));
     }
 
-    if !stub.typing_imports.is_empty() || stub.uses_incomplete {
+    if has_generated_imports {
         out.push('\n');
     }
 
