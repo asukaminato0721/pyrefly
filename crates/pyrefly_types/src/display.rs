@@ -139,9 +139,10 @@ impl QNameInfo {
         &self,
         qname: &QName,
         position: DeclarationPosition,
+        needs_qualification: bool,
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
-        if !self.needs_qualification(qname) {
+        if !needs_qualification {
             return qname.fmt_name(f);
         }
         qname.fmt_with_module(f)?;
@@ -187,6 +188,7 @@ pub struct TypeDisplayContext<'a> {
     /// Reads the definition data of the types being displayed.
     env: &'a dyn TypeEnv,
     qnames: SmallMap<Name, QNameInfo>,
+    references: SmallMap<Name, SmallSet<ModuleName>>,
     /// Display mode for formatting
     lsp_display_mode: LspDisplayMode,
     always_display_module_name: bool,
@@ -215,6 +217,7 @@ impl<'a> TypeDisplayContext<'a> {
         let mut res = Self {
             env,
             qnames: SmallMap::new(),
+            references: SmallMap::new(),
             lsp_display_mode: LspDisplayMode::default(),
             always_display_module_name: false,
             always_display_builtins_module_name: false,
@@ -258,30 +261,46 @@ impl<'a> TypeDisplayContext<'a> {
         }
     }
 
+    fn add_reference(&mut self, module: ModuleName, name: &Name) {
+        self.references
+            .entry(name.clone())
+            .or_default()
+            .insert(module);
+    }
+
     pub fn add(&mut self, t: &'a Type) {
-        self.add_names(t, true);
+        self.add_names(t, true, true);
     }
 
     /// Record the names in `t`. `type_variables` is false in the declared default of a legacy type
     /// parameter, whose type variables are displayed as the type parameters they stand for, which
-    /// need no name.
-    fn add_names<'b>(&mut self, t: &'b Type, type_variables: bool)
+    /// need no name. `is_toplevel` marks a root type whose top-level union will be expanded rather
+    /// than shown by its alias name.
+    fn add_names<'b>(&mut self, t: &'b Type, type_variables: bool, is_toplevel: bool)
     where
         'a: 'b,
     {
         let env = self.env;
         let mut restrictions = Vec::new();
         let mut defaults = Vec::new();
-        t.universe(&mut |t| {
-            if let Type::DataFrame(schema) = t {
+        t.universe(&mut |node| {
+            if !(is_toplevel && std::ptr::eq(node, t))
+                && let Type::Union(union) = node
+                && let Some(display) = union.display()
+                && display.name.0 != ModuleName::unknown()
+                && display.extras(&union.members).is_some()
+            {
+                self.add_reference(display.name.0, &display.name.1);
+            }
+            if let Type::DataFrame(schema) = node {
                 self.add_qname(schema.underlying.qname(env));
             }
-            if let Type::Series(schema) = t {
+            if let Type::Series(schema) = node {
                 self.add_qname(schema.underlying.qname(env));
             }
             // A singledispatch dispatcher is displayed as its backing `_SingleDispatchCallable`
             // class, so that class needs a registered qname to display unqualified.
-            if let Type::Function(func) = t
+            if let Type::Function(func) = node
                 && let FunctionKind::CallbackProtocol(cls) = &func.metadata.kind
                 && matches!(
                     cls.known(),
@@ -293,13 +312,13 @@ impl<'a> TypeDisplayContext<'a> {
             {
                 self.add_qname(cls.qname(env));
             }
-            if let Some(qname) = declared(t, env) {
+            if let Some(qname) = declared(node, env) {
                 if type_variables {
                     self.add_qname(qname);
                 }
-            } else if let Type::Sentinel(t) = t {
-                self.add_qname(&t.qname(env));
-            } else if let Some(qname) = t.qname(env) {
+            } else if let Type::Sentinel(s) = node {
+                self.add_qname(&s.qname(env));
+            } else if let Some(qname) = node.qname(env) {
                 self.add_qname(qname);
             }
             // Type parameters are displayed with their bounds and defaults, which the type does
@@ -314,15 +333,15 @@ impl<'a> TypeDisplayContext<'a> {
                     defaults.extend(q.default(env).map(|t| (t, !legacy)));
                 }
             };
-            if let Type::Quantified(q) | Type::QuantifiedValue(q) = t {
+            if let Type::Quantified(q) | Type::QuantifiedValue(q) = node {
                 add_bounds_and_default(q);
             }
-            if let Type::Forall(forall) = t {
+            if let Type::Forall(forall) = node {
                 for q in forall.tparams.iter() {
                     add_bounds_and_default(q);
                 }
             }
-            if let Type::SuperInstance(s) = t {
+            if let Type::SuperInstance(s) = node {
                 let (cls, obj) = &**s;
                 self.add_qname(cls.qname(env));
                 let obj_qname = match obj {
@@ -333,10 +352,10 @@ impl<'a> TypeDisplayContext<'a> {
         });
         // Each type parameter's bounds and default are added once, so this terminates.
         for t in restrictions.iter().flat_map(|x| x.as_types()) {
-            self.add_names(t, true);
+            self.add_names(t, true, false);
         }
         for (t, type_variables) in defaults {
-            self.add_names(t, type_variables);
+            self.add_names(t, type_variables, false);
         }
     }
 
@@ -346,6 +365,9 @@ impl<'a> TypeDisplayContext<'a> {
         let fake_module = ModuleName::from_str("__pyrefly__type__display__context__");
         for c in self.qnames.values_mut() {
             c.info.insert(fake_module, None);
+        }
+        for modules in self.references.values_mut() {
+            modules.insert(fake_module);
         }
         self.always_display_module_name = true;
         self.always_display_builtins_module_name = true;
@@ -375,6 +397,11 @@ impl<'a> TypeDisplayContext<'a> {
                     .any(|module| unqualified_modules.contains(module))
             {
                 c.info.insert(fake_module, None);
+            }
+        }
+        for modules in self.references.values_mut() {
+            if modules.len() == 1 && !modules.iter().any(|m| unqualified_modules.contains(m)) {
+                modules.insert(fake_module);
             }
         }
     }
@@ -417,10 +444,33 @@ impl<'a> TypeDisplayContext<'a> {
     }
 
     pub(crate) fn qname_needs_module(&self, qname: &QName) -> bool {
+        if !self.always_display_expanded_unions
+            && self
+                .references
+                .get(qname.id())
+                .is_some_and(|modules| modules.iter().any(|module| *module != qname.module_name()))
+        {
+            return true;
+        }
         match self.qnames.get(qname.id()) {
             Some(info) => info.needs_qualification(qname),
             None => true,
         }
+    }
+
+    fn reference_needs_module(&self, module: ModuleName, name: &Name) -> bool {
+        if self.always_display_module_name {
+            return true;
+        }
+        let reference_conflict = self
+            .references
+            .get(name)
+            .is_some_and(|modules| modules.len() != 1 || !modules.contains(&module));
+        let qname_conflict = self
+            .qnames
+            .get(name)
+            .is_some_and(|info| info.info.len() != 1 || !info.info.contains_key(&module));
+        reference_conflict || qname_conflict
     }
 
     /// Get the QName for a special form, enabling go-to-definition functionality.
@@ -628,9 +678,10 @@ impl<'a> TypeDisplayContext<'a> {
         position: DeclarationPosition<'_>,
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
+        let needs_qualification = self.qname_needs_module(qname);
         match self.qnames.get(qname.id()) {
-            Some(info) => info.fmt(qname, position, f),
-            None => QNameInfo::qualified().fmt(qname, position, f), // we should not get here, if we do, be safe
+            Some(info) => info.fmt(qname, position, needs_qualification, f),
+            None => QNameInfo::qualified().fmt(qname, position, true, f), // we should not get here, if we do, be safe
         }
     }
 
@@ -1518,7 +1569,7 @@ impl<'a> TypeDisplayContext<'a> {
                     && let Some(extras) = display.extras(&u.members) =>
             {
                 let (module, name) = &display.name;
-                if self.always_display_module_name && *module != ModuleName::unknown() {
+                if *module != ModuleName::unknown() && self.reference_needs_module(*module, name) {
                     output.write_reference(*module, name.as_ref())?;
                 } else {
                     output.write_str(name.as_str())?;
@@ -3175,6 +3226,75 @@ pub(crate) mod tests {
             narrowed.display_with(&env).to_string(),
             "type[None | Extra]"
         );
+    }
+
+    #[test]
+    fn test_display_union_alias_qualification_plain_and_lsp() {
+        let env = TestTypeEnv::new();
+        let make_alias = |module: &str, extra: Type| {
+            let mut base = Union::new(vec![Type::None, Type::LiteralString(LitStyle::Implicit)]);
+            base.set_alias(Some((ModuleName::from_str(module), Name::new_static("TA"))));
+            Type::type_of(Type::Union(Box::new(Union::with_display(
+                vec![Type::None, Type::LiteralString(LitStyle::Implicit), extra],
+                base.display().cloned(),
+            ))))
+        };
+        let a_alias = make_alias("m1", Type::Ellipsis);
+        let b_alias = make_alias("m2", Type::any_explicit());
+        let cls = Type::ClassType(ClassType::new(
+            fake_class(&env, "TA", "m1", 0),
+            TArgs::default(),
+        ));
+        let lsp_text = |ctx: &TypeDisplayContext, ty: &Type| -> String {
+            ctx_parts(ctx, ty)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect()
+        };
+
+        // Two distinct aliases with the same name qualify in both plain text and LSP output.
+        let ctx = TypeDisplayContext::new(&env, &[&a_alias, &b_alias]);
+        assert_eq!(ctx.display(&a_alias).to_string(), "type[m1.TA | ...]");
+        assert_eq!(ctx.display(&b_alias).to_string(), "type[m2.TA | Any]");
+        assert_eq!(lsp_text(&ctx, &a_alias), "type[m1.TA | ...]");
+        assert_eq!(lsp_text(&ctx, &b_alias), "type[m2.TA | Any]");
+
+        // Class-versus-alias collision qualifies both in plain text and Hover LSP output.
+        let mut ctx = TypeDisplayContext::new(&env, &[&cls, &b_alias]);
+        assert_eq!(ctx.display(&cls).to_string(), "m1.TA");
+        assert_eq!(ctx.display(&b_alias).to_string(), "type[m2.TA | Any]");
+        ctx.set_lsp_display_mode(LspDisplayMode::Hover);
+        assert_eq!(ctx.display(&cls).to_string(), "m1.TA");
+        assert_eq!(ctx.display(&b_alias).to_string(), "type[m2.TA | Any]");
+        assert_eq!(lsp_text(&ctx, &b_alias), "type[m2.TA | Any]");
+
+        // A top-level union is expanded, so its hidden alias name does not qualify a class.
+        let mut toplevel_union =
+            Union::new(vec![Type::None, Type::LiteralString(LitStyle::Implicit)]);
+        toplevel_union.set_alias(Some((ModuleName::from_str("m2"), Name::new_static("TA"))));
+        let toplevel_alias = Type::Union(Box::new(toplevel_union));
+        let mut ctx = TypeDisplayContext::new(&env, &[&cls, &toplevel_alias]);
+        assert_eq!(ctx.display(&cls).to_string(), "TA");
+        ctx.set_lsp_display_mode(LspDisplayMode::Hover);
+        assert_eq!(ctx.display(&cls).to_string(), "TA");
+
+        // A stale alias falls back to expansion and does not qualify a same-named class.
+        let mut stale_base = Union::new(vec![Type::None, Type::LiteralString(LitStyle::Implicit)]);
+        stale_base.set_alias(Some((ModuleName::from_str("m2"), Name::new_static("TA"))));
+        let stale_alias = Type::type_of(Type::Union(Box::new(Union::with_display(
+            vec![Type::None, Type::Ellipsis],
+            stale_base.display().cloned(),
+        ))));
+        let ctx = TypeDisplayContext::new(&env, &[&cls, &stale_alias]);
+        assert_eq!(ctx.display(&cls).to_string(), "TA");
+        assert_eq!(ctx.display(&stale_alias).to_string(), "type[None | ...]");
+
+        // When expanded unions are forced, a hidden nested alias does not qualify a class.
+        let mut expanded_ctx = TypeDisplayContext::new(&env, &[&cls, &b_alias]);
+        expanded_ctx.always_display_expanded_unions();
+        assert_eq!(expanded_ctx.display(&cls).to_string(), "TA");
+        expanded_ctx.set_lsp_display_mode(LspDisplayMode::Hover);
+        assert_eq!(expanded_ctx.display(&cls).to_string(), "TA");
     }
 
     #[test]

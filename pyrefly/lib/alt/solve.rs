@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::iter;
+use std::mem;
 use std::sync::Arc;
 
 use dupe::Dupe;
@@ -2302,7 +2303,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let is_literal_alias =
             style != TypeAliasStyle::Scoped && matches!(&ty, Type::LiteralAlias(_));
         let untyped = self.untype_opt(ty.clone(), range, errors);
-        let ty = if let Some(untyped) = untyped {
+        let mut ty = if let Some(untyped) = untyped {
             let validated =
                 self.validate_type_form(untyped, range, TypeFormContext::TypeAlias, errors);
             if validated.is_error() {
@@ -2321,6 +2322,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             );
             return TypeAlias::error(name.clone(), style);
         };
+        // Record the defining module so imports keep the same display identity.
+        if let Type::Union(union) = &mut ty {
+            union.set_alias(Some((self.module().name(), name.clone())));
+        }
         // An Annotated alias is not a class value, even when its metadata has
         // been interpreted as a shape in this declaration.
         let stored_ty = if let Some(metadata) = annotated_metadata {
@@ -2486,6 +2491,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 format!("Type alias `{name}` exceeds the checker's expansion complexity limit"),
             );
         };
+        // Expansion can inline nested unions from inner aliases. Flatten before
+        // snapshotting the outer alias's members so display matching sees flat members.
+        if let Type::Type(inner) | Type::Annotated(inner, _) = ta.as_type_mut()
+            && let Type::Union(union) = inner.as_mut()
+        {
+            if union
+                .members
+                .iter()
+                .any(|m| matches!(m, Type::Union(_) | Type::Never(_)))
+            {
+                **inner = self.unions(mem::take(&mut union.members));
+            }
+            if let Type::Union(union) = inner.as_mut() {
+                union.set_alias(Some((self.module().name(), name.clone())));
+            }
+        }
 
         // Step 2: Check for cyclic self-references after expansion.
         // If a cycle is found, replace the body with an error type to prevent
@@ -9425,9 +9446,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut aliased_type =
                     self.untype_opt_impl(ta.as_type(), range, errors, context, annotated_metadata)?;
                 if let Type::Union(f) = &mut aliased_type {
-                    f.set_alias(
-                        (!ta.is_generic.0).then(|| (self.module().name(), (*ta.name).clone())),
-                    );
+                    if ta.is_generic.0 {
+                        f.set_alias(None);
+                    } else if f.display().is_none() {
+                        f.set_alias(Some((self.module().name(), (*ta.name).clone())));
+                    }
                 }
                 Some(aliased_type)
             }
