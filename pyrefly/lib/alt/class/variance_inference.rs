@@ -162,6 +162,11 @@ impl VarianceRequirement {
             }
         }
     }
+
+    fn compatible(&self) -> bool {
+        self.declared
+            .is_none_or(|declared| declared.union(self.variance) == declared)
+    }
 }
 
 fn declared_variance(param: &Quantified) -> Option<Variance> {
@@ -1028,7 +1033,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && tparams.iter().any(|param| {
                 param.kind() == QuantifiedKind::TypeVar && declared_variance(param).is_some()
             });
-        let incompatible = |declared: Variance, required| declared.union(required) != declared;
         if !protocol
             && !tparams.iter().any(|q| {
                 matches!(
@@ -1054,7 +1058,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // Decide from the snapshot the collection classified against, so the
                 // verdict and the recorded uses cannot disagree.
                 let declared = requirement.declared;
-                let invalid = declared.is_some_and(|declared| incompatible(declared, variance));
+                let invalid = !requirement.compatible();
                 // This is a protocol advice convention, not a constraint on the parameter.
                 let suggested = match variance {
                     Variance::Bivariant => Variance::Covariant,
@@ -1091,10 +1095,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let reduced = reduced
                     .get(param)
                     .expect("the reduced readout has the same root parameters");
-                if reduced
-                    .declared
-                    .is_some_and(|declared| incompatible(declared, reduced.variance))
-                {
+                if !reduced.compatible() {
                     (ErrorKind::InvalidVariance, reduced)
                 } else {
                     (ErrorKind::InvalidVarianceDataField, full)
