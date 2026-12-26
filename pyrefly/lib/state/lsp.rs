@@ -4455,9 +4455,10 @@ impl<'a> Transaction<'a> {
                     qname.range(),
                 )))
             }
-            // `SingleDispatchRegister` replaces the kind of a dispatcher's `register`
-            // method, which discards the method's definition.
-            FunctionKind::SingleDispatchRegister(_) => Some(Err(not_found())),
+            // `SingleDispatchRegister` and `SingleDispatchMethodRegister` replace the kind
+            // of a dispatcher's `register` method, which discards the method's definition.
+            FunctionKind::SingleDispatchRegister(_)
+            | FunctionKind::SingleDispatchMethodRegister { .. } => Some(Err(not_found())),
         }
     }
 

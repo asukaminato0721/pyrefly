@@ -5,10 +5,13 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+//! Tests for `functools.singledispatchmethod`.
+
+use crate::functools_testcase;
 use crate::test::util::TestEnv;
 use crate::testcase;
 
-testcase!(
+functools_testcase!(
     test_singledispatchmethod,
     r#"
 from functools import singledispatchmethod
@@ -41,7 +44,7 @@ assert_type(method(1), int)
 "#,
 );
 
-testcase!(
+functools_testcase!(
     test_singledispatchmethod_runtime_mro,
     r#"
 from functools import singledispatchmethod
@@ -75,7 +78,7 @@ assert_type(dispatch.method(1.0), float)
 "#,
 );
 
-testcase!(
+functools_testcase!(
     test_singledispatchmethod_union_and_specificity,
     r#"
 from functools import singledispatchmethod
@@ -109,7 +112,7 @@ def check(value: int | bytes, unknown: Any) -> None:
 "#,
 );
 
-testcase!(
+functools_testcase!(
     test_singledispatchmethod_staticmethod_and_generics,
     r#"
 from functools import singledispatchmethod
@@ -193,7 +196,7 @@ assert_type(Child().method(b""), bytes)
 "#,
 );
 
-testcase!(
+functools_testcase!(
     test_singledispatchmethod_shared_registry,
     r#"
 from functools import singledispatchmethod
@@ -233,7 +236,7 @@ assert_type(Independent().method(b""), str)
 "#,
 );
 
-testcase!(
+functools_testcase!(
     test_singledispatchmethod_classmethod,
     r#"
 from functools import singledispatchmethod

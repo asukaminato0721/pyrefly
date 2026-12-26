@@ -564,8 +564,12 @@ pub enum FunctionKind {
     /// The `register` method of a `functools.singledispatch` dispatcher, tagged with the fallback's
     /// first-parameter type so the registered dispatch type can be validated against it.
     SingleDispatchRegister(Box<Type>),
-    /// A method dispatcher's registration decorator, carrying the original dispatcher.
-    SingleDispatchMethodRegister(Box<Type>, Option<Box<Type>>),
+    /// A method dispatcher's registration decorator, carrying the dispatcher's definition identity
+    /// and any explicit dispatch type passed to `.register(cls)`.
+    SingleDispatchMethodRegister {
+        dispatcher: Arc<FuncDefId>,
+        dispatch_type: Option<Box<Type>>,
+    },
     /// A user-defined type-level shape DSL function.
     ///
     /// The first field preserves ordinary function identity for generic type-system machinery.
@@ -621,7 +625,7 @@ impl FunctionKind {
     pub fn module_name(&self) -> ModuleName {
         match self {
             Self::CallbackProtocol(cls) => cls.class_object().module_name(),
-            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister(..) => {
+            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister { .. } => {
                 ModuleName::functools()
             }
             Self::Synthesized(id) => id.module.name(),
@@ -634,7 +638,7 @@ impl FunctionKind {
     pub fn function_name<'a, E: TypeEnv + ?Sized>(&'a self, env: &'a E) -> Cow<'a, Name> {
         match self {
             Self::CallbackProtocol(_) => Cow::Owned(dunder::CALL),
-            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister(..) => {
+            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister { .. } => {
                 Cow::Owned(Name::new_static("register"))
             }
             Self::Synthesized(id) => Cow::Borrowed(&id.name),
@@ -648,7 +652,7 @@ impl FunctionKind {
         match self {
             Self::Synthesized(id) => id.cls,
             Self::CallbackProtocol(cls) => Some(cls.class_object().dupe()),
-            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister(..) => None,
+            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister { .. } => None,
             Self::Def(func_id) => func_id.def(env).cls,
             Self::Lambda(_) => None,
             Self::TypeShapeDsl(id, _) => id.def(env).cls,

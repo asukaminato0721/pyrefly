@@ -8,7 +8,9 @@
 //! Solving support for `functools.singledispatch` and `functools.singledispatchmethod`.
 
 use std::fmt;
+use std::sync::Arc;
 
+use dupe::Dupe;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_derive::TypeEq;
 use pyrefly_derive::Visit;
@@ -19,6 +21,7 @@ use pyrefly_types::callable::Params;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::env::TypeEnv;
+use pyrefly_types::function::FuncDefId;
 use pyrefly_types::function::FuncFlags;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
@@ -40,6 +43,7 @@ use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
+use crate::alt::callable::CallValue;
 use crate::alt::unwrap::HintRef;
 use crate::binding::binding::BindingSingleDispatchRegistry;
 use crate::binding::binding::KeySingleDispatchRegistry;
@@ -54,11 +58,18 @@ pub(crate) struct DispatcherDef<'a> {
     pub(crate) is_staticmethod: bool,
 }
 
+/// A resolved registration entry for a `@singledispatchmethod` dispatcher.
+#[derive(Clone, Debug, PartialEq, Eq, TypeEq, Visit, VisitMut)]
+struct SingleDispatchRegistration {
+    dispatcher: Arc<FuncDefId>,
+    dispatch_type: Type,
+    implementation: Type,
+}
+
 /// Resolved registrations for method dispatchers referenced in a module.
 #[derive(Clone, Debug, Default, PartialEq, Eq, TypeEq, Visit, VisitMut)]
 pub(crate) struct SingleDispatchRegistry {
-    /// Each entry contains the dispatcher identity, dispatch type, and implementation.
-    registrations: Vec<(FunctionKind, Type, Type)>,
+    registrations: Box<[SingleDispatchRegistration]>,
 }
 
 impl<'e> DisplayWith<dyn TypeEnv + 'e> for SingleDispatchRegistry {
@@ -72,6 +83,12 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for SingleDispatchRegistry {
 }
 
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
+    /// Whether `ty` is a `@singledispatchmethod` dispatcher.
+    pub(crate) fn is_singledispatchmethod(ty: &Type) -> bool {
+        ty.toplevel_func_metadata()
+            .is_some_and(|m| m.flags.is_singledispatchmethod)
+    }
+
     /// Resolve registration candidates once, with normal incremental dependencies.
     pub(crate) fn solve_single_dispatch_registry(
         &self,
@@ -81,15 +98,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         for (decorator_idx, function_idx) in &binding.registrations {
             let decorator = &self.get_idx(*decorator_idx).ty;
             let Some(FuncMetadata {
-                kind: FunctionKind::SingleDispatchMethodRegister(target, explicit),
+                kind:
+                    FunctionKind::SingleDispatchMethodRegister {
+                        dispatcher,
+                        dispatch_type: explicit,
+                    },
                 ..
             }) = decorator.toplevel_func_metadata()
             else {
                 continue;
             };
-            let target = target
-                .toplevel_func_metadata()
-                .expect("Registration retains dispatcher metadata");
             let implementation = self.get_idx(*function_idx).clone();
             let is_static = implementation
                 .toplevel_func_metadata()
@@ -107,21 +125,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             });
             if let Some(dispatch_type) = dispatch_type {
                 self.map_over_union(&dispatch_type, |dispatch_type| {
-                    registrations.push((
-                        target.kind.clone(),
-                        dispatch_type.clone(),
-                        implementation.clone(),
-                    ));
+                    registrations.push(SingleDispatchRegistration {
+                        dispatcher: dispatcher.dupe(),
+                        dispatch_type: dispatch_type.clone(),
+                        implementation: implementation.clone(),
+                    });
                 });
             }
         }
-        SingleDispatchRegistry { registrations }
+        SingleDispatchRegistry {
+            registrations: registrations.into_boxed_slice(),
+        }
     }
 
     /// Preserve the dispatcher's identity through both registration decorator forms.
     pub(crate) fn singledispatchmethod_register(
         &self,
-        dispatcher: Type,
+        dispatcher: Arc<FuncDefId>,
         dispatch_type: Option<Type>,
     ) -> Type {
         self.heap.mk_function(Function {
@@ -130,19 +150,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ret: Type::any_implicit(),
             },
             metadata: FuncMetadata {
-                kind: FunctionKind::SingleDispatchMethodRegister(
-                    Box::new(dispatcher),
-                    dispatch_type.map(Box::new),
-                ),
+                kind: FunctionKind::SingleDispatchMethodRegister {
+                    dispatcher,
+                    dispatch_type: dispatch_type.map(Box::new),
+                },
                 flags: FuncFlags::default(),
             },
         })
+    }
+
+    /// Handle calling a `@method.register` decorator: either `@method.register(cls)` or direct
+    /// application `@method.register(impl)`.
+    pub(crate) fn call_singledispatchmethod_register(
+        &self,
+        dispatcher: Arc<FuncDefId>,
+        explicit: Option<&Type>,
+        arg: &CallValue,
+        errors: &ErrorCollector,
+    ) -> Type {
+        let arg = arg.infer(self, errors);
+        if explicit.is_none()
+            && let Some((_, dispatch_type)) = self.unwrap_class_object_silently(&arg)
+        {
+            self.singledispatchmethod_register(dispatcher, Some(dispatch_type))
+        } else {
+            arg
+        }
     }
 
     /// Select an implementation by the dispatch argument, then check its complete signature.
     pub(crate) fn call_singledispatchmethod(
         &self,
         dispatcher: &Type,
+        dispatcher_id: &FuncDefId,
         args: &[CallArg],
         kws: &[CallKeyword],
         callee_range: TextRange,
@@ -150,11 +190,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         hint: Option<HintRef>,
         errors: &ErrorCollector,
     ) -> Type {
-        let metadata = dispatcher
-            .toplevel_func_metadata()
-            .expect("A dispatcher has function metadata");
         let local_registry = self.get(&KeySingleDispatchRegistry);
-        let source_registry = metadata.kind.class(self).and_then(|cls| {
+        let source_registry = dispatcher_id.def(self).cls.and_then(|cls| {
             (cls.module_key().exact() != self.module().key().exact())
                 .then(|| self.get_from_class(&cls, &KeySingleDispatchRegistry))
                 .flatten()
@@ -163,7 +200,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .into_iter()
             .chain([local_registry])
             .flat_map(|registry| &registry.registrations)
-            .filter(|(target, _, _)| target == &metadata.kind);
+            .filter(|registration| registration.dispatcher.as_ref() == dispatcher_id);
         let Some(CallArg::Arg(first)) = args.first() else {
             return self
                 .freeform_call_infer(
@@ -193,10 +230,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 _ => None,
             };
             let mut selected: Option<(&Type, usize)> = None;
-            for (_, dispatch_type, implementation) in &registrations {
+            for registration in &registrations {
                 // Dispatch uses the runtime MRO. Assignment compatibility would incorrectly
                 // dispatch an `int` to a `float` registration.
-                let priority = match (runtime_class, dispatch_type) {
+                let priority = match (runtime_class, &registration.dispatch_type) {
                     (Some(cls), Type::ClassType(dispatch_cls)) => {
                         if cls == dispatch_cls.class_object() {
                             Some(0)
@@ -210,13 +247,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         }
                     }
                     _ => self
-                        .is_subset_eq(arg_ty, dispatch_type)
+                        .is_subset_eq(arg_ty, &registration.dispatch_type)
                         .then_some(usize::MAX),
                 };
                 if let Some(priority) = priority
                     && selected.is_none_or(|(_, previous)| priority <= previous)
                 {
-                    selected = Some((implementation, priority));
+                    selected = Some((&registration.implementation, priority));
                 }
             }
             let mut callable = selected.map_or_else(
@@ -389,11 +426,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         def: DispatcherDef,
         errors: &ErrorCollector,
     ) {
-        if !Self::is_singledispatch_dispatcher(ty)
-            && !ty
-                .toplevel_func_metadata()
-                .is_some_and(|m| m.flags.is_singledispatchmethod)
-        {
+        if !Self::is_singledispatch_dispatcher(ty) && !Self::is_singledispatchmethod(ty) {
             return;
         }
         let skip_self = def.defining_cls.is_some()
