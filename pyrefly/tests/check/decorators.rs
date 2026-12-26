@@ -1877,6 +1877,56 @@ setup_required(decorated)
     "#,
 );
 
+fn env_with_flask_typing_alias() -> TestEnv {
+    TestEnv::one(
+        "flask.typing",
+        r#"
+from __future__ import annotations
+import typing as t
+
+ResponseValue = t.Union[str, bytes]
+
+ResponseReturnValue = t.Union[
+    ResponseValue,
+    tuple[ResponseValue, int],
+    tuple[ResponseValue, int, dict[str, str]],
+]
+"#,
+    )
+}
+
+testcase!(
+    test_decorator_error_uses_external_union_alias,
+    env_with_flask_typing_alias(),
+    r#"
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import ParamSpec, TypeVar
+
+from flask.typing import ResponseReturnValue
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+def unauthorized() -> ResponseReturnValue: ...
+
+def login_required(func: Callable[P, R]) -> Callable[P, ResponseReturnValue | R]:
+    def decorated_view(*args: P.args, **kwargs: P.kwargs) -> ResponseReturnValue | R:
+        if args:
+            return unauthorized()
+        return func(*args, **kwargs)
+    return decorated_view
+
+def setup_required(view: Callable[..., int]) -> Callable[..., int]: ...
+
+@setup_required  # E: Argument `(...) -> ResponseReturnValue | int` is not assignable to parameter `view` with type `(...) -> int` in function `setup_required`
+@login_required
+def handler(*args, **kwargs) -> int:
+    return 0
+    "#,
+);
+
 // Reported in https://github.com/pyrefly-org/pyrefly/issues/491
 testcase!(
     test_total_ordering,

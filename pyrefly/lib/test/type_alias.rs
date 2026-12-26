@@ -1152,6 +1152,109 @@ need(make())  # E: Argument `set[TA]` is not assignable to parameter `x` with ty
     "#,
 );
 
+fn env_with_shared_import_join_alias() -> TestEnv {
+    let mut env = TestEnv::new();
+    env.add("a", "type TA = int | str | bytes");
+    env.add("b", "from a import TA\ndef get_b() -> TA: ...");
+    env.add("c", "from a import TA\ndef get_c() -> TA: ...");
+    env
+}
+
+testcase!(
+    test_alias_display_shared_import_join,
+    env_with_shared_import_join_alias(),
+    r#"
+from typing import reveal_type
+from b import get_b
+from c import get_c
+
+def join(flag: bool) -> None:
+    reveal_type([get_b() if flag else get_c()])  # E: revealed type: list[TA]
+    "#,
+);
+
+testcase!(
+    test_union_display_name_with_pipe_reused,
+    r#"
+from typing import Callable
+
+type TA = int | str | bytes
+
+class C: pass
+
+type TB = TA | C
+
+def f3(x: TB | float) -> TB | float:
+    return x
+
+c3: Callable[[int], int] = f3  # E: `(x: TB | float) -> TB | float` is not assignable to `(int) -> int`
+    "#,
+);
+
+testcase!(
+    test_outer_union_alias_display_name,
+    r#"
+from typing import Callable
+
+type TA = int | str | bytes
+
+class C: pass
+
+type TB = TA | C
+type TC = TB
+
+def f(x: TC) -> TC:
+    return x
+
+c: Callable[[int], int] = f  # E: `(x: TC) -> TC` is not assignable to `(int) -> int`
+    "#,
+);
+
+fn env_with_colliding_display_aliases() -> TestEnv {
+    let mut env = TestEnv::new();
+    env.add(
+        "m1",
+        "type TA = int | str | bytes\ndef need(x: list[TA]) -> None: ...",
+    );
+    env.add(
+        "m2",
+        "type TA = float | complex | bytes\ndef make() -> set[TA]: ...",
+    );
+    env
+}
+
+testcase!(
+    test_alias_display_qualifies_distinct_modules,
+    env_with_colliding_display_aliases(),
+    r#"
+from m1 import need
+from m2 import make
+
+need(make())  # E: Argument `set[m2.TA]` is not assignable to parameter `x` with type `list[m1.TA]` in function `m1.need`
+    "#,
+);
+
+fn env_with_alias_and_class_collision() -> TestEnv {
+    let mut env = TestEnv::new();
+    env.add("m1", "class TA: pass\ndef need(x: list[TA]) -> None: ...");
+    env.add(
+        "m2",
+        "type TA = int | str | bytes\ndef make() -> set[TA]: ...",
+    );
+    env
+}
+
+testcase!(
+    test_alias_display_qualifies_class_collision,
+    env_with_alias_and_class_collision(),
+    r#"
+from m1 import need
+from m2 import make
+
+need(make())  # E: Argument `set[m2.TA]` is not assignable to parameter `x` with type `list[m1.TA]` in function `m1.need`
+    "#,
+);
+
 testcase!(
     test_named_expression_in_type_alias,
     r#"
