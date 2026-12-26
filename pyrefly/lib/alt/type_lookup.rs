@@ -349,11 +349,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn canonicalize_lookup_container(&self, ty: &mut Type) {
         match ty {
             Type::Union(union) => {
-                let mut merged = unions(mem::take(&mut union.members), self, self.heap);
-                if let Type::Union(merged) = &mut merged {
-                    merged.display_name.0 = union.display_name.0.take();
-                }
-                *ty = merged;
+                *ty = union.map_members(|members| unions(members, self, self.heap));
             }
             Type::Intersect(parts) => {
                 *ty = intersect(mem::take(&mut parts.0), parts.1.clone(), self, self.heap);
