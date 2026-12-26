@@ -84,6 +84,7 @@ pub(crate) enum SpecialDecorator<'a> {
     NoTypeCheck,
     DefinesAssertShape,
     DisjointBase,
+    SingleDispatchMethod,
 }
 
 impl UndecoratedFunction {

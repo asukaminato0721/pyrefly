@@ -159,6 +159,7 @@ assert_words!(BindingTParams, 6);
 assert_words!(BindingClassBaseType, 3);
 assert_words!(BindingClassMetadata, 11);
 assert_words!(BindingDjangoRelations, 2);
+assert_words!(BindingSingleDispatchRegistry, 2);
 assert_bytes!(BindingClassMro, 4);
 assert_bytes!(BindingClassChecks, 4);
 assert_bytes!(BindingClassDisjointBase, 4);
@@ -4626,6 +4627,22 @@ impl DisplayWith<Bindings> for BindingDjangoRelations {
     }
 }
 
+/// Registration candidates in source order. Solving determines which dispatchers they extend.
+#[derive(Clone, Debug)]
+pub(crate) struct BindingSingleDispatchRegistry {
+    pub(crate) registrations: Box<[(Idx<KeyDecorator>, Idx<KeyDecoratedFunction>)]>,
+}
+
+impl DisplayWith<Bindings> for BindingSingleDispatchRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Bindings) -> fmt::Result {
+        write!(
+            f,
+            "BindingSingleDispatchRegistry(len={})",
+            self.registrations.len()
+        )
+    }
+}
+
 /// Binding for the class's MRO
 /// This requires base classes; these should match what `BindingClassMetadata` has.
 #[derive(Clone, Debug)]
@@ -4760,21 +4777,5 @@ impl DisplayWith<Bindings> for BindingYieldFrom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Bindings) -> fmt::Result {
         let m = ctx.module();
         write!(f, "BindingYieldFrom({})", m.display(&self.expr()))
-    }
-}
-
-/// Registration candidates in source order. Solving determines which dispatchers they extend.
-#[derive(Clone, Debug)]
-pub(crate) struct BindingSingleDispatchRegistry {
-    pub(crate) registrations: Box<[(Idx<KeyDecorator>, Idx<KeyDecoratedFunction>)]>,
-}
-
-impl DisplayWith<Bindings> for BindingSingleDispatchRegistry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Bindings) -> fmt::Result {
-        write!(
-            f,
-            "BindingSingleDispatchRegistry(len={})",
-            self.registrations.len()
-        )
     }
 }

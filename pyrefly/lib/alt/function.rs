@@ -1367,6 +1367,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     Some(cls),
                 ))
             }
+            Some(CalleeKind::Class(ClassKind::Class))
+                if matches!(
+                    &decorator.ty,
+                    Type::ClassDef(cls)
+                        if cls.is(KnownClass::FunctoolsSingleDispatchMethod)
+                            || cls.is(KnownClass::SingleDispatchMethod)
+                ) =>
+            {
+                Some(SpecialDecorator::SingleDispatchMethod)
+            }
             Some(CalleeKind::Class(ClassKind::CachedProperty(name))) => {
                 let descriptor_class = match &decorator.ty {
                     Type::ClassDef(cls) => {
@@ -1501,6 +1511,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             SpecialDecorator::DefinesAssertShape => {
                 flags.is_assert_shape = true;
+                true
+            }
+            SpecialDecorator::SingleDispatchMethod => {
+                flags.is_singledispatchmethod = true;
                 true
             }
             _ => false,
@@ -2334,21 +2348,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         range: TextRange,
         errors: &ErrorCollector,
     ) -> Type {
-        if let Type::ClassDef(cls) = &decorator
-            && matches!(
-                cls.known(),
-                Some(KnownClass::FunctoolsSingleDispatchMethod | KnownClass::SingleDispatchMethod)
-            )
-        {
-            let mut decoratee = decoratee;
-            if let Some(metadata) = decoratee.toplevel_func_metadata_mut() {
-                metadata.flags.is_singledispatchmethod = true;
-            }
-            return decoratee;
-        }
         if decorator
             .toplevel_func_metadata()
-            .is_some_and(|m| matches!(m.kind, FunctionKind::SingleDispatchMethodRegister(..)))
+            .is_some_and(|m| matches!(m.kind, FunctionKind::SingleDispatchMethodRegister { .. }))
         {
             return decoratee;
         }
@@ -3351,7 +3353,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) {
         // A `@functools.singledispatch` implementation's overloads describe the registered dispatch
         // variants, not the fallback's own signature, so implementation-consistency does not apply.
-        if Self::is_singledispatch_dispatcher(ty) {
+        if Self::is_singledispatch_dispatcher(ty) || Self::is_singledispatchmethod(ty) {
             return;
         }
         let Ok((impl_sig, impl_tparams)) = ty.toplevel_callable_signatures().exactly_one() else {

@@ -6416,6 +6416,7 @@ fn test_new_of_class_with_changed_type_parameters() {
         "{errors}"
     );
 }
+
 #[test]
 fn test_singledispatchmethod_registration_invalidates_importer() {
     let mut i = Incremental::with_files(vec!["foo".to_owned(), "main".to_owned()]);

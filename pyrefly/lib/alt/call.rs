@@ -4125,21 +4125,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         errors,
                     )
                 }
-                Some(CalleeKind::Function(FunctionKind::SingleDispatchMethodRegister(target, explicit)))
-                    if let [CallArg::Arg(arg)] = args.as_slice() && kws.is_empty() =>
-                {
-                    let arg = arg.infer(self, errors);
-                    if explicit.is_none()
-                        && let Some((_, dispatch_type)) = self.unwrap_class_object_silently(&arg)
-                    {
-                        self.singledispatchmethod_register(*target, Some(dispatch_type))
-                    } else {
-                        arg
-                    }
+                Some(CalleeKind::Function(FunctionKind::SingleDispatchMethodRegister {
+                    dispatcher,
+                    dispatch_type,
+                })) if let [CallArg::Arg(arg)] = args.as_slice() && kws.is_empty() => {
+                    self.call_singledispatchmethod_register(
+                        dispatcher,
+                        dispatch_type.as_deref(),
+                        arg,
+                        errors,
+                    )
                 }
-                _ if ty.toplevel_func_metadata().is_some_and(|m| m.flags.is_singledispatchmethod) => {
+                _ if let Some(metadata) = ty.toplevel_func_metadata()
+                    && metadata.flags.is_singledispatchmethod
+                    && let Some(dispatcher_id) = metadata.kind.as_func_def_id() =>
+                {
                     self.call_singledispatchmethod(
                         ty,
+                        dispatcher_id,
                         &args,
                         &kws,
                         callee.expr.func.range(),

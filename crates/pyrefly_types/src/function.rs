@@ -579,8 +579,12 @@ pub enum FunctionKind {
     /// The `register` method of a `functools.singledispatch` dispatcher, tagged with the fallback's
     /// first-parameter type so the registered dispatch type can be validated against it.
     SingleDispatchRegister(Box<Type>),
-    /// A method dispatcher's registration decorator, carrying the original dispatcher.
-    SingleDispatchMethodRegister(Box<Type>, Option<Box<Type>>),
+    /// A method dispatcher's registration decorator, carrying the dispatcher's definition identity
+    /// and any explicit dispatch type passed to `.register(cls)`.
+    SingleDispatchMethodRegister {
+        dispatcher: Arc<FuncDefId>,
+        dispatch_type: Option<Box<Type>>,
+    },
     TotalOrdering,
     DisjointBase,
     /// `numba.jit()`
@@ -715,7 +719,7 @@ impl FunctionKind {
             Self::FunctoolsUpdateWrapper => ModuleName::functools(),
             Self::RuntimeCheckable => ModuleName::typing(),
             Self::CallbackProtocol(cls) => cls.class_object().module_name(),
-            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister(..) => {
+            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister { .. } => {
                 ModuleName::functools()
             }
             Self::AbstractMethod => ModuleName::abc(),
@@ -762,7 +766,7 @@ impl FunctionKind {
             Self::FunctoolsUpdateWrapper => Cow::Owned(Name::new_static("update_wrapper")),
             Self::RuntimeCheckable => Cow::Owned(Name::new_static("runtime_checkable")),
             Self::CallbackProtocol(_) => Cow::Owned(dunder::CALL),
-            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister(..) => {
+            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister { .. } => {
                 Cow::Owned(Name::new_static("register"))
             }
             Self::AbstractMethod => Cow::Owned(Name::new_static("abstractmethod")),
@@ -812,7 +816,7 @@ impl FunctionKind {
             Self::NumbaNjit => None,
             Self::Synthesized(id) => id.cls,
             Self::CallbackProtocol(cls) => Some(cls.class_object().dupe()),
-            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister(..) => None,
+            Self::SingleDispatchRegister(_) | Self::SingleDispatchMethodRegister { .. } => None,
             Self::AbstractMethod => None,
             Self::NoTypeCheck => None,
             Self::TotalOrdering => None,
