@@ -56,10 +56,9 @@ reveal_type(x)  # E: revealed type: Literal[True]
 );
 
 testcase!(
-    bug = "The end of a function after unchecked code looks reachable, though no path reaches it",
     test_unchecked_code_at_end_of_function,
     r#"
-def f() -> int:  # E: Function declared to return `int`, but one or more paths are missing an explicit `return`
+def f() -> int:
     return 1
     x = 1  # E: This code is unreachable
 "#,
