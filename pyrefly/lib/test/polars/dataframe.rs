@@ -6149,3 +6149,340 @@ def f(s: bool) -> None:
     reveal_type(pl.DataFrame({"a": [1, 2.0]}, strict=s))  # E: revealed type: DataFrame
 "#,
 );
+
+polars_testcase!(
+    test_construct_typed_records_basic,
+    r#"
+from dataclasses import dataclass
+from typing import NamedTuple, TypedDict, reveal_type
+import polars as pl
+
+@dataclass
+class DCProduct:
+    item_id: int
+    product: str
+
+class NTProduct(NamedTuple):
+    item_id: int
+    product: str
+
+class TDProduct(TypedDict):
+    item_id: int
+    product: str
+
+dc_records = [DCProduct(101, "Laptop"), DCProduct(102, "Mouse")]
+nt_records = [NTProduct(101, "Laptop"), NTProduct(102, "Mouse")]
+td_records = [TDProduct(item_id=101, product="Laptop"), TDProduct(item_id=102, product="Mouse")]
+
+dc_df = pl.DataFrame(dc_records)
+nt_df = pl.DataFrame(nt_records)
+td_df = pl.DataFrame(td_records)
+
+reveal_type(dc_df)  # E: revealed type: DataFrame[item_id: Int64, product: String]
+reveal_type(nt_df)  # E: revealed type: DataFrame[item_id: Int64, product: String]
+reveal_type(td_df)  # E: revealed type: DataFrame[item_id: Int64, product: String]
+
+reveal_type(pl.DataFrame(data=dc_records))  # E: revealed type: DataFrame[item_id: Int64, product: String]
+reveal_type(pl.DataFrame([DCProduct(101, "Laptop")]))  # E: revealed type: DataFrame[item_id: Int64, product: String]
+reveal_type(pl.DataFrame([NTProduct(101, "Laptop")]))  # E: revealed type: DataFrame[item_id: Int64, product: String]
+reveal_type(pl.DataFrame([TDProduct(item_id=101, product="Laptop")]))  # E: revealed type: DataFrame[item_id: Int64, product: String]
+
+reveal_type(dc_df["item_id"])  # E: revealed type: Series[Int64]
+dc_df["missing"]  # E: Column `missing` is not in the DataFrame schema
+nt_df["missing"]  # E: Column `missing` is not in the DataFrame schema
+td_df["missing"]  # E: Column `missing` is not in the DataFrame schema
+"#,
+);
+
+polars_testcase!(
+    test_construct_typed_records_containers,
+    r#"
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from typing import reveal_type
+import polars as pl
+
+@dataclass
+class Row:
+    a: int
+    b: str
+
+def f(
+    seq: Sequence[Row],
+    tup: tuple[Row, ...],
+    it: Iterator[Row],
+    s: set[Row],
+) -> None:
+    reveal_type(pl.DataFrame(seq))  # E: revealed type: DataFrame[a: Int64, b: String]
+    reveal_type(pl.DataFrame(tup))  # E: revealed type: DataFrame[a: Int64, b: String]
+    reveal_type(pl.DataFrame((Row(1, "x"), Row(2, "y"))))  # E: revealed type: DataFrame[a: Int64, b: String]
+    reveal_type(pl.DataFrame(it))  # E: revealed type: DataFrame[a: Int64, b: String]
+    reveal_type(pl.DataFrame(Row(i, "x") for i in range(2)))  # E: revealed type: DataFrame[a: Int64, b: String]
+    reveal_type(pl.DataFrame(s))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(()))  # E: revealed type: DataFrame
+"#,
+);
+
+polars_testcase!(
+    test_construct_dataclass_records_field_types_and_modifiers,
+    r#"
+from dataclasses import KW_ONLY, InitVar, dataclass, field
+from datetime import date, datetime, time, timedelta
+from typing import ClassVar, Literal, reveal_type
+import polars as pl
+
+class Custom: ...
+
+@dataclass
+class Base:
+    id: int
+    label: str | None = None
+
+@dataclass
+class Full(Base):
+    ratio: float = 1.0
+    flag: bool = True
+    raw: bytes = b""
+    day: date = date(2020, 1, 1)
+    ts: datetime = datetime(2020, 1, 1)
+    tod: time = time(0, 0)
+    span: timedelta = timedelta(seconds=1)
+    tags: list[str] = field(default_factory=list)
+    pair: tuple[int, int] = (1, 2)
+    kind: Literal["a", "b"] = "a"
+    _: KW_ONLY
+    computed: int = field(init=False, default=0)
+    extra: Custom = field(default_factory=Custom)
+    mixed: int | str = 1
+    cls_attr: ClassVar[int] = 0
+    init_only: InitVar[int] = 0
+
+def f(rows: list[Full]) -> None:
+    reveal_type(pl.DataFrame(rows))  # E: revealed type: DataFrame[id: Int64, label: String, ratio: Float64, flag: Boolean, raw: Binary, day: Date, ts: Datetime, tod: Time, span: Duration, tags: List(String), pair: List(Int64), kind: String, computed: Int64, extra: Unknown, mixed: Unknown]
+"#,
+);
+
+polars_testcase!(
+    test_construct_dataclass_records_generic_and_inheritance,
+    r#"
+from dataclasses import KW_ONLY, dataclass
+from typing import Generic, TypeVar, reveal_type
+import polars as pl
+
+T = TypeVar("T")
+
+@dataclass
+class Box(Generic[T]):
+    key: str
+    value: T
+
+@dataclass
+class IntBox(Box[int]):
+    tag: bool
+
+@dataclass
+class KwBase:
+    a: int = 1
+    _: KW_ONLY
+    b: str
+
+@dataclass
+class KwChild(KwBase):
+    c: float = 2.0
+
+def f(
+    boxes: list[Box[float]],
+    int_boxes: list[IntBox],
+    generic_boxes: list[Box[T]],
+    kw_children: list[KwChild],
+) -> None:
+    reveal_type(pl.DataFrame(boxes))  # E: revealed type: DataFrame[key: String, value: Float64]
+    reveal_type(pl.DataFrame(int_boxes))  # E: revealed type: DataFrame[key: String, value: Int64, tag: Boolean]
+    reveal_type(pl.DataFrame(generic_boxes))  # E: revealed type: DataFrame[key: String, value: Unknown]
+    reveal_type(pl.DataFrame(kw_children))  # E: revealed type: DataFrame[a: Int64, b: String, c: Float64]
+"#,
+);
+
+polars_testcase!(
+    test_construct_namedtuple_records_variants,
+    r#"
+from collections import namedtuple
+from datetime import date
+from typing import Generic, NamedTuple, TypeVar, reveal_type
+import polars as pl
+
+T = TypeVar("T")
+
+class OptionalNT(NamedTuple):
+    item_id: int
+    note: str | None
+    day: date
+    tags: list[str]
+
+class GenericNT(NamedTuple, Generic[T]):
+    key: str
+    value: T
+
+UntypedNT = namedtuple("UntypedNT", ["a", "b"])
+
+def f(
+    opt: list[OptionalNT],
+    gen: list[GenericNT[float]],
+    untyped: list[UntypedNT],
+) -> None:
+    reveal_type(pl.DataFrame(opt))  # E: revealed type: DataFrame[item_id: Int64, note: String, day: Date, tags: List(String)]
+    reveal_type(pl.DataFrame(gen))  # E: revealed type: DataFrame[key: String, value: Float64]
+    reveal_type(pl.DataFrame(untyped))  # E: revealed type: DataFrame[a: Unknown, b: Unknown]
+"#,
+);
+
+polars_testcase!(
+    test_construct_typed_dict_records_variants,
+    r#"
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, time, timedelta
+from typing import Literal, NotRequired, TypedDict, reveal_type
+import polars as pl
+
+class RichTD(TypedDict):
+    item_id: int
+    name: Literal["a", "b"]
+    maybe: str | None
+    day: date
+    ts: datetime
+    tod: time
+    span: timedelta
+
+class PartialTD(TypedDict):
+    required: int
+    optional: NotRequired[str]
+
+class AllOptionalTD(TypedDict, total=False):
+    a: int
+    b: str
+
+class ExtraTD(TypedDict, extra_items=int):
+    item_id: int
+
+class BaseTD(TypedDict):
+    item_id: int
+
+class ChildTD(BaseTD):
+    product: str
+
+@dataclass
+class DC:
+    x: int
+    y: str
+
+def f(
+    rich: list[RichTD],
+    partial: list[PartialTD],
+    all_opt: list[AllOptionalTD],
+    extra: list[ExtraTD],
+) -> None:
+    reveal_type(pl.DataFrame(rich))  # E: revealed type: DataFrame[item_id: Int64, name: String, maybe: Unknown, day: Unknown, ts: Datetime, tod: Time, span: Duration]
+    reveal_type(pl.DataFrame(rich, strict=False))  # E: revealed type: DataFrame[item_id: Int64, name: String, maybe: Unknown, day: Unknown, ts: Unknown, tod: Time, span: Duration]
+    reveal_type(pl.DataFrame(partial))  # E: revealed type: DataFrame[required: Int64, ...]
+    reveal_type(pl.DataFrame(all_opt))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(extra))  # E: revealed type: DataFrame[item_id: Int64, ...]
+    child_rows: list[ChildTD] = [{"item_id": 1, "product": "Laptop"}]
+    reveal_type(pl.DataFrame(child_rows))  # E: revealed type: DataFrame[item_id: Int64, product: String]
+    reveal_type(pl.DataFrame([asdict(DC(1, "a"))]))  # E: revealed type: DataFrame[x: Int64, y: String]
+"#,
+);
+
+polars_testcase!(
+    test_construct_typed_records_overrides_and_fallbacks,
+    r#"
+from dataclasses import dataclass
+from typing import NamedTuple, dataclass_transform, reveal_type
+import polars as pl
+
+@dataclass
+class DC:
+    a: int
+    b: str
+
+@dataclass
+class EmptyDC:
+    pass
+
+class EmptyNT(NamedTuple):
+    pass
+
+class Plain:
+    a: int
+    b: str
+
+@dataclass_transform()
+def custom_dc(cls: type) -> type:
+    return cls
+
+@custom_dc
+class NonStdlibDC:
+    a: int
+    b: str
+
+def f(
+    rows: list[DC],
+    empty_dc: list[EmptyDC],
+    empty_nt: list[EmptyNT],
+    plain: list[Plain],
+    non_stdlib: list[NonStdlibDC],
+    nullable_rows: list[DC | None],
+    dc_classes: list[type[DC]],
+    dicts: list[dict[str, int]],
+) -> None:
+    reveal_type(pl.DataFrame(rows, schema_overrides={"a": pl.Int32}))  # E: revealed type: DataFrame[a: Int32, b: String]
+    reveal_type(pl.DataFrame(rows, schema={"a": pl.Int32, "b": pl.String}))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(empty_dc))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(empty_nt))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(plain))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(non_stdlib))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(nullable_rows))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(dc_classes))  # E: revealed type: DataFrame
+    reveal_type(pl.DataFrame(dicts))  # E: revealed type: DataFrame
+"#,
+);
+
+testcase!(
+    test_construct_typed_records_cross_file,
+    {
+        let mut env = env_with_polars_stubs();
+        env.add(
+            "models",
+            r#"
+from dataclasses import dataclass
+from typing import NamedTuple, TypedDict
+
+@dataclass
+class DCProduct:
+    item_id: int
+    product: str
+
+class NTProduct(NamedTuple):
+    item_id: int
+    product: str
+
+class TDProduct(TypedDict):
+    item_id: int
+    product: str
+
+dc_records = [DCProduct(101, "Laptop")]
+nt_records = [NTProduct(101, "Laptop")]
+td_records = [TDProduct(item_id=101, product="Laptop")]
+"#,
+        );
+        env
+    },
+    r#"
+import polars as pl
+from typing import reveal_type
+from models import dc_records, nt_records, td_records
+
+reveal_type(pl.DataFrame(dc_records))  # E: revealed type: DataFrame[item_id: Int64, product: String]
+reveal_type(pl.DataFrame(nt_records))  # E: revealed type: DataFrame[item_id: Int64, product: String]
+reveal_type(pl.DataFrame(td_records))  # E: revealed type: DataFrame[item_id: Int64, product: String]
+"#,
+);

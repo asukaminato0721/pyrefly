@@ -207,11 +207,26 @@ testcase!(
     test_pandas_records_fall_back,
     env_with_pandas_frame_stubs(),
     r#"
+from dataclasses import dataclass
+from typing import NamedTuple, TypedDict, reveal_type
 import pandas as pd
-from typing import reveal_type
+
+@dataclass
+class DC:
+    a: int
+
+class NT(NamedTuple):
+    a: int
+
+class TD(TypedDict):
+    a: int
+
 # Record inference is Polars-only; pandas null-fills a missing key with NaN and its coercion rules
-# diverge, so a list-of-dicts falls back to the opaque frame.
+# diverge, so record sequences fall back to the opaque frame.
 reveal_type(pd.DataFrame([{"a": 1}, {"a": 2}]))  # E: revealed type: DataFrame
+reveal_type(pd.DataFrame([DC(1)]))  # E: revealed type: DataFrame
+reveal_type(pd.DataFrame([NT(1)]))  # E: revealed type: DataFrame
+reveal_type(pd.DataFrame([TD(a=1)]))  # E: revealed type: DataFrame
 "#,
 );
 
