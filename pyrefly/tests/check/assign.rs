@@ -90,7 +90,7 @@ C.x = 2
 testcase!(
     test_assign_twice_empty,
     r#"
-from typing import assert_type, Any
+from typing import assert_type
 def b() -> bool:
     return True
 
@@ -99,7 +99,7 @@ if b():
 else:
     x = [3]
 y = x
-assert_type(y, list[int] | list[Any])
+assert_type(y, list[int])
 "#,
 );
 

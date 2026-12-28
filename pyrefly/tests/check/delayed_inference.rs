@@ -1020,3 +1020,279 @@ def f(x: Sequence[object] | None):
     assert_type(y, list[object])
     "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/3397
+testcase!(
+    test_if_else_empty_container_inferred_from_sibling_branch,
+    r#"
+from typing import assert_type, reveal_type
+
+if input():
+    x = ["a"]
+    reveal_type(x)  # E: revealed type: list[str]
+else:
+    x = []
+    reveal_type(x)  # E: revealed type: list[str]
+
+assert_type(x, list[str])
+
+y = [] if input() else ["a"]
+assert_type(y, list[str])
+"#,
+);
+
+testcase!(
+    test_if_else_empty_container_variants,
+    r#"
+from typing import Literal, Mapping, Sequence, assert_type
+
+class Box[T]:
+    value: T | None = None
+
+class SubList[T](list[T]):
+    pass
+
+def f(
+    cond: bool,
+    xs: list[str],
+    lit_xs: list[Literal["a"]],
+    seq: Sequence[int],
+    mapping: Mapping[str, int],
+    sub: SubList[int],
+) -> None:
+    # Empty container in first branch, typed in second
+    if cond:
+        a = []
+    else:
+        a = ["a"]
+    assert_type(a, list[str])
+
+    # Reassignment in one branch (both orders)
+    b = ["a"]
+    if cond:
+        b = []
+    assert_type(b, list[str])
+
+    c = []
+    if cond:
+        c = ["a"]
+    assert_type(c, list[str])
+
+    # Dict, set, heterogeneous dict literal, nested container, and user-defined generic
+    if cond:
+        d = {"a": 1}
+    else:
+        d = {}
+    assert_type(d, dict[str, int])
+
+    if cond:
+        d2 = {"a": 1, "b": "x"}
+    else:
+        d2 = {}
+    assert_type(d2, dict[str, int | str])
+
+    if cond:
+        s = {1}
+    else:
+        s = set()
+    assert_type(s, set[int])
+
+    if cond:
+        nested = [["a"]]
+    else:
+        nested = [[]]
+    assert_type(nested, list[list[str]])
+
+    if cond:
+        box = Box[int]()
+    else:
+        box = Box()
+    assert_type(box, Box[int])
+
+    # Variable, literal-element list, supertype, and subclass siblings
+    if cond:
+        v = xs
+    else:
+        v = []
+    assert_type(v, list[str])
+
+    if cond:
+        lit = lit_xs
+    else:
+        lit = []
+    assert_type(lit, list[Literal["a"]])
+
+    if cond:
+        from_seq = seq
+    else:
+        from_seq = []
+    assert_type(from_seq, Sequence[int])
+
+    if cond:
+        from_map = mapping
+    else:
+        from_map = {}
+    assert_type(from_map, Mapping[str, int])
+
+    if cond:
+        from_sub = sub
+    else:
+        from_sub = []
+    assert_type(from_sub, list[int])
+"#,
+);
+
+testcase!(
+    test_if_exp_empty_container_reverse_variants,
+    r#"
+from typing import Literal, assert_type
+
+class Box[T]:
+    value: T | None = None
+
+def f(
+    cond: bool,
+    xs: list[str],
+    lit_xs: list[Literal["a"]],
+    ds: dict[str, int],
+    ss: set[int],
+) -> None:
+    assert_type([] if cond else ["a"], list[str])
+    assert_type([] if cond else xs, list[str])
+    assert_type([] if cond else lit_xs, list[Literal["a"]])
+    assert_type({} if cond else ds, dict[str, int])
+    assert_type(set() if cond else {1}, set[int])
+    assert_type(set() if cond else ss, set[int])
+    assert_type(Box() if cond else Box[int](), Box[int])
+"#,
+);
+
+testcase!(
+    test_if_elif_else_empty_container_and_first_use_precedence,
+    r#"
+from typing import Any, assert_type
+
+def f(c1: bool, c2: bool) -> None:
+    # Unrelated branch does not interfere with sibling pinning
+    if c1:
+        a = None
+    elif c2:
+        a = []
+    else:
+        a = ["a"]
+    assert_type(a, list[str] | None)
+
+    # Multiple typed container branches plus an empty branch
+    if c1:
+        b = ["a"]
+    elif c2:
+        b = [1]
+    else:
+        b = []
+    assert_type(b, list[str] | list[int])
+
+    # Intra-branch first use takes precedence over sibling branches
+    if c1:
+        c = ["a"]
+    else:
+        c = []
+        c.append(1)
+    assert_type(c, list[str] | list[int])
+
+    # Non-pinning intra-branch first use (like print) still finalizes to Unknown
+    if c1:
+        d = ["a"]
+    else:
+        d = []
+        print(d)
+    assert_type(d, list[str] | list[Any])
+
+    # Sibling branch pinned by its own first use pins the empty sibling branch
+    if c1:
+        e = []
+        e.append("a")
+    else:
+        e = []
+    assert_type(e, list[str])
+"#,
+);
+
+testcase!(
+    test_if_else_empty_container_implicit_any_and_unreachable,
+    TestEnv::new().enable_implicit_any_empty_container_error(),
+    r#"
+from typing import assert_type, reveal_type
+
+def f(cond: bool) -> None:
+    if cond:
+        ok = ["a"]
+    else:
+        ok = []
+    assert_type(ok, list[str])
+
+    # Both branches empty: both remain uninferred and report the empty-container error
+    if cond:
+        both = []  # E: Cannot infer type of empty container
+    else:
+        both = []  # E: Cannot infer type of empty container
+    reveal_type(both)  # E: revealed type: list[Unknown]
+
+    # Unreachable sibling branch does not pin the empty container
+    if False:
+        dead = ["a"]  # E: This code is unreachable
+    else:
+        dead = []  # E: Cannot infer type of empty container
+    reveal_type(dead)  # E: revealed type: list[Unknown]
+
+    if cond:
+        raised = ["a"]
+        raise ValueError()
+    else:
+        raised = []  # E: Cannot infer type of empty container
+    reveal_type(raised)  # E: revealed type: list[Unknown]
+
+# Sequential module-level reassignments are not control-flow branches and must not
+# cross-pin through Key::Anywhere.
+seq = ["a"]
+seq = []  # E: Cannot infer type of empty container
+reveal_type(seq)  # E: revealed type: list[Unknown]
+"#,
+);
+
+testcase!(
+    test_if_else_empty_container_no_cycle_on_self_read,
+    r#"
+from typing import reveal_type
+
+def f(cond: bool) -> None:
+    x = []
+    if cond:
+        x = [reveal_type(x)]  # E: revealed type: list[Unknown]
+    reveal_type(x)  # E: revealed type: list[list[Unknown]] | list[Unknown]
+
+    y = []
+    if y:
+        y = ["a"]
+    reveal_type(y)  # E: revealed type: list[str] | list[Unknown]
+"#,
+);
+
+testcase!(
+    test_if_exp_empty_list_reverse_no_infer_with_first_use,
+    TestEnv::new_with_infer_with_first_use(false),
+    r#"
+from typing import assert_type
+
+def f(cond: bool) -> None:
+    y = [] if cond else ["a"]
+    assert_type(y, list[str])
+
+    # With infer_with_first_use=false, intra-branch mutations are not tracked, so
+    # an empty list in else must not be pinned to the if branch's type.
+    if cond:
+        x = ["a"]
+    else:
+        x = []
+        x.append(1)
+"#,
+);
