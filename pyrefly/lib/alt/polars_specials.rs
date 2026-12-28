@@ -21,6 +21,9 @@ use pyrefly_types::literal::Lit;
 use pyrefly_types::polars_dtype::PolarsArrayShape;
 use pyrefly_types::polars_dtype::PolarsDType;
 use pyrefly_types::series::SeriesSchema;
+use pyrefly_types::tuple::Tuple;
+use pyrefly_types::typed_dict::ExtraItems;
+use pyrefly_types::typed_dict::TypedDictField;
 use pyrefly_types::types::CalleeKind;
 use pyrefly_types::types::Type;
 use ruff_python_ast::Arguments;
@@ -47,6 +50,8 @@ use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
+use crate::alt::class::class_field::DataclassMember;
+use crate::alt::types::class_metadata::DataclassKind;
 use crate::binding::polars::PolarsMutationKind;
 use crate::binding::polars::PolarsMutationMethod;
 use crate::binding::polars::polars_column_mutation;
@@ -273,6 +278,103 @@ fn polars_dtype_from_scalar_type(ty: &Type) -> Option<PolarsDType> {
     } else {
         return None;
     })
+}
+
+fn polars_dtype_from_uniform_union(members: &[Type]) -> Option<PolarsDType> {
+    let (first, rest) = members.split_first()?;
+    let dtype = polars_dtype_from_scalar_type(first)?;
+    rest.iter()
+        .all(|member| polars_dtype_from_scalar_type(member).as_ref() == Some(&dtype))
+        .then_some(dtype)
+}
+
+/// Map a Python type recognized by Polars' `parse_py_type_into_dtype` to its `PolarsDType`.
+fn polars_py_type_dtype(ty: &Type) -> Option<PolarsDType> {
+    if matches!(ty, Type::None) {
+        return Some(PolarsDType::Null);
+    }
+    match ty {
+        Type::ClassType(cls) => {
+            if let Some(dtype) = polars_dtype_from_scalar_type(ty) {
+                return Some(dtype);
+            }
+            let class = cls.class_object();
+            if RuntimeClass::Datetime.matches(class) {
+                Some(PolarsDType::Datetime)
+            } else if RuntimeClass::Date.matches(class) {
+                Some(PolarsDType::Date)
+            } else if RuntimeClass::Time.matches(class) {
+                Some(PolarsDType::Time)
+            } else if RuntimeClass::Timedelta.matches(class) {
+                Some(PolarsDType::Duration)
+            } else if cls.is(KnownClass::List)
+                && let [inner] = cls.targs().as_slice()
+            {
+                Some(PolarsDType::List(Box::new(polars_py_type_dtype(inner)?)))
+            } else {
+                None
+            }
+        }
+        Type::Tuple(Tuple::Unbounded(inner)) => {
+            Some(PolarsDType::List(Box::new(polars_py_type_dtype(inner)?)))
+        }
+        Type::Tuple(Tuple::Concrete(elts)) => {
+            let (first, rest) = elts.split_first()?;
+            rest.iter()
+                .all(|elt| elt == first)
+                .then(|| polars_py_type_dtype(first))?
+                .map(|inner| PolarsDType::List(Box::new(inner)))
+        }
+        _ => None,
+    }
+}
+
+/// Map a dataclass or NamedTuple field annotation to its Polars dtype.
+/// Polars reads annotations at runtime and strips `None` from `T | None` because columns are
+/// always nullable.
+fn polars_dtype_from_annotation(ty: &Type) -> Option<PolarsDType> {
+    match ty {
+        Type::Literal(_) => polars_dtype_from_scalar_type(ty),
+        Type::Union(union) => {
+            let mut non_none = union.members.iter().filter(|m| !matches!(m, Type::None));
+            if let (Some(single), None) = (non_none.next(), non_none.next())
+                && let Some(dtype) = polars_py_type_dtype(single)
+            {
+                return Some(dtype);
+            }
+            polars_dtype_from_uniform_union(&union.members)
+        }
+        _ => polars_py_type_dtype(ty),
+    }
+}
+
+/// Map a TypedDict record field type to the Polars dtype inferred from runtime dict values.
+/// Unlike dataclass/NamedTuple fields, Polars does not read TypedDict annotations at runtime,
+/// so `T | None` (which may be all `None` -> `Null`) and `date` (which may hold a `datetime`
+/// subclass) do not pin a dtype.
+fn polars_dtype_from_runtime_value_type(ty: &Type, strict: bool) -> Option<PolarsDType> {
+    if matches!(ty, Type::None) {
+        return Some(PolarsDType::Null);
+    }
+    if let Type::Union(union) = ty {
+        return polars_dtype_from_uniform_union(&union.members);
+    }
+    if let Some(dtype) = polars_dtype_from_scalar_type(ty) {
+        return Some(dtype);
+    }
+    let Type::ClassType(cls) = ty else {
+        return None;
+    };
+    let class = cls.class_object();
+    if RuntimeClass::Datetime.matches(class) && strict {
+        Some(PolarsDType::Datetime)
+    } else if RuntimeClass::Time.matches(class) {
+        Some(PolarsDType::Time)
+    } else if RuntimeClass::Timedelta.matches(class) {
+        Some(PolarsDType::Duration)
+    } else {
+        None
+    }
 }
 
 fn is_string_type(ty: &Type) -> bool {
@@ -506,7 +608,7 @@ struct PolarsDictData<'b> {
 enum PolarsData<'b> {
     Dict(PolarsDictData<'b>),
     Records(SmallMap<Name, Vec<&'b Expr>>),
-    TypedDict(Vec<(Name, PolarsDType)>, SchemaCompleteness),
+    Typed(Vec<(Name, PolarsDType)>, SchemaCompleteness),
 }
 
 /// Parsed DataFrame constructor inputs.
@@ -1932,42 +2034,170 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         Some(columns)
     }
 
-    /// Optional TypedDict fields are omitted and make the resulting schema partial.
-    fn typed_dict_data_columns(
+    /// Infer columns from the static type of `data=`, either a column-oriented `TypedDict`
+    /// or a container (`Sequence`, `tuple`, `Iterator`) of dataclass, `NamedTuple`, or `TypedDict`
+    /// records. Optional `TypedDict` fields are omitted and make the resulting schema partial.
+    fn typed_data_columns(
         &self,
         expr: &Expr,
+        strict: bool,
     ) -> Option<(Vec<(Name, PolarsDType)>, SchemaCompleteness)> {
         let ty = self.expr_infer(expr, &self.error_swallower());
-        let fields = match &ty {
+        let td_fields = match &ty {
             Type::ClassType(ct) if self.is_typed_dict_class(ct.class_object()) => {
-                self.typed_dict_fields(ct)
+                Some(self.typed_dict_fields(ct))
             }
-            Type::AnonymousTypedDict(typed_dict) => typed_dict.fields.iter().cloned().collect(),
-            _ => return None,
+            Type::AnonymousTypedDict(typed_dict) => {
+                Some(typed_dict.fields.iter().cloned().collect())
+            }
+            _ => None,
         };
-        if fields.is_empty() {
-            return None;
+        if let Some(fields) = td_fields {
+            if fields.is_empty() {
+                return None;
+            }
+            let completeness = if fields.values().all(|field| field.required) {
+                SchemaCompleteness::Complete
+            } else {
+                SchemaCompleteness::Partial
+            };
+            let sequence = self.stdlib.sequence(Type::any_implicit());
+            let mut columns = Vec::with_capacity(fields.len());
+            for (name, field) in fields.iter().filter(|(_, field)| field.required) {
+                let Type::ClassType(cls) = &field.ty else {
+                    return None;
+                };
+                let sequence = self
+                    .type_order()
+                    .as_superclass(cls, sequence.class_object())?;
+                let [element] = sequence.targs().as_slice() else {
+                    return None;
+                };
+                columns.push((name.clone(), polars_dtype_from_scalar_type(element)?));
+            }
+            return Some((columns, completeness));
         }
-        let completeness = if fields.values().all(|field| field.required) {
+        let element = self.record_container_element_type(&ty)?;
+        self.record_columns(&element, strict)
+    }
+
+    /// Extract the element type of a Polars-accepted record container (`Sequence`, `tuple`,
+    /// or `Iterator` / `Generator`).
+    fn record_container_element_type(&self, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Tuple(Tuple::Unbounded(element)) => Some((**element).clone()),
+            Type::Tuple(Tuple::Concrete(elements)) => {
+                let (first, rest) = elements.split_first()?;
+                rest.iter().all(|elt| elt == first).then(|| first.clone())
+            }
+            Type::ClassType(cls) => {
+                let sequence = self.stdlib.sequence(Type::any_implicit());
+                let container = self
+                    .type_order()
+                    .as_superclass(cls, sequence.class_object())
+                    .or_else(|| {
+                        let iterator = self.stdlib.iterator(Type::any_implicit());
+                        self.type_order()
+                            .as_superclass(cls, iterator.class_object())
+                    })?;
+                let [element] = container.targs().as_slice() else {
+                    return None;
+                };
+                Some(element.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn record_columns(
+        &self,
+        element: &Type,
+        strict: bool,
+    ) -> Option<(Vec<(Name, PolarsDType)>, SchemaCompleteness)> {
+        match element {
+            Type::ClassType(cls) => {
+                let class = cls.class_object();
+                let metadata = self.get_metadata_for_class(class);
+                if let Some(dataclass) = metadata.dataclass_metadata()
+                    && matches!(
+                        dataclass.kind,
+                        DataclassKind::Dataclass {
+                            is_stdlib_dataclass: true,
+                            ..
+                        }
+                    )
+                {
+                    let sub = cls.targs().substitution();
+                    let columns: Vec<(Name, PolarsDType)> = dataclass
+                        .instance_fields()
+                        .filter_map(|name| {
+                            let DataclassMember::Field(member, _) =
+                                self.get_dataclass_member(class, name)
+                            else {
+                                return None;
+                            };
+                            let ty = sub.substitute_into(member.value.ty());
+                            let dtype =
+                                polars_dtype_from_annotation(&ty).unwrap_or(PolarsDType::Unknown);
+                            Some((name.clone(), dtype))
+                        })
+                        .collect();
+                    return (!columns.is_empty())
+                        .then_some((columns, SchemaCompleteness::Complete));
+                }
+                if let Some(named_tuple) = metadata.named_tuple_metadata()
+                    && !named_tuple.has_dynamic_fields
+                    && !named_tuple.elements.is_empty()
+                {
+                    let columns = named_tuple
+                        .elements
+                        .iter()
+                        .map(|name| {
+                            let dtype = self
+                                .resolve_named_tuple_element(cls, name)
+                                .and_then(|ty| polars_dtype_from_annotation(&ty))
+                                .unwrap_or(PolarsDType::Unknown);
+                            (name.clone(), dtype)
+                        })
+                        .collect();
+                    return Some((columns, SchemaCompleteness::Complete));
+                }
+                if self.is_typed_dict_class(class) {
+                    let fields = self.typed_dict_fields(cls);
+                    let has_extra_items =
+                        matches!(self.typed_dict_extra_items(cls), ExtraItems::Extra(_));
+                    return Self::typed_dict_record_columns(&fields, has_extra_items, strict);
+                }
+                None
+            }
+            Type::AnonymousTypedDict(typed_dict) => {
+                let fields: SmallMap<_, _> = typed_dict.fields.iter().cloned().collect();
+                Self::typed_dict_record_columns(&fields, false, strict)
+            }
+            _ => None,
+        }
+    }
+
+    fn typed_dict_record_columns(
+        fields: &SmallMap<Name, TypedDictField>,
+        has_extra_items: bool,
+        strict: bool,
+    ) -> Option<(Vec<(Name, PolarsDType)>, SchemaCompleteness)> {
+        let completeness = if !has_extra_items && fields.values().all(|field| field.required) {
             SchemaCompleteness::Complete
         } else {
             SchemaCompleteness::Partial
         };
-        let sequence = self.stdlib.sequence(Type::any_implicit());
-        let mut columns = Vec::with_capacity(fields.len());
-        for (name, field) in fields.iter().filter(|(_, field)| field.required) {
-            let Type::ClassType(cls) = &field.ty else {
-                return None;
-            };
-            let sequence = self
-                .type_order()
-                .as_superclass(cls, sequence.class_object())?;
-            let [element] = sequence.targs().as_slice() else {
-                return None;
-            };
-            columns.push((name.clone(), polars_dtype_from_scalar_type(element)?));
-        }
-        Some((columns, completeness))
+        let columns: Vec<(Name, PolarsDType)> = fields
+            .iter()
+            .filter(|(_, field)| field.required)
+            .map(|(name, field)| {
+                let dtype = polars_dtype_from_runtime_value_type(&field.ty, strict)
+                    .unwrap_or(PolarsDType::Unknown);
+                (name.clone(), dtype)
+            })
+            .collect();
+        (!columns.is_empty()).then_some((columns, completeness))
     }
 
     /// Infer the ordered columns of a DataFrame constructor.
@@ -1985,9 +2215,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             (Some(PolarsData::Records(records)), None) => {
                 self.infer_dataframe_records_schema(records, construct, kind, errors)
             }
-            (Some(PolarsData::TypedDict(_, _)), Some(_)) => None,
-            (Some(PolarsData::TypedDict(columns, completeness)), None) => {
-                self.infer_dataframe_typed_dict_schema(columns, *completeness, construct, kind)
+            (Some(PolarsData::Typed(_, _)), Some(_)) => None,
+            (Some(PolarsData::Typed(columns, completeness)), None) => {
+                self.infer_dataframe_typed_schema(columns, *completeness, construct, kind)
             }
             (Some(PolarsData::Dict(data)), _) => {
                 self.infer_dataframe_dict_schema(Some(data), construct, kind, errors)
@@ -1996,7 +2226,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn infer_dataframe_typed_dict_schema(
+    fn infer_dataframe_typed_schema(
         &self,
         columns: &[(Name, PolarsDType)],
         completeness: SchemaCompleteness,
@@ -2255,10 +2485,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 columns: self.dataframe_data_map(dict)?,
                 range: dict.range(),
             })),
-            Some(Expr::List(list)) => Some(PolarsData::Records(self.dataframe_records_map(list)?)),
             Some(expr) => {
-                let (columns, completeness) = self.typed_dict_data_columns(expr)?;
-                Some(PolarsData::TypedDict(columns, completeness))
+                if let Expr::List(list) = expr
+                    && let Some(records) = self.dataframe_records_map(list)
+                {
+                    Some(PolarsData::Records(records))
+                } else {
+                    let (columns, completeness) = self.typed_data_columns(expr, strict)?;
+                    Some(PolarsData::Typed(columns, completeness))
+                }
             }
         };
         let schema = match schema_expr {
