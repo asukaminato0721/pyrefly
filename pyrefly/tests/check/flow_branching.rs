@@ -9281,3 +9281,182 @@ def nested_function_of_nonlocal_never_bound(rest: list[int]) -> None:
     middle()
 "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/3349
+testcase!(
+    test_ternary_prunes_branch_from_previous_narrowing,
+    r#"
+from enum import Enum
+from typing import Literal, Never, assert_type
+
+class Mode(Enum):
+    FIRST = 0
+    SECOND = 1
+
+class Box:
+    x: int | None
+
+def takes_int(x: int) -> None: ...
+
+def f_is_not_none(x: int | None) -> None:
+    if x is not None:
+        y = 1 if x is not None else None
+        assert_type(y, Literal[1])
+        z = x if x is not None else None
+        assert_type(z, int)
+        w = 1 if x is None else None
+        assert_type(w, None)
+
+def f_is_none(x: int | None) -> None:
+    if x is None:
+        y = 1 if x is not None else None
+        assert_type(y, None)
+        z = 1 if x is None else None
+        assert_type(z, Literal[1])
+
+def f_isinstance_and_enum(x: int | str, m: Mode) -> None:
+    if isinstance(x, int):
+        a = "int" if isinstance(x, int) else 0
+        assert_type(a, Literal["int"])
+        b = 0 if not isinstance(x, int) else "int"
+        assert_type(b, Literal["int"])
+    if m == Mode.FIRST:
+        c = 1 if m == Mode.FIRST else None
+        assert_type(c, Literal[1])
+        d = 1 if m == Mode.SECOND else None
+        assert_type(d, None)
+
+def f_compound_bool_op(x: int | None, y: str | None, cond: bool) -> None:
+    if x is not None and y is not None:
+        a = 1 if (x is not None and y is not None) else None
+        assert_type(a, Literal[1])
+        b = 1 if (x is None or y is None) else None
+        assert_type(b, None)
+    if x is not None:
+        c = 1 if (x is not None or cond) else None
+        assert_type(c, Literal[1])
+        d = 1 if (x is None and cond) else None
+        assert_type(d, None)
+        e = 1 if (x is not None and cond) else None
+        assert_type(e, Literal[1] | None)
+
+def f_direct_facet(b: Box) -> None:
+    if b.x is not None:
+        y = 1 if b.x is not None else None
+        assert_type(y, Literal[1])
+
+def f_dict_get_not_pruned(d: dict[str, int]) -> None:
+    # `d.get("k")` may still return `None` when `"k"` is absent.
+    y = 1 if d.get("k") is None else 2
+    assert_type(y, Literal[1, 2])
+
+def f_dead_branch_still_checked(x: int) -> int:
+    return 1 if x is not None else takes_int("")  # E: Argument `Literal['']` is not assignable to parameter `x` with type `int`
+
+def f_walrus_in_live_branch(x: int | None) -> None:
+    if x is not None:
+        _ = (z := 1) if x is not None else 2
+        assert_type(z, Literal[1])
+
+def f_already_never(x: Never) -> None:
+    y = 1 if x is not None else None
+    assert_type(y, Literal[1] | None)
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/3349
+testcase!(
+    test_bool_op_prunes_dead_operand_paths,
+    r#"
+from enum import Enum
+from typing import assert_type
+
+class Mode(Enum):
+    FIRST = 0
+    SECOND = 1
+
+class A:
+    x: int
+
+class B:
+    x: str
+
+def validate_union(mode: str | None, index: int | None) -> int:
+    if mode is None:
+        return 0
+    if isinstance(mode, str) and index is None:
+        raise ValueError
+    assert_type(index, int)
+    if index < 0:
+        raise ValueError
+    return index
+
+def validate_enum(mode: Mode, index: int | None) -> int:
+    if mode == Mode.FIRST:
+        return 0
+    if mode == Mode.SECOND and index is None:
+        raise ValueError
+    assert_type(index, int)
+    if index < 0:
+        raise ValueError
+    return index
+
+def validate_or(mode: str | None, index: int | None) -> int:
+    if mode is None:
+        return 0
+    if not isinstance(mode, str) or index is not None:
+        assert_type(index, int)
+        return index
+    return 0
+
+def validate_elif(mode: Mode, index: int | None) -> int:
+    if mode == Mode.FIRST:
+        return 0
+    elif mode == Mode.SECOND and index is None:
+        raise ValueError
+    assert_type(index, int)
+    return index
+
+def validate_else(mode: str | None, index: int | None) -> int:
+    if mode is None:
+        return 0
+    if isinstance(mode, str) and index is None:
+        return 0
+    else:
+        assert_type(index, int)
+        return index
+
+def validate_facet(a: A | B, index: int | None) -> int:
+    if isinstance(a.x, str):
+        return 0
+    if isinstance(a.x, int) and index is None:
+        raise ValueError
+    assert_type(index, int)
+    return index
+
+def impossible_first_operand_keeps_second_unnarrowed(x: int, index: int | None) -> None:
+    if x is None and index is None:
+        raise ValueError
+    assert_type(index, int | None)
+
+def exhaustive_after_bool_op(mode: str | None, index: int | None) -> int:
+    if mode is None:
+        return 0
+    if isinstance(mode, str) and index is None:
+        return 1
+    elif index is not None:
+        return index
+
+def non_exhaustive_after_bool_op(mode: str | None, index: int | None) -> int:  # E: Function declared to return `int`, but one or more paths are missing an explicit `return`
+    if mode is None:
+        return 0
+    if isinstance(mode, str) and index is None:
+        return 1
+
+def already_never_does_not_kill_unrelated_var(x: int, index: int | None) -> None:
+    if x is None:
+        if isinstance(x, str) and index is None:
+            raise ValueError
+        assert_type(index, int | None)
+"#,
+);

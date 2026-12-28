@@ -4953,10 +4953,10 @@ testcase!(
     r#"
 from typing import assert_type
 class A:
-    def __init__(self):
+    def __init__(self, check: bool):
         greeting = "hello"
         self.x = f"{greeting} world"
-        self.y = f"{greeting} world" if greeting == "hello" else 42
+        self.y = f"{greeting} world" if check else 42
 def f(a: A):
     assert_type(a.x, str)
     assert_type(a.y, int | str)
