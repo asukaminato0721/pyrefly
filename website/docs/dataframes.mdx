@@ -193,6 +193,23 @@ reveal_type(pl.DataFrame(data=columns))  # DataFrame[name: String, age: Int64]
 
 </Since>
 
+<Since version="1.6.0">
+
+A sequence, tuple, or iterator of `@dataclass`, `NamedTuple`, or `TypedDict`
+records also produces a schema from the record's fields.
+
+```python
+@dataclass
+class Product:
+    item_id: int
+    product: str
+
+records = [Product(101, "Laptop"), Product(102, "Mouse")]
+reveal_type(pl.DataFrame(records))  # DataFrame[item_id: Int64, product: String]
+```
+
+</Since>
+
 Pyrefly inspects the first 100 records, matching the
 [Polars default](https://docs.pola.rs/api/python/stable/reference/dataframe/index.html)
 of `infer_schema_length=100`. Polars documents that parameter as the maximum
