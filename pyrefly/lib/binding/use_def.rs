@@ -292,6 +292,7 @@ impl Bindings {
             | Binding::ExceptionClass(..)
             | Binding::UsageLink(..)
             | Binding::Exhaustive(..)
+            | Binding::TestPathDead(..)
             | Binding::SuppressedException(..)
             | Binding::BranchTest(..)
             | Binding::BranchEnd(..)

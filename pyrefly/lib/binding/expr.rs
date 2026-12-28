@@ -61,6 +61,7 @@ use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::PrivateAttributeAccessCheck;
 use crate::binding::binding::ReadInitialization;
 use crate::binding::binding::SuperStyle;
+use crate::binding::binding::TestPathBranch;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::InitializationStatus;
 use crate::binding::bindings::NameLookupResult;
@@ -783,13 +784,25 @@ impl<'a> BindingsBuilder<'a> {
     /// Continue with `path` for evaluating `branch`, an operand of a conditional expression. A
     /// missing expression from parse-error recovery reads no names, so it needs no narrows, and
     /// two of them can share one empty range, which would give their narrows the same key.
-    fn write_test_path_for_branch(&mut self, path: TestPath, branch: &Expr) {
+    fn write_test_path_for_branch(
+        &mut self,
+        path: TestPath,
+        branch: &Expr,
+        dead_key: Option<(TestPathBranch, TextRange)>,
+    ) -> Option<Idx<Key>> {
         if path.narrows().is_some()
             && matches!(branch, Expr::Name(name) if Ast::is_synthesized_empty_name(name))
         {
-            return;
+            return None;
         }
-        self.write_test_path(path, NarrowUseLocation::Span(branch.range()));
+        let location = NarrowUseLocation::Span(branch.range());
+        match dead_key {
+            Some((kind, range)) => self.write_test_path_with_dead(path, location, kind, range),
+            None => {
+                self.write_test_path(path, location);
+                None
+            }
+        }
     }
 
     fn record_yield(&mut self, mut x: ExprYield) {
@@ -845,7 +858,7 @@ impl<'a> BindingsBuilder<'a> {
         match after {
             AfterOperation::Continue => {}
             AfterOperation::Narrow(ops, range) => {
-                self.bind_narrow_ops(&ops, NarrowUseLocation::Span(range))
+                self.bind_narrow_ops(&ops, NarrowUseLocation::Span(range));
             }
             AfterOperation::Terminate(kind) => self.scopes.mark_flow_termination(kind),
         }
@@ -927,6 +940,7 @@ impl<'a> BindingsBuilder<'a> {
                 // branches.
                 let bound = self.bind_test(&mut x.test, &mut usage.as_condition());
                 let static_test = self.sys_info.evaluate_bool_with_sys_info(&x.test);
+                let prev_last_stmt_expr = self.scopes.last_stmt_expr();
                 self.start_fork_and_branch(x.range);
                 match static_test {
                     Some(true) => {
@@ -939,7 +953,7 @@ impl<'a> BindingsBuilder<'a> {
                         if Ast::expr_contains_yield(&x.orelse) {
                             self.scopes.mark_has_yield_in_dead_code();
                         }
-                        self.write_test_path_for_branch(bound.true_path, &x.body);
+                        self.write_test_path_for_branch(bound.true_path, &x.body, None);
                         self.ensure_expr(&mut x.body, usage);
                         self.finish_branch();
                     }
@@ -949,20 +963,31 @@ impl<'a> BindingsBuilder<'a> {
                         }
                         self.abandon_branch();
                         self.start_branch();
-                        self.write_test_path_for_branch(bound.false_path, &x.orelse);
+                        self.write_test_path_for_branch(bound.false_path, &x.orelse, None);
                         self.ensure_expr(&mut x.orelse, usage);
                         self.finish_branch();
                     }
                     None => {
-                        self.write_test_path_for_branch(bound.true_path, &x.body);
+                        let true_dead = self.write_test_path_for_branch(
+                            bound.true_path,
+                            &x.body,
+                            Some((TestPathBranch::TernaryTrue, x.range)),
+                        );
                         self.ensure_expr(&mut x.body, usage);
+                        self.scopes.set_last_stmt_expr(true_dead);
                         self.next_branch();
-                        self.write_test_path_for_branch(bound.false_path, &x.orelse);
+                        let false_dead = self.write_test_path_for_branch(
+                            bound.false_path,
+                            &x.orelse,
+                            Some((TestPathBranch::TernaryFalse, x.range)),
+                        );
                         self.ensure_expr(&mut x.orelse, usage);
+                        self.scopes.set_last_stmt_expr(false_dead);
                         self.finish_branch();
                     }
                 }
                 self.finish_exhaustive_fork();
+                self.scopes.set_last_stmt_expr(prev_last_stmt_expr);
             }
             Expr::BoolOp(ExprBoolOp {
                 node_index: _,

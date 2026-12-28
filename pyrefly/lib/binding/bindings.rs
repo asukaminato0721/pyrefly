@@ -4451,7 +4451,7 @@ impl<'a> BindingsBuilder<'a> {
         &mut self,
         narrow_ops: &NarrowOps,
         use_location: NarrowUseLocation,
-    ) {
+    ) -> Vec<Idx<Key>> {
         let implied = self.scopes.implied_none_narrows(narrow_ops);
         let guarded = self.scopes.apply_guarded_initializations(narrow_ops);
         let mut combined = Cow::Borrowed(narrow_ops);
@@ -4461,6 +4461,7 @@ impl<'a> BindingsBuilder<'a> {
                 combined.to_mut().and(name, op, range);
             }
         }
+        let mut narrowed_keys = Vec::new();
         for (name, (op, op_range)) in combined.0.iter_hashed().chain(implied.0.iter_hashed()) {
             // Narrowing operations should not pin partial types, but they also
             // should not permanently block pinning. Leave the first-use state
@@ -4471,8 +4472,10 @@ impl<'a> BindingsBuilder<'a> {
                     Binding::Narrow(initial_idx, Box::new(op.clone()), use_location),
                 );
                 self.narrow_in_current_flow(name, narrowed_idx);
+                narrowed_keys.push(narrowed_idx);
             }
         }
+        narrowed_keys
     }
 
     /// Paths that merge into the same entry share its checkpoint and the links to the

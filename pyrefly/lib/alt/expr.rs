@@ -133,6 +133,7 @@ use crate::binding::binding::KeyClassMetadata;
 use crate::binding::binding::KeyYield;
 use crate::binding::binding::KeyYieldFrom;
 use crate::binding::binding::LambdaParamId;
+use crate::binding::binding::TestPathBranch;
 use crate::binding::bindings::Bindings;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::int_from_slice;
@@ -1235,16 +1236,40 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .expr_infer_impl(&x.orelse, hint, errors, type_form_context)
                         .into_ty(),
                     None => {
+                        let condition_bool = self
+                            .as_bool(&condition_type, x.test.range(), errors)
+                            .or_else(|| {
+                                let true_dead = self
+                                    .get_hashed_opt(Hashed::new(&Key::TestPathDead(
+                                        TestPathBranch::TernaryTrue,
+                                        x.range,
+                                    )))
+                                    .is_some_and(|info| info.ty().is_never());
+                                let false_dead = self
+                                    .get_hashed_opt(Hashed::new(&Key::TestPathDead(
+                                        TestPathBranch::TernaryFalse,
+                                        x.range,
+                                    )))
+                                    .is_some_and(|info| info.ty().is_never());
+                                match (true_dead, false_dead) {
+                                    (false, true) => Some(true),
+                                    (true, false) => Some(false),
+                                    _ => None,
+                                }
+                            });
                         let body_type = self
                             .expr_infer_impl(&x.body, hint, errors, type_form_context)
                             .into_ty();
                         // Like `optional_list or []`, use the preceding branch as a soft hint
-                        // for the next one so an empty container pins its element type.
-                        let orelse_hint = hint.or_else(|| Some(HintRef::soft(&body_type)));
+                        // for the next one so an empty container pins its element type, unless
+                        // `body` is unreachable.
+                        let orelse_hint = hint.or_else(|| {
+                            (condition_bool != Some(false)).then(|| HintRef::soft(&body_type))
+                        });
                         let orelse_type = self
                             .expr_infer_impl(&x.orelse, orelse_hint, errors, type_form_context)
                             .into_ty();
-                        match self.as_bool(&condition_type, x.test.range(), errors) {
+                        match condition_bool {
                             Some(true) => body_type,
                             Some(false) => orelse_type,
                             None => self.union(body_type, orelse_type),

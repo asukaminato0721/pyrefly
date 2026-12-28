@@ -904,6 +904,16 @@ pub(crate) enum ExhaustivenessKind {
     ClassPatternCoverage,
 }
 
+/// Identifies which test path a `Key::TestPathDead` binding belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TestPathBranch {
+    AtomicTrue,
+    AtomicFalse,
+    TernaryTrue,
+    TernaryFalse,
+    IfElifFallthrough,
+}
+
 /// Keys that refer to a `Type`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
@@ -1008,6 +1018,8 @@ pub(crate) enum Key {
     Delete(TextRange),
     /// Match statement or if/elif chain that needs type-based exhaustiveness checking
     Exhaustive(ExhaustivenessKind, TextRange),
+    /// Whether a test path is dead because narrowing along it reduced a live subject to `Never`.
+    TestPathDead(TestPathBranch, TextRange),
     /// Whether a context manager of the `with` statement at this range may suppress an
     /// exception, which decides whether the code after it runs where its body raised.
     SuppressedException(TextRange),
@@ -1082,6 +1094,7 @@ impl Ranged for Key {
             Self::Delete(r) => *r,
             Self::PatternNarrow(r) => *r,
             Self::Exhaustive(_, r) => *r,
+            Self::TestPathDead(_, r) => *r,
             Self::SuppressedException(r) | Self::WithEnd(r) | Self::AfterWith(r) => *r,
             Self::Gated(x) => x.2,
             Self::FlowTermination(r) => *r,
@@ -1166,6 +1179,9 @@ impl DisplayWith<Module> for Key {
             Self::PatternNarrow(r) => write!(f, "Key::PatternNarrow({})", ctx.display(r)),
             Self::Exhaustive(kind, r) => {
                 write!(f, "Key::Exhaustive({:?}, {})", kind, ctx.display(r))
+            }
+            Self::TestPathDead(branch, r) => {
+                write!(f, "Key::TestPathDead({:?}, {})", branch, ctx.display(r))
             }
             Self::SuppressedException(r) => {
                 write!(f, "Key::SuppressedException({})", ctx.display(r))
@@ -2903,12 +2919,22 @@ pub(crate) struct AssignToAttribute {
 /// Data for an exhaustiveness check binding.
 ///
 /// Contains multiple narrow entries `(Idx<Key>, Box<NarrowOp>, TextRange)`. At solve time,
-/// if ANY entry narrows to `Never`, the construct is exhaustive. This enables multi-subject
-/// and isinstance-based exhaustiveness without complex subject-extraction logic.
+/// if ANY entry narrows to `Never` (or `path_dead` solves to `Never`), the construct is
+/// exhaustive. This enables multi-subject and isinstance-based exhaustiveness without complex
+/// subject-extraction logic.
 #[derive(Clone, Debug)]
 pub(crate) struct ExhaustiveBinding {
     pub(crate) kind: ExhaustivenessKind,
     pub(crate) narrow_entries: Vec<(Idx<Key>, Box<NarrowOp>, TextRange)>,
+    pub(crate) path_dead: Option<Idx<Key>>,
+}
+
+/// Tracks whether a test path is dead because narrowing along it reduced a live subject to
+/// `Never`. Solves to `Never` when dead, or `None` when live.
+#[derive(Clone, Debug)]
+pub(crate) struct TestPathDead {
+    pub(crate) previous: Option<Idx<Key>>,
+    pub(crate) narrows: Box<[Idx<Key>]>,
 }
 
 /// A point in a suite that control passes only under a condition binding cannot settle.
@@ -3344,6 +3370,9 @@ pub(crate) enum Binding {
     /// A match statement or if/elif chain that may be type-exhaustive.
     /// Resolves to Never if ANY narrow entry narrows to Never, None otherwise.
     Exhaustive(Box<ExhaustiveBinding>),
+    /// Resolves to `Never` when a prior test step was already dead or any narrow applied on this
+    /// test path reduced a live subject to `Never`. Resolves to `None` otherwise.
+    TestPathDead(Box<TestPathDead>),
     /// The code following a `with` statement whose body terminated. An exception
     /// raised in the body may be suppressed by the context manager, in which case
     /// control flow resumes after the `with`.
@@ -3724,6 +3753,24 @@ impl DisplayWith<Bindings> for Binding {
                         m.display(range)
                     )?;
                 }
+                write!(f, "]")?;
+                if let Some(path_dead) = x.path_dead {
+                    write!(f, ", {}", ctx.display(path_dead))?;
+                }
+                write!(f, ")")
+            }
+            Self::TestPathDead(x) => {
+                write!(f, "TestPathDead(")?;
+                if let Some(previous) = x.previous {
+                    write!(f, "{}, ", ctx.display(previous))?;
+                }
+                write!(f, "[")?;
+                for (i, idx) in x.narrows.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", ctx.display(*idx))?;
+                }
                 write!(f, "])")
             }
             Self::Gated(x) => write!(f, "Gated({}, {})", ctx.display(x.0), ctx.display(x.1)),
@@ -3855,6 +3902,7 @@ impl Binding {
             | Binding::ClearFacets(..)
             | Binding::ClassBodyUnknownName(..)
             | Binding::Exhaustive(..)
+            | Binding::TestPathDead(..)
             | Binding::SuppressedException(..)
             | Binding::BranchTest(..)
             | Binding::BranchEnd(..)
@@ -3944,6 +3992,7 @@ impl Binding {
             | Binding::ClearFacets(_)
             | Binding::ClassBodyUnknownName(_)
             | Binding::Exhaustive(_)
+            | Binding::TestPathDead(_)
             | Binding::ExceptionClass(_, _)
             | Binding::SuppressedException(_)
             | Binding::Gated(_)

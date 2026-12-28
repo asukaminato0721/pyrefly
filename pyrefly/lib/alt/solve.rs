@@ -202,11 +202,13 @@ use crate::binding::binding::SizeExpectation;
 use crate::binding::binding::SuiteGate;
 use crate::binding::binding::SuperStyle;
 use crate::binding::binding::TParamRestrictionSyntax;
+use crate::binding::binding::TestPathDead;
 use crate::binding::binding::TypeAliasParams;
 use crate::binding::binding::TypeParameter;
 use crate::binding::binding::UnpackedPosition;
 use crate::binding::binding::WrittenFacetsId;
 use crate::binding::bindings::UnsetNodeId;
+use crate::binding::narrow::FacetOrigin;
 use crate::binding::narrow::FacetSubject;
 use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::identifier_and_chain_for_expr;
@@ -5405,7 +5407,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn binding_to_type_exhaustive(
         &self,
         narrow_entries: &[(Idx<Key>, Box<NarrowOp>, TextRange)],
+        path_dead: Option<Idx<Key>>,
     ) -> Type {
+        if path_dead.is_some_and(|key| self.get_idx(key).ty().is_never()) {
+            return self.heap.mk_never();
+        }
         let ignore_errors = self.error_swallower();
         for (subject_idx, op, narrow_range) in narrow_entries {
             let subject_info = self.with_type_for_exhaustiveness_check(self.get_idx(*subject_idx));
@@ -5420,6 +5426,73 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             self.expand_mut(&mut remaining_ty);
             if remaining_ty.is_never() {
+                return self.heap.mk_never();
+            }
+        }
+        self.heap.mk_none()
+    }
+
+    /// Walk a `NarrowOp` tree, returning true if `f` returns true for any `FacetSubject`.
+    fn visit_facets_in_op(op: &NarrowOp, f: &mut impl FnMut(&FacetSubject) -> bool) -> bool {
+        match op {
+            NarrowOp::Atomic(Some(facet), _) => f(facet),
+            NarrowOp::Atomic(None, _) => false,
+            NarrowOp::And(ops) | NarrowOp::Or(ops) => {
+                ops.iter().any(|op| Self::visit_facets_in_op(op, f))
+            }
+            NarrowOp::JoinBranch(narrow) => Self::visit_facets_in_op(&narrow.op, f),
+        }
+    }
+
+    /// Handle `Binding::TestPathDead` - check whether a test path is dead because a prior step
+    /// was already dead or a narrow applied on this step reduced a live subject (or direct facet)
+    /// to `Never`.
+    #[inline(never)]
+    fn binding_to_type_test_path_dead(&self, x: &TestPathDead) -> Type {
+        if x.previous
+            .is_some_and(|prev| self.get_idx(prev).ty().is_never())
+        {
+            return self.heap.mk_never();
+        }
+        for &narrow_idx in &x.narrows {
+            let Binding::Narrow(initial_idx, op, use_location) = self.bindings().get(narrow_idx)
+            else {
+                unreachable!("TestPathDead narrows must reference Binding::Narrow")
+            };
+            let before_info = self.get_idx(*initial_idx);
+            let mut before_ty = before_info.ty().clone();
+            self.expand_mut(&mut before_ty);
+            if before_ty.is_never() {
+                continue;
+            }
+            let after_info = self.get_idx(narrow_idx);
+            let mut after_ty = after_info.ty().clone();
+            self.expand_mut(&mut after_ty);
+            if after_ty.is_never() {
+                return self.heap.mk_never();
+            }
+            let range = use_location.range();
+            let facet_dead = Self::visit_facets_in_op(op, &mut |facet_subject| {
+                // `d.get("k")` narrows its facet as `d["k"]`, which can become `Never` on
+                // `is None` even though `.get()` still returns `None` when the key is absent.
+                if facet_subject.origin == FacetOrigin::GetMethod {
+                    return false;
+                }
+                let Some(resolved_chain) = self.resolve_facet_chain(facet_subject.chain.clone())
+                else {
+                    return false;
+                };
+                let mut before_facet =
+                    self.get_facet_chain_type(before_info, &resolved_chain, range);
+                self.expand_mut(&mut before_facet);
+                if before_facet.is_never() {
+                    return false;
+                }
+                let mut after_facet = self.get_facet_chain_type(after_info, &resolved_chain, range);
+                self.expand_mut(&mut after_facet);
+                after_facet.is_never()
+            });
+            if facet_dead {
                 return self.heap.mk_never();
             }
         }
@@ -8671,7 +8744,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 } = x.as_ref();
                 self.binding_to_type_class_body_unknown_name(*class_key, name, suggestion, errors)
             }
-            Binding::Exhaustive(x) => self.binding_to_type_exhaustive(&x.narrow_entries),
+            Binding::Exhaustive(x) => {
+                self.binding_to_type_exhaustive(&x.narrow_entries, x.path_dead)
+            }
+            Binding::TestPathDead(x) => self.binding_to_type_test_path_dead(x),
             Binding::SuppressedException(x) => {
                 let suppressed = x
                     .exits

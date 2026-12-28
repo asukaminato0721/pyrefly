@@ -374,6 +374,7 @@ impl<'a> BindingsBuilder<'a> {
                     Binding::Exhaustive(Box::new(ExhaustiveBinding {
                         kind: ExhaustivenessKind::ClassPatternCoverage,
                         narrow_entries,
+                        path_dead: None,
                     })),
                 ));
             }
@@ -1119,7 +1120,9 @@ impl<'a> BindingsBuilder<'a> {
     ) {
         for ops in [&narrow_ops.scope, &narrow_ops.body_only] {
             match unnarrowed {
-                None => self.bind_narrow_ops(ops, NarrowUseLocation::Span(range)),
+                None => {
+                    self.bind_narrow_ops(ops, NarrowUseLocation::Span(range));
+                }
                 Some(name) => {
                     let mut ops = ops.clone();
                     ops.0.shift_remove(name);
@@ -1463,6 +1466,7 @@ impl<'a> BindingsBuilder<'a> {
                     Binding::Exhaustive(Box::new(ExhaustiveBinding {
                         kind: ExhaustivenessKind::Match,
                         narrow_entries,
+                        path_dead: None,
                     }))
                 }
             };

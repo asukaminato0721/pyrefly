@@ -92,6 +92,8 @@ use crate::binding::binding::NNModuleRegistrationKind;
 use crate::binding::binding::NNModuleRegistrations;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::SuppressedException;
+use crate::binding::binding::TestPathBranch;
+use crate::binding::binding::TestPathDead;
 use crate::binding::binding::WrittenFacetsId;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::CurrentIdx;
@@ -10975,12 +10977,54 @@ impl<'a> BindingsBuilder<'a> {
         location: NarrowUseLocation,
     ) {
         match path {
-            PathChange::Narrows(ops) => self.bind_narrow_ops(&ops, location),
+            PathChange::Narrows(ops) => {
+                self.bind_narrow_ops(&ops, location);
+            }
             PathChange::Delta(delta) => {
                 let scope = self.scopes.current_mut();
                 let last_stmt_expr = scope.flow.facts.last_stmt_expr;
                 scope.write_path(delta);
                 scope.flow.facts.last_stmt_expr = last_stmt_expr;
+            }
+        }
+    }
+
+    /// Continue the current path with `path` and return a key that solves to `Never` if narrowing
+    /// along `path` reduced a live subject to `Never`. The key is stored under
+    /// `Key::TestPathDead(branch, key_range)` so expression solving can query it.
+    pub(crate) fn write_test_path_with_dead(
+        &mut self,
+        TestPath(path): TestPath,
+        location: NarrowUseLocation,
+        branch: TestPathBranch,
+        key_range: TextRange,
+    ) -> Option<Idx<Key>> {
+        match path {
+            PathChange::Narrows(ops) => {
+                let narrows = self.bind_narrow_ops(&ops, location);
+                if narrows.is_empty() {
+                    return None;
+                }
+                Some(self.insert_binding(
+                    Key::TestPathDead(branch, key_range),
+                    Binding::TestPathDead(Box::new(TestPathDead {
+                        previous: None,
+                        narrows: narrows.into_boxed_slice(),
+                    })),
+                ))
+            }
+            PathChange::Delta(delta) => {
+                let dead = delta.facts.last_stmt_expr;
+                let scope = self.scopes.current_mut();
+                let last_stmt_expr = scope.flow.facts.last_stmt_expr;
+                scope.write_path(delta);
+                scope.flow.facts.last_stmt_expr = last_stmt_expr;
+                dead.map(|dead| {
+                    self.insert_binding(
+                        Key::TestPathDead(branch, key_range),
+                        Binding::Forward(dead),
+                    )
+                })
             }
         }
     }
@@ -10992,6 +11036,7 @@ impl<'a> BindingsBuilder<'a> {
         match (&bound.true_path.0, &bound.false_path.0) {
             (PathChange::Narrows(_), PathChange::Narrows(_)) => {}
             (PathChange::Delta(true_path), PathChange::Delta(false_path)) => {
+                let last_stmt_expr = self.scopes.last_stmt_expr();
                 self.start_fork(range);
                 for path in [true_path, false_path] {
                     self.start_branch();
@@ -10999,6 +11044,7 @@ impl<'a> BindingsBuilder<'a> {
                     self.finish_branch();
                 }
                 self.finish_exhaustive_fork();
+                self.scopes.set_last_stmt_expr(last_stmt_expr);
             }
             _ => unreachable!("the paths through a test both narrow it or both are deltas"),
         }
@@ -11214,8 +11260,19 @@ impl<'a> BindingsBuilder<'a> {
         let range = test.range();
         let flow = &mut self.scopes.current_mut().flow;
         let facts = flow.facts.clone();
+        let previous = facts.last_stmt_expr;
         let mark = flow.mark();
-        self.bind_narrow_ops(&ops.negate(), NarrowUseLocation::Start(range));
+        let false_narrows = self.bind_narrow_ops(&ops.negate(), NarrowUseLocation::Start(range));
+        if !false_narrows.is_empty() {
+            let dead = self.insert_binding(
+                Key::TestPathDead(TestPathBranch::AtomicFalse, range),
+                Binding::TestPathDead(Box::new(TestPathDead {
+                    previous,
+                    narrows: false_narrows.into_boxed_slice(),
+                })),
+            );
+            self.scopes.current_mut().flow.facts.last_stmt_expr = Some(dead);
+        }
         let flow = &mut self.scopes.current_mut().flow;
         let false_path = Delta {
             entries: flow.snapshot_since(start.mark),
@@ -11223,7 +11280,17 @@ impl<'a> BindingsBuilder<'a> {
         };
         flow.roll_back(mark);
         flow.release(mark);
-        self.bind_narrow_ops(&ops, NarrowUseLocation::Span(range));
+        let true_narrows = self.bind_narrow_ops(&ops, NarrowUseLocation::Span(range));
+        if !true_narrows.is_empty() {
+            let dead = self.insert_binding(
+                Key::TestPathDead(TestPathBranch::AtomicTrue, range),
+                Binding::TestPathDead(Box::new(TestPathDead {
+                    previous,
+                    narrows: true_narrows.into_boxed_slice(),
+                })),
+            );
+            self.scopes.current_mut().flow.facts.last_stmt_expr = Some(dead);
+        }
         (false_path, Some(ops))
     }
 

@@ -104,6 +104,7 @@ use crate::binding::binding::NNModuleRegistrationKind;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::RaisedException;
 use crate::binding::binding::TParamRestrictionSyntax;
+use crate::binding::binding::TestPathBranch;
 use crate::binding::binding::TypeAliasBinding;
 use crate::binding::binding::TypeAliasParams;
 use crate::binding::bindings::BindingsBuilder;
@@ -2519,9 +2520,11 @@ impl<'a> BindingsBuilder<'a> {
                 // it sees what that test's negation narrows, such as a name it rules out through
                 // a relation between two names.
                 let exhaustive_key = if !exhaustive {
-                    self.write_test_path(
+                    let path_dead = self.write_test_path_with_dead(
                         mem::take(&mut latest_false_path),
                         NarrowUseLocation::End(if_range),
+                        TestPathBranch::IfElifFallthrough,
+                        if_range,
                     );
                     let narrow_entries = self.build_narrow_entries(&negated_prev_ops);
                     Some(self.insert_binding(
@@ -2529,6 +2532,7 @@ impl<'a> BindingsBuilder<'a> {
                         Binding::Exhaustive(Box::new(ExhaustiveBinding {
                             kind: ExhaustivenessKind::IfElif,
                             narrow_entries,
+                            path_dead,
                         })),
                     ))
                 } else {
