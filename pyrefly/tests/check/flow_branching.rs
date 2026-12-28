@@ -2355,6 +2355,71 @@ try:
     int("1")
 except (Exception, ValueError):  # E: `ValueError` is already caught earlier in this `try` statement, so it never matches here
     pass
+
+try:
+    int("1")
+except (OSError, Exception):  # E: `OSError` is redundant in this `except` clause, because `Exception` already catches it
+    pass
+
+try:
+    int("1")
+except (FileNotFoundError, OSError, Exception):  # E: `FileNotFoundError` is redundant in this `except` clause, because `Exception` already catches it # E: `OSError` is redundant in this `except` clause, because `Exception` already catches it
+    pass
+
+try:
+    int("1")
+except (ValueError, ValueError):  # E: `ValueError` is already caught earlier in this `try` statement, so it never matches here
+    pass
+
+try:
+    int("1")
+except (OSError, Exception, OSError):  # E: `OSError` is redundant in this `except` clause, because `Exception` already catches it # E: `OSError` is already caught earlier in this `try` statement, so it never matches here
+    pass
+
+try:
+    int("1")
+except (OSError, OSError, Exception):  # E: `OSError` is redundant in this `except` clause, because `Exception` already catches it # E: `OSError` is already caught earlier in this `try` statement, so it never matches here
+    pass
+"#,
+);
+
+// Redundant classes in a tuple can be covered by a combination of earlier clauses and later
+// siblings, or by unpacked/nested tuple aliases. Duplicates and equivalent combinations keep
+// the earlier entries and drop the later ones.
+testcase!(
+    test_redundant_exception_class_combinations_in_except_tuple,
+    r#"
+try:
+    int("1")
+except ValueError:
+    pass
+except ((ValueError, FileNotFoundError), OSError):  # E: `FileNotFoundError | ValueError` is redundant in this `except` clause, because other classes already catch every exception it matches
+    pass
+
+try:
+    int("1")
+except OSError:
+    pass
+except (OSError, Exception):  # E: `OSError` is already caught earlier in this `try` statement, so it never matches here
+    pass
+
+try:
+    int("1")
+except Exception:
+    pass
+except (OSError, Exception):  # E: This `except` clause is unreachable, because an earlier clause already catches `Exception`
+    pass
+
+PAIR = (ValueError, TypeError)
+try:
+    int("1")
+except (ValueError, PAIR):  # E: `ValueError` is redundant in this `except` clause, because `TypeError | ValueError` already catches it
+    pass
+
+try:
+    int("1")
+except (ValueError, TypeError, PAIR):  # E: `TypeError | ValueError` is already caught earlier in this `try` statement, so it never matches here
+    pass
 "#,
 );
 
@@ -2410,6 +2475,24 @@ def covered(dynamic: type[Exception]) -> None:
         pass
     except dynamic:  # E: This `except` clause is unreachable, because an earlier clause already catches `Exception`
         pass
+
+# A later guaranteed class still covers an earlier dynamic bound, while a later dynamic
+# class does not guarantee catching an earlier concrete class.
+def dynamic_in_tuple(dynamic: type[Exception]) -> None:
+    try:
+        int("1")
+    except (dynamic, Exception):  # E: `Exception` is redundant in this `except` clause, because `Exception` already catches it
+        pass
+
+    try:
+        int("1")
+    except (dynamic, OSError):
+        pass
+
+    try:
+        int("1")
+    except (OSError, dynamic):
+        pass
 "#,
 );
 
@@ -2431,6 +2514,16 @@ def as_sibling() -> None:
     try:
         int("1")
     except ((ValueError if f else TypeError), ValueError):
+        pass
+
+    try:
+        int("1")
+    except (ValueError, (ValueError if f else TypeError)):
+        pass
+
+    try:
+        int("1")
+    except ((ValueError if f else TypeError), Exception):  # E: `TypeError | ValueError` is redundant in this `except` clause, because `Exception` already catches it
         pass
 
 def across_clauses() -> None:
@@ -2487,6 +2580,11 @@ try:
 except* Exception:
     pass
 except* ValueError:  # E: This `except*` clause is unreachable, because an earlier clause already catches `Exception`
+    pass
+
+try:
+    int("1")
+except* (OSError, Exception):  # E: `OSError` is redundant in this `except*` clause, because `Exception` already catches it
     pass
 "#,
 );
