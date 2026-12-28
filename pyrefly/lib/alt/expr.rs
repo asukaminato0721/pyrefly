@@ -1235,19 +1235,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .expr_infer_impl(&x.orelse, hint, errors, type_form_context)
                         .into_ty(),
                     None => {
-                        let body_type = self
+                        let mut body_type = self
                             .expr_infer_impl(&x.body, hint, errors, type_form_context)
                             .into_ty();
                         // Like `optional_list or []`, use the preceding branch as a soft hint
                         // for the next one so an empty container pins its element type.
                         let orelse_hint = hint.or_else(|| Some(HintRef::soft(&body_type)));
-                        let orelse_type = self
+                        let mut orelse_type = self
                             .expr_infer_impl(&x.orelse, orelse_hint, errors, type_form_context)
                             .into_ty();
                         match self.as_bool(&condition_type, x.test.range(), errors) {
                             Some(true) => body_type,
                             Some(false) => orelse_type,
-                            None => self.union(body_type, orelse_type),
+                            None => {
+                                if self.pin_partial_type_from_sibling(&body_type, &orelse_type) {
+                                    self.expand_mut(&mut body_type);
+                                }
+                                if self.pin_partial_type_from_sibling(&orelse_type, &body_type) {
+                                    self.expand_mut(&mut orelse_type);
+                                }
+                                self.union(body_type, orelse_type)
+                            }
                         }
                     }
                 }

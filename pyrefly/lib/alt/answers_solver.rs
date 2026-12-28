@@ -3097,6 +3097,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ))
     }
 
+    /// Whether `idx` is currently on the calculation stack or part of an active SCC.
+    pub(crate) fn is_key_active(&self, idx: Idx<Key>) -> bool {
+        self.stack()
+            .is_active(&CalcId(self.answers.handle().dupe(), Key::to_anyidx(idx)))
+    }
+
     /// Calculate `idx` and report whether the returned answer is the one
     /// published in its result slot.
     ///

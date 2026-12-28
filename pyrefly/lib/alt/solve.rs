@@ -3382,16 +3382,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Inline first-use pinning for NameAssign.
         let mut type_info = if let Binding::NameAssign(na) = binding
             && self.solver().config.infer_with_first_use
-            && na.def_idx.is_some()
+            && let Some(def_idx) = na.def_idx
             && na.annotation.is_none()
-            && let FirstUse::UsedBy(first_use_idx) = &na.first_use
         {
-            self.solve_binding_with_first_use_pinning(
-                binding,
-                na.def_idx.unwrap(),
-                *first_use_idx,
-                errors,
-            )
+            match na.first_use {
+                FirstUse::UsedBy(first_use_idx) => self.solve_binding_with_first_use_pinning(
+                    binding,
+                    def_idx,
+                    first_use_idx,
+                    errors,
+                ),
+                FirstUse::Phi(phi_idx) => {
+                    self.solve_binding_with_phi_pinning(binding, def_idx, phi_idx, errors)
+                }
+                FirstUse::Undetermined | FirstUse::DoesNotPin => {
+                    self.binding_to_type_info(binding, errors)
+                }
+            }
         } else {
             self.binding_to_type_info(binding, errors)
         };
@@ -3529,6 +3536,213 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
         // Step 5: Remove the partial answer, we've finished with it, and proceed to
         // pinning as usual before we expose this result as an answer.
+        self.clear_partial_answer(def_idx);
+        type_info
+    }
+
+    /// Follow `forward_target` links from `start`, guarding against cycles.
+    fn follow_forward_target(&self, start: Idx<Key>) -> Idx<Key> {
+        let mut current = start;
+        let mut anchor = start;
+        let mut steps = 0u64;
+        while let Some(next) = self.bindings().get(current).forward_target() {
+            current = next;
+            if current == anchor {
+                break;
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                anchor = current;
+            }
+        }
+        current
+    }
+
+    /// Whether `ty` contains an unsolved partial variable inside a structured type
+    /// (such as `list[V]` or `dict[K, V]`), excluding bare top-level `Type::Var`s.
+    fn has_structured_partial_type(&self, ty: &Type) -> bool {
+        if !ty.may_contain_placeholder_var() {
+            return false;
+        }
+        let expanded = self.solver().expand(ty.clone(), self);
+        let solver = self.solver();
+        expanded.as_unions().iter().any(|member| {
+            !matches!(member, Type::Var(_))
+                && member
+                    .collect_maybe_placeholder_vars()
+                    .iter()
+                    .any(|v| solver.var_is_partial(*v))
+        })
+    }
+
+    /// Try to pin unsolved partial variables inside structured types in `partial_ty`
+    /// using concrete members of `sibling_ty`. Returns `true` if any partial variable
+    /// was pinned.
+    ///
+    /// Bare top-level `Type::Var`s are skipped so an unconstrained placeholder (like the
+    /// return of `def foo[T](x: list[T]) -> T`) is not falsely narrowed to an unrelated
+    /// sibling branch type.
+    #[inline(never)]
+    pub(crate) fn pin_partial_type_from_sibling(
+        &self,
+        partial_ty: &Type,
+        sibling_ty: &Type,
+    ) -> bool {
+        if !partial_ty.may_contain_placeholder_var() {
+            return false;
+        }
+        let partial = self.solver().expand(partial_ty.clone(), self);
+        let sibling = self.solver().expand(sibling_ty.clone(), self);
+        let solver = self.solver();
+        let mut pinned_any = false;
+
+        for partial_member in partial.as_unions() {
+            if matches!(partial_member, Type::Var(_)) {
+                continue;
+            }
+            let mut partial_vars: Vec<_> = partial_member
+                .collect_maybe_placeholder_vars()
+                .into_iter()
+                .filter(|v| solver.var_is_partial(*v))
+                .collect();
+            if partial_vars.is_empty() {
+                continue;
+            }
+            for sibling_member in sibling.as_unions() {
+                if sibling_member.is_any()
+                    || sibling_member.is_never()
+                    || sibling_member
+                        .collect_maybe_placeholder_vars()
+                        .iter()
+                        .any(|v| solver.var_is_partial(*v))
+                {
+                    continue;
+                }
+                let try_pin = |got: &Type, want: &Type| -> bool {
+                    let snapshot = solver.snapshot_exact_vars(&partial_vars);
+                    let matched = self.is_subset_eq(got, want)
+                        && !solver.has_new_instantiation_errors(&snapshot);
+                    if !matched {
+                        solver.restore_vars(snapshot);
+                        return false;
+                    }
+                    // Commit only if at least one partial variable received a concrete
+                    // (non-partial, non-implicit/error `Any`) solution.
+                    let made_progress = partial_vars.iter().any(|&v| {
+                        !solver.var_is_partial(v)
+                            && !matches!(
+                                solver.expand(v.to_type(self.heap), self),
+                                Type::Any(
+                                    AnyStyle::Implicit | AnyStyle::Error | AnyStyle::MissingImport
+                                )
+                            )
+                    });
+                    if !made_progress {
+                        solver.restore_vars(snapshot);
+                        return false;
+                    }
+                    true
+                };
+                // Try `partial <: sibling` first so invariant containers preserve literal
+                // element types and supertype siblings like `Sequence[int]` constrain `list[V]`;
+                // fall back to `sibling <: partial` for subtype siblings like `SubList[int]`
+                // or anonymous TypedDicts.
+                if try_pin(partial_member, sibling_member)
+                    || try_pin(sibling_member, partial_member)
+                {
+                    pinned_any = true;
+                    partial_vars.retain(|v| solver.var_is_partial(*v));
+                    if partial_vars.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        pinned_any
+    }
+
+    /// Pin partial container types in a `NameAssign` whose first use is a control-flow
+    /// `Binding::Phi` by inspecting the phi's reachable sibling branches.
+    #[inline(never)]
+    fn solve_binding_with_phi_pinning(
+        &self,
+        binding: &Binding,
+        def_idx: Idx<Key>,
+        phi_idx: Idx<Key>,
+        errors: &ErrorCollector,
+    ) -> TypeInfo {
+        let type_info = self.binding_to_type_info(binding, errors);
+        if !self.has_structured_partial_type(type_info.ty()) {
+            return type_info;
+        }
+        let Binding::Phi(_, branches, _) = self.bindings().get(phi_idx) else {
+            unreachable!("FirstUse::Phi must point to a Binding::Phi");
+        };
+        self.store_partial_answer(def_idx, Arc::new(type_info.clone()));
+        for branch in branches {
+            let sibling_key = self.follow_forward_target(branch.value_key);
+            if sibling_key == def_idx {
+                continue;
+            }
+            if let Some(path) = branch.reach
+                && let Some(term_key) = self.bindings().label(path.label).paths[path.path as usize]
+            {
+                let reaches = if let Some(ans) = self.current().get_idx(term_key) {
+                    !ans.ty().is_never()
+                } else if self.is_key_active(term_key) {
+                    true
+                } else {
+                    !self
+                        .binding_to_type_info(
+                            self.bindings().get(term_key),
+                            &self.error_swallower(),
+                        )
+                        .ty()
+                        .is_never()
+                };
+                if !reaches {
+                    continue;
+                }
+            }
+            let sibling_info: Cow<'_, TypeInfo> =
+                if let Some(ans) = self.current().get_idx(sibling_key) {
+                    Cow::Borrowed(ans)
+                } else if self.is_key_active(sibling_key) {
+                    continue;
+                } else {
+                    match self.bindings().get(sibling_key) {
+                        sibling_binding @ Binding::NameAssign(na)
+                            if !matches!(na.first_use, FirstUse::UsedBy(_)) =>
+                        {
+                            // Evaluate at the current CalcStack height so we neither trigger
+                            // sibling `FirstUse::Phi` recursion nor cycle on direct reads of `def_idx`.
+                            Cow::Owned(
+                                self.binding_to_type_info(sibling_binding, &self.error_swallower()),
+                            )
+                        }
+                        Binding::LoopPhi(phi)
+                            if phi.entering == def_idx
+                                || phi.prior == def_idx
+                                || phi.branches.contains(&def_idx) =>
+                        {
+                            continue;
+                        }
+                        Binding::Narrow(target, ..)
+                            if self.follow_forward_target(*target) == def_idx =>
+                        {
+                            continue;
+                        }
+                        _ => Cow::Borrowed(self.get_idx(sibling_key)),
+                    }
+                };
+            if sibling_info.ty().is_never() {
+                continue;
+            }
+            self.pin_partial_type_from_sibling(type_info.ty(), sibling_info.ty());
+            if !self.has_structured_partial_type(type_info.ty()) {
+                break;
+            }
+        }
         self.clear_partial_answer(def_idx);
         type_info
     }

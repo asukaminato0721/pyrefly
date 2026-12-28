@@ -1598,6 +1598,7 @@ impl Bindings {
         }
         builder.bind_deferred_captures();
         builder.process_deferred_bound_names();
+        builder.link_undetermined_first_uses_to_phis();
         builder.report_circular_annotations();
 
         // Validate that all entries in __all__ are defined in the module.
@@ -4026,6 +4027,64 @@ impl<'a> BindingsBuilder<'a> {
             && matches!(na.first_use, FirstUse::Undetermined)
         {
             na.first_use = FirstUse::DoesNotPin;
+        }
+    }
+
+    /// Link unannotated assignments whose `first_use` is still `Undetermined` after all
+    /// reads have been processed to the innermost control-flow `Binding::Phi` that merges
+    /// them with other branches, so sibling branches can pin empty containers.
+    fn link_undetermined_first_uses_to_phis(&mut self) {
+        if !self.infer_with_first_use() {
+            return;
+        }
+        let mut links: Vec<(Idx<Key>, Idx<Key>)> = Vec::new();
+        for (phi_idx, binding) in self.table.types.1.iter() {
+            if !matches!(self.idx_to_key(phi_idx), Key::Phi(_) | Key::ClassSlot(_)) {
+                continue;
+            }
+            let Binding::Phi(JoinStyle::SimpleMerge | JoinStyle::ReassignmentOf(_), branches, _) =
+                binding
+            else {
+                continue;
+            };
+            if branches.len() < 2 {
+                continue;
+            }
+            for branch in branches {
+                let mut current = branch.value_key;
+                let mut anchor = current;
+                let mut steps = 0u64;
+                loop {
+                    match self.idx_to_binding(current) {
+                        Some(Binding::NameAssign(na))
+                            if na.def_idx.is_some()
+                                && na.annotation.is_none()
+                                && matches!(na.first_use, FirstUse::Undetermined) =>
+                        {
+                            links.push((current, phi_idx));
+                            break;
+                        }
+                        Some(binding) if let Some(target) = binding.forward_target() => {
+                            current = target;
+                        }
+                        _ => break,
+                    }
+                    if current == anchor {
+                        break;
+                    }
+                    steps += 1;
+                    if steps.is_power_of_two() {
+                        anchor = current;
+                    }
+                }
+            }
+        }
+        for (def_idx, phi_idx) in links {
+            if let Some(Binding::NameAssign(na)) = self.idx_to_binding_mut(def_idx)
+                && matches!(na.first_use, FirstUse::Undetermined)
+            {
+                na.first_use = FirstUse::Phi(phi_idx);
+            }
         }
     }
 

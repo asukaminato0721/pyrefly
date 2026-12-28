@@ -2741,6 +2741,9 @@ pub(crate) enum FirstUse {
     /// This binding is the first use, we should calculate it to get first-use based
     /// inference.
     UsedBy(Idx<Key>),
+    /// No pinning read occurred before this assignment flowed into a control-flow
+    /// `Binding::Phi`; sibling branches of that phi may pin partial container types.
+    Phi(Idx<Key>),
 }
 
 /// A phi node for a name defined above a loop that the loop may reassign.
