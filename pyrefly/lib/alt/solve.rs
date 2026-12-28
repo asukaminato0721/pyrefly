@@ -6451,10 +6451,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Handle `BindingExpect::ExceptClauseReachability` - report the exception classes of
-    /// an `except` clause that can never match, because they are already caught earlier in
-    /// the same `try` statement. When that is true of every class the clause lists, the
-    /// clause as a whole never runs and is reported instead.
+    /// Handle `BindingExpect::ExceptClauseReachability` - report exception classes in an
+    /// `except` clause that are redundant, either because they are already caught earlier in
+    /// the same `try` statement or because another class in the same clause already catches
+    /// them. When every class the clause lists is caught earlier, the clause as a whole never
+    /// runs and is reported instead.
     fn check_except_clause_reachability(
         &self,
         catches: &ExceptClauseCatches,
@@ -6524,9 +6525,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         };
 
-        // Walk the clause's classes in order against everything caught before them, which
-        // includes their own earlier siblings: `except (Exception, ValueError)` never
-        // matches on `ValueError` either.
+        // Build the union of guaranteed classes caught before each element: all earlier
+        // clauses plus earlier siblings in this clause.
         let preceding_caught: Vec<Type> = preceding
             .iter()
             .filter_map(|idx| {
@@ -6538,15 +6538,63 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             })
             .collect();
         let mut caught = self.unions(preceding_caught.clone());
-        let mut redundant = Vec::new();
-        for (ty, ty_range, guaranteed) in &classes {
-            // Nothing has been caught yet while `caught` is `Never`, and a class that is
-            // itself `Never` (`except ()`) matches nothing at all, a different problem.
-            if !caught.is_never() && !ty.is_never() && self.is_subset_eq(ty, &caught) {
-                redundant.push((ty.clone(), *ty_range));
-            }
+        let mut caught_before = Vec::with_capacity(classes.len());
+        for (ty, _, guaranteed) in &classes {
+            caught_before.push(caught.clone());
             if *guaranteed {
                 caught = self.unions(vec![caught, ty.clone()]);
+            }
+        }
+
+        // Walk right-to-left so a class is also marked redundant when a broader surviving
+        // sibling after it already catches everything it matches (e.g. `except (OSError, Exception)`).
+        // Checking duplicates right-to-left keeps the first occurrence and drops later ones.
+        // Because a class is only added to `kept_right` when it survives, the remaining
+        // classes always preserve the same union of caught exceptions.
+        enum RedundancyReason {
+            CaughtEarlier,
+            CoveredLater(Option<Type>),
+        }
+        let mut kept_right_types = Vec::new();
+        let mut kept_right = self.heap.mk_never();
+        let mut redundant = Vec::new();
+        for ((ty, ty_range, guaranteed), earlier) in classes.iter().zip(caught_before.iter()).rev()
+        {
+            // A class that is itself `Never` (`except ()`) matches nothing at all, a
+            // different problem.
+            if !ty.is_never() {
+                let covered_by_earlier = !earlier.is_never() && self.is_subset_eq(ty, earlier);
+                if covered_by_earlier {
+                    redundant.push((ty.clone(), *ty_range, RedundancyReason::CaughtEarlier));
+                    continue;
+                }
+                if !kept_right.is_never() {
+                    let covered_with_later = if earlier.is_never() {
+                        self.is_subset_eq(ty, &kept_right)
+                    } else {
+                        self.is_subset_eq(
+                            ty,
+                            &self.unions(vec![earlier.clone(), kept_right.clone()]),
+                        )
+                    };
+                    if covered_with_later {
+                        let culprit = kept_right_types
+                            .iter()
+                            .rev()
+                            .find(|later_ty| self.is_subset_eq(ty, later_ty))
+                            .cloned();
+                        redundant.push((
+                            ty.clone(),
+                            *ty_range,
+                            RedundancyReason::CoveredLater(culprit),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            if *guaranteed {
+                kept_right_types.push(ty.clone());
+                kept_right = self.unions(vec![kept_right, ty.clone()]);
             }
         }
         if redundant.is_empty() {
@@ -6555,15 +6603,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
         let keyword = if is_star { "except*" } else { "except" };
         if redundant.len() < classes.len() {
-            for (ty, ty_range) in redundant {
+            for (ty, ty_range, reason) in redundant.into_iter().rev() {
+                let message = match reason {
+                    RedundancyReason::CaughtEarlier => format!(
+                        "`{}` is already caught earlier in this `try` statement, so it never matches here",
+                        self.display(ty)
+                    ),
+                    RedundancyReason::CoveredLater(Some(culprit)) => format!(
+                        "`{}` is redundant in this `{keyword}` clause, because `{}` already catches it",
+                        self.display(ty),
+                        self.display(culprit)
+                    ),
+                    RedundancyReason::CoveredLater(None) => format!(
+                        "`{}` is redundant in this `{keyword}` clause, because other classes already catch every exception it matches",
+                        self.display(ty)
+                    ),
+                };
                 self.error(
                     errors,
                     ty_range,
                     ErrorKind::UnreachableExceptClause,
-                    format!(
-                        "`{}` is already caught earlier in this `try` statement, so it never matches here",
-                        self.display(ty)
-                    ),
+                    message,
                 );
             }
             return;
