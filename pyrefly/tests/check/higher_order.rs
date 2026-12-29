@@ -1411,7 +1411,7 @@ assert_type(promoted(identity), int)
 testcase!(
     test_generic_callback_shared_parameter_accepts_distinct_types,
     r#"
-from typing import Callable, assert_type
+from typing import Callable, Hashable, assert_type
 
 def show[N](a: N, b: N) -> None: ...
 def g[K: int, V](k: K, v: V, f: Callable[[K, V], object]) -> tuple[K, V]: ...
@@ -1422,6 +1422,21 @@ def choose[N](a: N, b: N) -> N: ...
 def project[K: int, V, R](k: K, v: V, f: Callable[[K, V], R]) -> tuple[K, V, R]: ...
 
 assert_type(project(1, "", choose), tuple[int, str, int | str])
+
+def show_hashable[N: Hashable](a: N, b: N) -> None: ...
+
+assert_type(g(1, "", show_hashable), tuple[int, str])
+g(1, [1], show_hashable)  # E: is not assignable
+
+def choose_hashable[N: Hashable](a: N, b: N) -> N: ...
+
+assert_type(project(1, "", choose_hashable), tuple[int, str, int | str])
+
+def one[N: int](a: N) -> None: ...
+def late[T](x: T, cb: Callable[[T], None], y: T) -> T: ...
+
+late(1, one, "")  # E: is not assignable
+assert_type(late(1, one, True), int)
     "#,
 );
 

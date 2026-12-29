@@ -354,7 +354,7 @@ impl Variable {
     fn restriction<'a>(
         &'a self,
         env: &'a dyn TypeEnv,
-    ) -> Option<(&'a Quantified, &'a Restriction)> {
+    ) -> Option<(&'a Quantified, Cow<'a, Restriction>)> {
         let (q, restriction) = match self {
             Self::Quantified {
                 quantified,
@@ -4856,39 +4856,46 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
 
         let r1 = a.restriction(&self.type_order);
         let r2 = b.restriction(&self.type_order);
-        // Several caller parameters can flow into the same callback parameter. Each
-        // contributes a lower bound without imposing its own restriction on the others.
+        let r2_restriction = r2.as_ref().map(|(_, r)| r.as_ref());
         let is_typevar = |var: &Variable| {
             matches!(
                 var,
                 Variable::Quantified { quantified, .. } if quantified.kind() == QuantifiedKind::TypeVar
             )
         };
+        let captured = self.overload_param_vars.contains(&v1);
+        // Several caller parameters can flow into the same callback parameter. Each
+        // contributes a lower bound without imposing its own restriction on the others,
+        // while keeping the callback parameter's upper bound on the caller variable.
         let callback_input = self.active_call_context.argument_side() == ArgumentSide::Want
-            && r2.is_none()
+            && !captured
+            && matches!(r2_restriction, None | Some(Restriction::Bound(_)))
             && is_typevar(&a)
             && is_typevar(&b);
+        let callback_bound = match r2_restriction {
+            Some(Restriction::Bound(bound)) if callback_input => Some(bound.clone()),
+            _ => None,
+        };
         // Pruning checks the branch's restriction against the caller's solved type.
         // Try constraints now so a successful match still promotes to the selected type.
-        let captured = self.overload_param_vars.contains(&v1);
-        let check_lower = match r2 {
+        let check_lower = match r2_restriction {
             None => callback_input,
-            Some((_, Restriction::Bound(_))) => !captured,
+            Some(Restriction::Bound(_)) => !captured,
             Some(_) => true,
         };
         let defer_constraint_error =
-            captured && matches!(r2, Some((_, Restriction::Constraints(_))));
+            captured && matches!(r2_restriction, Some(Restriction::Constraints(_)));
         let lower = a
             .bounds()
             .filter(|bounds| check_lower && !bounds.lower.is_empty())
             .map(|bounds| bounds.lower.clone());
-        let upper = r1.and_then(|(q, restriction)| {
+        let upper = r1.as_ref().and_then(|(q, restriction)| {
             let bounds = b.bounds().filter(|bounds| !bounds.upper.is_empty())?;
             let mut upper = bounds.upper.clone();
             if let Some(bounds) = a.bounds() {
                 upper.extend_from_slice(&bounds.upper);
             }
-            Some((q.name().clone(), restriction.clone(), upper))
+            Some((q.name().clone(), restriction.as_ref().clone(), upper))
         });
 
         // Unification preserves the second variable. Keep the stricter restriction for
@@ -4903,7 +4910,7 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             match (&*a, &*b) {
                 (Variable::Quantified { .. }, Variable::Quantified { .. })
                 | (Variable::PartialQuantified(_), Variable::PartialQuantified(_)) => {
-                    match (r1, r2) {
+                    match (&r1, &r2) {
                         (Some(_), None) => UnificationOrder::Known((v2, v1)),
                         (None, _) => UnificationOrder::Known((v1, v2)),
                         (Some((q1, x)), Some((q2, y))) => UnificationOrder::Compare((
@@ -4948,6 +4955,17 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             self.solver
                 .check_typevar_upper_bounds(name, restriction, upper, self.type_order)?;
         }
+        if callback_input && let Some((lower, vars)) = transfer {
+            return self.with_snapshot(&vars, |me| {
+                lower
+                    .iter()
+                    .try_for_each(|bound| me.is_subset_eq(bound, &Type::Var(v2)))?;
+                if let Some(bound) = callback_bound {
+                    me.is_subset_eq(&Type::Var(v1), &bound)?;
+                }
+                Ok(())
+            });
+        }
         let (x, y) = match order {
             UnificationOrder::Known(order) => order,
             UnificationOrder::Compare((b1, b2)) => {
@@ -4967,10 +4985,9 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     .iter()
                     .try_for_each(|bound| me.is_subset_eq(bound, &Type::Var(v2)))
             }) {
-                SubsetWithSnapshotResult::Ok if callback_input => return Ok(()),
-                SubsetWithSnapshotResult::Ok => Some(lower),
-                SubsetWithSnapshotResult::Err(_) if defer_constraint_error => None,
-                SubsetWithSnapshotResult::Err(error) => return Err(error),
+                Ok(()) => Some(lower),
+                Err(_) if defer_constraint_error => None,
+                Err(error) => return Err(error),
             }
         } else {
             None
@@ -5991,10 +6008,19 @@ mod tests {
                 let solver = Solver::new(SolverConfig::default());
                 let uniques = UniqueFactory::new();
                 let order = answers.type_order();
+                let int_class = order.stdlib().int().class_object();
                 let partial = Var::new(&uniques);
                 solver.variables.lock().insert_fresh(
                     partial,
-                    Variable::PartialQuantified(receiver(order.stdlib().int().clone().to_type())),
+                    Variable::PartialQuantified(Quantified::type_var(
+                        Name::new_static("Self"),
+                        QuantifiedIdentity::new(
+                            int_class.module_key(),
+                            AnchorIndex::first(QuantifiedAnchor::Class(int_class.index())),
+                            QuantifiedOrigin::SelfOf,
+                        ),
+                        PreInferenceVariance::Invariant,
+                    )),
                 );
                 let lower = solver.fresh_unwrap(&uniques);
                 let upper = solver.fresh_unwrap(&uniques);
