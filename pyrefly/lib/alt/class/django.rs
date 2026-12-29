@@ -545,7 +545,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.heap.mk_class_type(queryset.with_django_base(base))
     }
 
-    /// Refine literal projections and reset narrowed rows when `annotate()` can change them.
+    /// Refine literal projections and discard a shape when annotations can change it.
     pub(crate) fn specialize_django_projection_call(
         &self,
         result: Type,
@@ -584,21 +584,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return None;
         };
         let row = &base.targs().as_slice()[1];
-        if self.is_django_queryset_method(metadata, "annotate") {
+        let annotation = self.is_django_queryset_method(metadata, "annotate");
+        if annotation {
             if args.is_empty() && keywords.is_empty() {
                 return None;
             }
-            return match row {
+            if matches!(row, Type::Tuple(_)) {
                 // Non-flat values_list rows gain columns when annotations are selected.
-                Type::Tuple(_) => Some(self.heap.mk_any_explicit()),
-                Type::AnonymousTypedDict(_) => Some(self.heap.mk_class_type(self.stdlib.dict(
-                    self.heap.mk_class_type(self.stdlib.str().clone()),
-                    self.heap.mk_any_explicit(),
-                ))),
-                _ => None,
-            };
+                return Some(self.heap.mk_any_explicit());
+            }
+            if !matches!(row, Type::AnonymousTypedDict(_)) {
+                return None;
+            }
         }
-        let source = if let Type::BoundMethod(method) = callee
+        let source = if annotation {
+            Some(row.clone())
+        } else if let Type::BoundMethod(method) = callee
             && let Type::ClassType(receiver) = &method.obj
         {
             self.django_queryset_base(receiver)
@@ -614,11 +615,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut context = self
             .heap
             .mk_class_type(model.clone().with_instance_fields(context_fields.clone()));
-        if keywords.iter().any(|keyword| keyword.arg.is_none()) {
-            return None;
+        let dictionary = || {
+            self.heap.mk_class_type(self.stdlib.dict(
+                self.heap.mk_class_type(self.stdlib.str().clone()),
+                self.heap.mk_any_explicit(),
+            ))
+        };
+        let unresolved = || annotation.then(dictionary);
+        if keywords.iter().any(|keyword| keyword.arg.is_none()) || (annotation && !args.is_empty())
+        {
+            return unresolved();
         }
         let is_values_list = self.is_django_queryset_method(metadata, "values_list");
-        let mut fields: SmallMap<Name, TypedDictField> = SmallMap::new();
+        let mut fields: SmallMap<Name, TypedDictField> = if annotation {
+            context_fields.fields.iter().cloned().collect()
+        } else {
+            SmallMap::new()
+        };
         let mut flat = false;
         let mut named = false;
         for keyword in keywords {
@@ -639,7 +652,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } else {
                 let ty = self.django_expression_type(&value, &context);
                 if ty.any(Type::is_any) {
-                    return None;
+                    return unresolved();
                 }
                 let field = TypedDictField {
                     ty,

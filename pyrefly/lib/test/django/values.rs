@@ -72,6 +72,34 @@ assert_type(named, Any)
 );
 
 django_testcase!(
+    test_django_values_annotated_rows,
+    r#"
+from decimal import Decimal
+from typing import Any, assert_type
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    price = models.DecimalField(max_digits=8, decimal_places=2)
+
+grouped = Book.objects.values("author__name").annotate(total=models.Sum("price"))
+assert_type(grouped.get()["author__name"], str)
+assert_type(grouped.get()["total"], Decimal | None)
+total = models.Sum("price")
+assert_type(Book.objects.values("author__name").annotate(total=total).get()["total"], Decimal | None)
+assert_type(grouped.annotate(copied=models.F("total")).get()["copied"], Decimal | None)
+assert_type(grouped.annotate(n=models.Count("pk")).get()["n"], int)
+assert_type(grouped.values_list("total", flat=True).get(), Decimal | None)
+assert_type(Book.objects.values("price").annotate(total=models.Sum("price", output_field=models.IntegerField())).get()["total"], int | None)
+assert_type(Book.objects.values("price").annotate(total=models.Sum("price", default=0)).get()["total"], Decimal)
+assert_type(Book.objects.values("price").annotate(unknown=object()).get(), dict[str, Any])
+"#,
+);
+
+django_testcase!(
     test_django_projection_annotation_fallbacks,
     r#"
 from typing import Any, assert_type
@@ -87,7 +115,7 @@ assert_type(Book.objects.values_list("title").annotate(n=models.Count("id")).get
 assert_type(Book.objects.values_list("title").annotate(models.Count("id")).get(), Any)
 assert_type(Book.objects.values_list("title").annotate().get(), tuple[str])
 assert_type(Book.objects.values_list("title", flat=True).annotate(n=models.Count("id")).get(), str)
-assert_type(Book.objects.values("title").annotate(n=models.Count("id")).get(), dict[str, Any])
+assert_type(Book.objects.values("title").annotate(models.Count("id")).get(), dict[str, Any])
 assert_type(Book.objects.values("title").annotate().get()["title"], str)
 assert_type(Book.objects.values("title", unknown=object()).get(), dict[str, Any])
 assert_type(Book.objects.values("title").annotate(unknown=object()).get(), dict[str, Any])
