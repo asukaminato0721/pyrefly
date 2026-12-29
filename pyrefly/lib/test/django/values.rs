@@ -148,3 +148,21 @@ class CustomQuerySet(models.QuerySet[Book]):
 assert_type(CustomQuerySet().values_list("title", flat=True).get(), Any)
 "#,
 );
+
+django_testcase!(
+    test_django_values_allow_extra_keys,
+    r#"
+from typing import Any, assert_type
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=10)
+
+row = Book.objects.values("title").get()
+assert_type(row["title"], str)
+row["extra"] = 1
+row["object"] = object()
+row.update({"another": 1})
+assert_type(row["unresolved"], Any)
+"#,
+);

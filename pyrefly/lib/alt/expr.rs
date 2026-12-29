@@ -2861,6 +2861,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             {
                 let typed_dict_fields: Vec<_> = typed_dict_fields_map.into_iter().collect();
                 return self.heap.mk_anonymous_typed_dict(AnonymousTypedDictInner {
+                    fallback_value_type: None,
                     fields: typed_dict_fields,
                 });
             }
@@ -4596,8 +4597,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 }
                 Type::AnonymousTypedDict(typed_dict) => {
-                    // Every key of an anonymous TypedDict is optional and its extra items type is
-                    // the union of its field types, so an unknown key is not an error.
+                    // Extra keys use the dictionary value type, so an unknown key is not an error.
                     let value_ty = typed_dict.compute_value_type(self.heap, self);
                     self.distribute_over_union(&slice_ty, |ty| {
                         match self.literal_typed_dict_key_name(ty) {

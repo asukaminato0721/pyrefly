@@ -1357,6 +1357,7 @@ mod tests {
             .ad_hoc_solve(&handle, "union_absorption_specialization", |solver| {
                 let object = solver.stdlib().object().clone();
                 let fields = AnonymousTypedDictInner {
+                    fallback_value_type: None,
                     fields: vec![(
                         Name::new_static("marker"),
                         TypedDictField {

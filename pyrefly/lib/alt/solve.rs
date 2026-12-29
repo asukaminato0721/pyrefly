@@ -8371,9 +8371,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             }
                         }
                     }
-                    // An anonymous TypedDict has no required or read-only keys, and its extra
-                    // items type is the union of its field types, so any string key can be
-                    // assigned; only the value needs checking.
+                    // An anonymous TypedDict permits extra string keys. Their values must
+                    // match its dictionary value type.
                     (Type::AnonymousTypedDict(typed_dict), key)
                         if let Some(field_name) = self.literal_typed_dict_key_name(key) =>
                     {

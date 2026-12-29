@@ -682,9 +682,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         )
                     })
                     .collect();
-                return self
-                    .heap
-                    .mk_anonymous_typed_dict(AnonymousTypedDictInner { fields });
+                return self.heap.mk_anonymous_typed_dict(AnonymousTypedDictInner {
+                    fallback_value_type: None,
+                    fields,
+                });
             }
         }
         self.freeform_call_infer(

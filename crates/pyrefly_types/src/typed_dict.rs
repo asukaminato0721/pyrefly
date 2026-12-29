@@ -43,13 +43,17 @@ impl TypedDictField {
 )]
 pub struct AnonymousTypedDictInner {
     pub fields: Vec<(Name, TypedDictField)>,
+    /// The declared dictionary value type, when it differs from the inferred field union.
+    pub fallback_value_type: Option<Type>,
 }
 
 impl AnonymousTypedDictInner {
-    /// Compute the union of all field value types. This is derived from `fields`
-    /// rather than stored, to avoid duplicating the type tree at each nesting
-    /// level (which caused 2^N memory growth for nested dict literals).
+    /// Use the declared dictionary value type, or infer the union from its fields.
+    /// Deriving the union avoids duplicating the type tree for nested dict literals.
     pub fn compute_value_type(&self, heap: &TypeHeap, env: &dyn TypeEnv) -> Type {
+        if let Some(ty) = &self.fallback_value_type {
+            return ty.clone();
+        }
         let tys: Vec<Type> = self.fields.iter().map(|(_, f)| f.ty.clone()).collect();
         simplify::unions(tys, env, heap)
     }

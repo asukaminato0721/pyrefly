@@ -438,7 +438,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(AnonymousTypedDictInner { fields })
+        Some(AnonymousTypedDictInner {
+            fields,
+            fallback_value_type: None,
+        })
     }
 
     /// Refine only the dictionary result declared by Django's aggregate stubs.
@@ -699,6 +702,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             Some(self.heap.mk_anonymous_typed_dict(AnonymousTypedDictInner {
                 fields: fields.into_iter().collect(),
+                fallback_value_type: Some(self.heap.mk_any_explicit()),
             }))
         }
     }
