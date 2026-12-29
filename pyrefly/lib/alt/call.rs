@@ -4452,11 +4452,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Some(DjangoCall::FromQueryset) => {
                 self.apply_django_from_queryset_call(result, &args, &kws, errors)
             }
-            Some(DjangoCall::Annotate | DjangoCall::Aggregate | DjangoCall::AsManager) | None => {
+            Some(DjangoCall::Annotate) => {
+                self.apply_django_annotate_call(result, django_annotate_call, errors)
+            }
+            Some(DjangoCall::Aggregate | DjangoCall::AsManager | DjangoCall::Projection) | None => {
                 result
             }
         };
-        let result = self.apply_django_annotate_call(result, django_annotate_call, errors);
+        let result = match django_call {
+            Some(DjangoCall::Annotate | DjangoCall::Projection) => {
+                self.specialize_django_projection_call(result, &callee.ty, &args, &kws, errors)
+            }
+            _ => result,
+        };
         let result = self.apply_django_aggregate_call(result, django_aggregate_call);
         self.apply_polars_call_specialization(result, polars_call)
     }
