@@ -1214,6 +1214,35 @@ impl ClassField {
         )
     }
 
+    /// Whether this member is a class-body attribute or descriptor with an explicit type
+    /// annotation (excluding `ClassVar`, `Final`, methods, and `staticmethod`).
+    pub(crate) fn is_explicitly_annotated_data_attribute(&self) -> bool {
+        match &self.0 {
+            ClassFieldInner::ClassAttribute {
+                annotation: Some(ann),
+                initialization,
+                is_classvar: false,
+                is_staticmethod: false,
+                ..
+            } => {
+                ann.ty.is_some()
+                    && !ann.is_final()
+                    && !matches!(
+                        initialization,
+                        ClassFieldInitialization::Method | ClassFieldInitialization::ClassMethod
+                    )
+            }
+            ClassFieldInner::Descriptor {
+                annotation: Some(ann),
+                descriptor,
+                ..
+            } => {
+                ann.ty.is_some() && !ann.is_class_var() && !ann.is_final() && !descriptor.is_method
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_uninit_class_var(&self) -> bool {
         match &self.0 {
             ClassFieldInner::Property { .. } => false,

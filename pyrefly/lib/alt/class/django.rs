@@ -1158,27 +1158,55 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if let Some(ty) = self.django_annotated_fields(&base).get(&name) {
                     return ty.clone();
                 }
-                let ty = if let Type::ClassType(model) = &base
-                    && let Some(field) = self.get_class_member(model.class_object(), &name)
-                    && let Some(query_type) = self.django_field_query_type(&field.ty())
+                let Type::ClassType(model) = &base else {
+                    return self.heap.mk_any_implicit();
+                };
+                if !self
+                    .get_metadata_for_class(model.class_object())
+                    .is_django_model()
+                {
+                    return self.heap.mk_any_implicit();
+                }
+                let declared = self.get_non_synthesized_class_member_and_defining_class(
+                    model.class_object(),
+                    &name,
+                );
+                let field_type = declared.as_ref().map(|member| member.value.ty());
+                let ty = if let Some(query_type) = field_type
+                    .as_ref()
+                    .and_then(|ty| self.django_field_query_type(ty))
                 {
                     query_type
                 } else {
-                    if !self.has_attr(&base, &name) {
+                    let is_django_field = field_type.as_ref().is_some_and(|ty| {
+                        ty.as_unions().iter().all(|member| {
+                            matches!(member, Type::ClassType(field)
+                                if self.inherits_from_django_field(field.class_object()))
+                        })
+                    });
+                    let is_annotated_field = declared.as_ref().is_some_and(|member| {
+                        !member.defining_class.is(KnownClass::DjangoModel)
+                            && member.value.is_explicitly_annotated_data_attribute()
+                    }) && field_type
+                        .as_ref()
+                        .is_some_and(|ty| !self.is_django_manager_type(ty));
+                    let generated = declared.is_none()
+                        && (((name == ID || name.ends_with("_id"))
+                            && self.get_class_member(model.class_object(), &name).is_some())
+                            || self
+                                .django_reverse_relations(model.class_object())
+                                .is_some_and(|fields| fields.get(&name).is_some()));
+                    if !is_django_field && !is_annotated_field && !generated && name != PK {
                         // Default reverse query names omit the accessor's `_set` suffix.
                         let reverse = Name::new(format!("{part}_set"));
-                        let reverse_type = self.attr_infer_for_type(
-                            &base,
-                            &reverse,
-                            TextRange::default(),
-                            &self.error_swallower(),
-                            None,
-                        );
-                        if self.is_django_manager_type(&reverse_type) {
-                            name = reverse;
-                        } else {
+                        if declared.is_some()
+                            || !self
+                                .django_reverse_relations(model.class_object())
+                                .is_some_and(|fields| fields.get(&reverse).is_some())
+                        {
                             return self.heap.mk_any_implicit();
                         }
+                        name = reverse;
                     }
                     self.attr_infer_for_type(
                         &base,
@@ -1206,8 +1234,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.get_pk_field_type(cls.class_object())
                     .map(|(ty, _)| ty)
                     .unwrap_or_else(|| self.heap.mk_any_implicit())
-            } else if self.is_django_manager_type(ty) {
-                self.heap.mk_any_implicit()
+            } else if self.is_django_manager_type(ty)
+                && let Type::ClassType(manager) = ty
+            {
+                // A reverse relation or M2M manager returns the related model's key or None.
+                self.django_known_base(manager, KnownClass::DjangoBaseManager)
+                    .and_then(|base| base.targs().as_slice().first().cloned())
+                    .and_then(|target| match target {
+                        Type::ClassType(target) => self
+                            .get_pk_field_type(target.class_object())
+                            .map(|(ty, _)| ty),
+                        _ => None,
+                    })
+                    .map(|key| self.union(key, self.heap.mk_none()))
+                    .unwrap_or_else(|| self.heap.mk_any_implicit())
             } else {
                 ty.clone()
             }

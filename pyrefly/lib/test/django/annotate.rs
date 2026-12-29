@@ -640,3 +640,78 @@ Article.objects.annotate(
 )
 "#,
 );
+
+django_testcase!(
+    test_annotate_reference_reverse_relations_and_non_fields,
+    r#"
+from typing import Any, ClassVar, Final, assert_type
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=10)
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    title = models.CharField(max_length=10)
+    KIND = "book"
+    MAX_LEN: ClassVar[int] = 10
+    VERSION: Final[int] = 1
+
+    @property
+    def label(self) -> str:
+        return self.title
+
+    def helper(self) -> str:
+        return self.title
+
+class Review(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE, related_name="reviews")
+
+class DefaultBook(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    title = models.CharField(max_length=10)
+
+assert_type(Author.objects.annotate(t=models.F("defaultbook__title")).get().t, str | None)
+assert_type(Author.objects.annotate(k=models.F("books")).get().k, int | None)
+assert_type(Author.objects.annotate(k=models.F("defaultbook")).get().k, int | None)
+assert_type(Review.objects.annotate(k=models.F("book__author__books")).get().k, int | None)
+assert_type(Book.objects.annotate(t=models.F("label")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("helper")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("KIND")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("MAX_LEN")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("VERSION")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("objects")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("_state")).get().t, Any)
+"#,
+);
+
+testcase!(
+    test_annotate_reference_explicitly_annotated_fields,
+    django_env().enable_partially_unknown_type_error(),
+    r#"
+from typing import Any, assert_type
+from django.db import models
+
+class BitHandler:
+    pass
+
+class BitField(models.BigIntegerField):
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class AbstractMessage(models.Model):
+    class Meta:
+        abstract = True
+
+    flags: BitHandler = BitField()  # type: ignore[bad-assignment]
+
+class Message(AbstractMessage):
+    title: str = models.CharField(max_length=100)  # type: ignore[bad-assignment]
+
+row = Message.objects.annotate(
+    flags_copy=models.F("flags"),
+    title_copy=models.F("title"),
+).get()
+assert_type(row.flags_copy, BitHandler)
+assert_type(row.title_copy, str)
+"#,
+);
