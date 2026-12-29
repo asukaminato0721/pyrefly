@@ -96,6 +96,9 @@ from django.http import HttpRequest
 assert_type(get_user_model(), type[User])
 def check(request: HttpRequest) -> None:
     assert_type(request.user, User | AnonymousUser)
+    assert_type(request.user.id, int | None)
+    if request.user.is_authenticated:
+        assert_type(request.user.id, int)
 "#,
 );
 

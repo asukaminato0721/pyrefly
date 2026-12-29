@@ -166,9 +166,8 @@ assert_type(obj.pk, str)
 "#,
 );
 
-// Stub abstract bases like `AbstractBaseUser` omit `Meta.abstract` and still get a
-// synthesized `id: int`. A child that declares its own `id` primary key should not
-// be flagged as overriding it.
+// Abstract bases whose stubs omit `Meta.abstract` still get a synthesized `id: int`.
+// A child that declares its own `id` primary key should not be flagged as overriding it.
 // https://github.com/pyrefly-org/pyrefly/issues/4596
 django_testcase!(
     test_custom_id_pk_overrides_synthesized_id,
@@ -246,7 +245,7 @@ def f(base: Base, book: Book, child: ChildWithCustomPk, default_child: DefaultCh
 django_testcase!(
     test_abstract_model_meta_inheritance_and_variants,
     r#"
-from typing import Any, assert_type
+from typing import Any, ClassVar, assert_type
 from uuid import UUID
 from django.db import models
 
@@ -275,6 +274,10 @@ class ExplicitNotAbstract(models.Model):
 class AnnotatedAbstract(models.Model):
     class Meta:
         abstract: bool = True
+
+class ClassVarAbstract(models.Model):
+    class Meta:
+        abstract: ClassVar[bool] = True
 
 class AuditMixin(models.Model):
     created_by = models.CharField(max_length=100)
@@ -306,6 +309,7 @@ assert_type(ConcreteInheritingMetaWithPk().pk, str)
 assert_type(ExplicitNotAbstract().id, int)
 assert_type(ExplicitNotAbstract().pk, int)
 AnnotatedAbstract().id  # E: Object of class `AnnotatedAbstract` has no attribute `id`
+ClassVarAbstract().id  # E: Object of class `ClassVarAbstract` has no attribute `id`
 MixedCustomPk().id  # E: Object of class `MixedCustomPk` has no attribute `id`
 assert_type(MixedCustomPk().pk, UUID)
 TreeNode().id  # E: Object of class `TreeNode` has no attribute `id`

@@ -112,7 +112,6 @@ pub(crate) fn django_model_metadata(
         foreign_key_like_fields: django_field_info.foreign_key_like_fields.clone(),
         fields_with_choices: django_field_info.fields_with_choices.clone(),
         manager_meta: django_field_info.manager_meta.clone(),
-        is_abstract: django_field_info.is_abstract,
     })
 }
 
@@ -2217,7 +2216,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 pk_type
             };
             Some((pk_type, true))
-        } else if django_metadata.is_abstract {
+        } else if django_metadata
+            .manager_meta
+            .as_ref()
+            .and_then(|m| m.is_abstract)
+            == Some(true)
+        {
             // Abstract models without a custom primary key do not receive an
             // automatic `id` field; subclasses may declare any primary key.
             None
@@ -2285,17 +2289,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::ClassType(cls) => Some(cls.class_object()),
             _ => None,
         })?;
-        let pk_type = match self.get_pk_field_type(related_cls) {
-            Some((pk_type, _)) => pk_type,
-            None if self
-                .get_metadata_for_class(related_cls)
-                .django_model_metadata()
-                .is_some_and(|dm| dm.is_abstract) =>
-            {
-                self.heap.mk_any_implicit()
-            }
-            None => return None,
-        };
+        let pk_type = self
+            .get_pk_field_type(related_cls)
+            .map_or_else(|| self.heap.mk_any_implicit(), |(pk_type, _)| pk_type);
         if ty.as_unions().iter().any(Type::is_none) {
             Some(self.union(pk_type, self.heap.mk_none()))
         } else {

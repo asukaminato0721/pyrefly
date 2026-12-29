@@ -27,7 +27,6 @@ const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
 const CHOICES: Name = Name::new_static("choices");
 const META: Name = Name::new_static("Meta");
 const DEFAULT_MANAGER_NAME: Name = Name::new_static("default_manager_name");
-const ABSTRACT: Name = Name::new_static("abstract");
 
 /// Read explicit method-copy flags once, before class statements are consumed.
 pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
@@ -62,43 +61,6 @@ pub(crate) struct DjangoManagerMeta {
     /// Django leaves `Meta` visible to subclasses only when the declaring model is abstract.
     pub(crate) is_abstract: Option<bool>,
 }
-/// Return whether the class body defines a `Meta` class with `abstract = True`.
-/// Django does not propagate `abstract` to subclasses, even via `class Meta(Base.Meta)`.
-pub(crate) fn is_django_abstract_model(body: &[Stmt]) -> bool {
-    let mut is_abstract = false;
-    for stmt in body {
-        if let Stmt::ClassDef(meta) = stmt
-            && meta.name.id == META
-        {
-            is_abstract = false;
-            for meta_stmt in &meta.body {
-                match meta_stmt {
-                    Stmt::Assign(assign)
-                        if assign
-                            .targets
-                            .iter()
-                            .any(|t| matches!(t, Expr::Name(n) if n.id == ABSTRACT)) =>
-                    {
-                        is_abstract = matches!(
-                            assign.value.as_ref(),
-                            Expr::BooleanLiteral(lit) if lit.value
-                        );
-                    }
-                    Stmt::AnnAssign(ann_assign) if matches!(ann_assign.target.as_ref(), Expr::Name(n) if n.id == ABSTRACT) => {
-                        if let Some(value) = &ann_assign.value {
-                            is_abstract = matches!(
-                                value.as_ref(),
-                                Expr::BooleanLiteral(lit) if lit.value
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    is_abstract
-}
 
 /// Django-specific field information detected during binding phase.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,8 +75,6 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) fields_with_choices: Vec<Name>,
     /// The model's own `Meta` declaration, before Django applies inheritance.
     pub(crate) manager_meta: Option<DjangoManagerMeta>,
-    /// Whether the class body defines `class Meta:` with `abstract = True`.
-    pub(crate) is_abstract: bool,
 }
 
 impl<'a> BindingsBuilder<'a> {
@@ -186,7 +146,6 @@ impl<'a> BindingsBuilder<'a> {
     pub(crate) fn extract_django_fields_from_class_body(
         &self,
         field_definitions: &SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
-        is_abstract: bool,
     ) -> DjangoFieldInfo {
         let mut primary_key_field = None;
         let mut foreign_key_like_fields = Vec::new();
@@ -236,7 +195,6 @@ impl<'a> BindingsBuilder<'a> {
             manager_meta: field_definitions
                 .get(&META)
                 .and_then(|(definition, _, _)| self.django_manager_meta(definition)),
-            is_abstract,
         }
     }
 }
