@@ -2681,6 +2681,162 @@ assert_type(y, str)
     assert!(errors.ordinary.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn test_missing_typeshed_path_falls_back_to_bundled_stdlib() {
+    let temp_dir = TempDir::new().unwrap();
+    let missing_typeshed = temp_dir.path().join("typings");
+
+    let mut config = ConfigFile::default();
+    config.interpreters.skip_interpreter_query = true;
+    config.python_environment.python_version = Some(PythonVersion::new(3, 9, 0));
+    config.python_environment.python_platform = Some(PythonPlatform::linux());
+    config.typeshed_path = Some(missing_typeshed);
+    let configure_errors = config.configure();
+    assert!(
+        configure_errors
+            .iter()
+            .any(|e| e.get_message().contains("Invalid typeshed-path")),
+        "expected warning for missing typeshed-path, got: {configure_errors:?}"
+    );
+    assert_eq!(config.typeshed_path, None);
+
+    let handle = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::memory(PathBuf::from("main.py")),
+        config.get_sys_info(),
+    );
+    let state = State::new(
+        ConfigFinder::new_constant(ArcId::new(config)),
+        TEST_THREAD_COUNT,
+    );
+    let mut transaction = state.new_transaction(Require::Everything, None);
+    transaction.set_memory(vec![(
+        PathBuf::from("main.py"),
+        Some(Arc::new(FileContents::from_source(
+            "x: int = 1\ny: str = 'ok'\n".to_owned(),
+        ))),
+    )]);
+    transaction.run(&[handle.dupe()], Require::Everything, None);
+    let errors = transaction.get_errors([&handle]).collect_errors();
+    assert!(errors.ordinary.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn test_incomplete_custom_typeshed_does_not_panic() {
+    let temp_dir = TempDir::new().unwrap();
+    // Create an empty `stdlib/` directory so `configure()` accepts `typeshed_path`,
+    // exercising the `compute_stdlib` fallback when required stdlib classes are missing.
+    fs::create_dir_all(temp_dir.path().join("stdlib")).unwrap();
+
+    let mut config = ConfigFile::default();
+    config.interpreters.skip_interpreter_query = true;
+    config.typeshed_path = Some(temp_dir.path().to_owned());
+    let configure_errors = config.configure();
+    assert!(configure_errors.is_empty(), "{configure_errors:?}");
+    assert!(config.typeshed_path.is_some());
+
+    let handle = Handle::new(
+        ModuleName::from_str("main"),
+        ModulePath::memory(PathBuf::from("main.py")),
+        config.get_sys_info(),
+    );
+    let state = State::new(
+        ConfigFinder::new_constant(ArcId::new(config)),
+        TEST_THREAD_COUNT,
+    );
+    let mut transaction = state.new_transaction(Require::Everything, None);
+    transaction.set_memory(vec![(
+        PathBuf::from("main.py"),
+        Some(Arc::new(FileContents::from_source("x = 1\n".to_owned()))),
+    )]);
+    // Must not panic even though `builtins.pyi` is absent from the custom typeshed.
+    transaction.run(&[handle.dupe()], Require::Everything, None);
+}
+
+#[test]
+fn test_handles_sharing_sys_info_with_different_typeshed_paths() {
+    let temp_dir = TempDir::new().unwrap();
+    let custom_typeshed = temp_dir.path().join("custom_typeshed");
+    let stdlib_path = custom_typeshed.join("stdlib");
+    fs::create_dir_all(&stdlib_path).unwrap();
+    typeshed().unwrap().write(&stdlib_path).unwrap();
+    fs::write(
+        stdlib_path.join("VERSIONS"),
+        pyrefly_bundled::bundled_typeshed_versions(),
+    )
+    .unwrap();
+
+    let mut bundled_config = ConfigFile::default();
+    bundled_config.interpreters.skip_interpreter_query = true;
+    bundled_config.python_environment.python_version = Some(PythonVersion::new(3, 12, 0));
+    bundled_config.python_environment.python_platform = Some(PythonPlatform::linux());
+    bundled_config.configure();
+    let sys_info = bundled_config.get_sys_info();
+    let bundled_config = ArcId::new(bundled_config);
+
+    let mut custom_config = ConfigFile::default();
+    custom_config.interpreters.skip_interpreter_query = true;
+    custom_config.python_environment.python_version = Some(PythonVersion::new(3, 12, 0));
+    custom_config.python_environment.python_platform = Some(PythonPlatform::linux());
+    custom_config.typeshed_path = Some(custom_typeshed);
+    custom_config.configure();
+    assert_eq!(custom_config.get_sys_info(), sys_info);
+    let custom_config = ArcId::new(custom_config);
+
+    let bundled_path = temp_dir.path().join("bundled_mod.py");
+    let custom_path = temp_dir.path().join("custom_mod.py");
+    let bundled_path_key = bundled_path.clone();
+    let custom_path_key = custom_path.clone();
+
+    let config_finder = ConfigFinder::new_lookup(
+        Arc::new(move |path| {
+            if path == custom_path_key {
+                custom_config.dupe()
+            } else {
+                bundled_config.dupe()
+            }
+        }),
+        Box::new(|config, _| config),
+    );
+
+    let bundled_handle = Handle::new(
+        ModuleName::from_str("bundled_mod"),
+        ModulePath::memory(bundled_path_key),
+        sys_info.dupe(),
+    );
+    let custom_handle = Handle::new(
+        ModuleName::from_str("custom_mod"),
+        ModulePath::memory(custom_path),
+        sys_info,
+    );
+
+    let state = State::new(config_finder, TEST_THREAD_COUNT);
+    let mut transaction = state.new_transaction(Require::Everything, None);
+    transaction.set_memory(vec![
+        (
+            bundled_path,
+            Some(Arc::new(FileContents::from_source(
+                "x: int = 1\ny: str = 'a'\n".to_owned(),
+            ))),
+        ),
+        (
+            custom_handle.path().as_path().to_path_buf(),
+            Some(Arc::new(FileContents::from_source(
+                "x: int = 2\ny: str = 'b'\n".to_owned(),
+            ))),
+        ),
+    ]);
+    transaction.run(
+        &[bundled_handle.dupe(), custom_handle.dupe()],
+        Require::Everything,
+        None,
+    );
+    let errors = transaction
+        .get_errors([&bundled_handle, &custom_handle])
+        .collect_errors();
+    assert!(errors.ordinary.is_empty(), "{errors:?}");
+}
+
 const SEQUENTIAL_COMMITTABLE_TRANSACTIONS_SLEEP_TIME_MS: u64 = 100;
 
 #[test]
