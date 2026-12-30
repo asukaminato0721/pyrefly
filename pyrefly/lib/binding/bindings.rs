@@ -2807,7 +2807,7 @@ impl<'a> BindingsBuilder<'a> {
                     | Stmt::For(_)
                     | Stmt::While(_)
             ) && iter.peek().is_some())
-            .then(|| function_last_expressions(slice::from_ref(&x), self.sys_info, false))
+            .then(|| function_last_expressions(slice::from_ref(&x), self.sys_info))
             .flatten()
             // An answer the environment decided holds for this configuration only, and a
             // suite dead under one configuration is live under another. An exhaustive

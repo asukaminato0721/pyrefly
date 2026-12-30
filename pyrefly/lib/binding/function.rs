@@ -1057,19 +1057,11 @@ impl<'a> BindingsBuilder<'a> {
         func_name: &Identifier,
         validate: bool,
     ) -> (Idx<Key>, bool) {
-        let paths = function_last_expressions(body, self.sys_info, false);
-        // Treating exits as fall-through can only remove empty clauses, never create one.
-        // A direct exit cannot prove divergence in that second walk either.
+        let paths = function_last_expressions(body, self.sys_info);
         let diverges_without_exit = validate
-            && !matches!(
-                body.last(),
-                Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Assert(_))
-            )
             && paths
                 .as_ref()
-                .is_some_and(|p| p.clauses.iter().any(Vec::is_empty))
-            && function_last_expressions(body, self.sys_info, true)
-                .is_some_and(|p| !p.decided_by_environment && p.clauses.iter().any(Vec::is_empty));
+                .is_some_and(|p| p.diverges_without_exit && !p.decided_by_environment);
         let last_exprs = paths.map(|x| {
             x.clauses
                 .into_map(|clause| {
@@ -1679,6 +1671,9 @@ pub(crate) struct LastExpressions<'a> {
     /// settling an assertion. The answer then holds for that configuration only, which suits
     /// inferring a return type but not reporting code as dead.
     pub(crate) decided_by_environment: bool,
+    /// Set when every path syntactically diverges without executing a `return`, `raise`, or
+    /// failing `assert` (for example, an infinite `while True` loop).
+    pub(crate) diverges_without_exit: bool,
 }
 
 fn or_dnf<'a>(
@@ -1688,8 +1683,6 @@ fn or_dnf<'a>(
     match (a, b) {
         (None, None) => None,
         (Some(x), None) | (None, Some(x)) => Some(x),
-        (Some(x), Some(_)) if x.iter().any(Vec::is_empty) => Some(vec![vec![]]),
-        (Some(_), Some(y)) if y.iter().any(Vec::is_empty) => Some(vec![vec![]]),
         (Some(mut x), Some(y)) => {
             x.extend(y);
             Some(x)
@@ -1732,14 +1725,15 @@ fn and_dnf<'a>(
 /// * Return None to say there are branches that fall off the end always.
 /// * Return Some with an empty clause to say that we can never reach the end (e.g. always return, raise)
 /// * Return Some(clauses) as DNF over endings that may be the last expression.
-///
-/// When `exits_fall_through` is true, a suite ending in return, raise, or a failing assert counts as
-/// falling off the end.
 pub(crate) fn function_last_expressions<'a>(
     x: &'a [Stmt],
     sys_info: SysInfo,
-    exits_fall_through: bool,
 ) -> Option<LastExpressions<'a>> {
+    struct StmtPaths<'a> {
+        clauses: Vec<Vec<LastPathExpr<'a>>>,
+        diverges_without_exit: bool,
+    }
+
     fn loop_body_has_break_statement(statement: &Stmt, has_break: &mut bool) {
         match statement {
             Stmt::Break(_) => {
@@ -1751,31 +1745,53 @@ pub(crate) fn function_last_expressions<'a>(
         }
     }
 
+    /// Cheap pre-filter for earlier statements in a suite: returns false when `stmt` cannot
+    /// produce an empty clause (unconditional exit) or a `With`-only clause.
+    fn can_terminate_early(stmt: &Stmt, sys_info: SysInfo) -> bool {
+        match stmt {
+            Stmt::Return(_) | Stmt::Raise(_) | Stmt::With(_) | Stmt::Try(_) => true,
+            Stmt::Assert(x) => sys_info.evaluate_bool(&x.test) == Some(false),
+            Stmt::While(x) => sys_info.evaluate_bool(&x.test) == Some(true) || !x.orelse.is_empty(),
+            Stmt::For(x) => !x.orelse.is_empty(),
+            Stmt::If(x) => sys_info
+                .pruned_if_branches(x)
+                .last()
+                .is_some_and(|(_, test, _)| test.is_none()),
+            Stmt::Match(x) => x
+                .cases
+                .iter()
+                .any(|c| match_case_always_matches(&c.pattern, &x.subject, c.guard.as_deref())),
+            _ => false,
+        }
+    }
+
     fn f_stmt<'a>(
         sys_info: SysInfo,
         stmt: &'a Stmt,
         guards: &mut Vec<TextRange>,
         environment: &mut bool,
-        exits_fall_through: bool,
-        unconditional_only: bool,
-    ) -> Option<Vec<Vec<LastPathExpr<'a>>>> {
+    ) -> Option<StmtPaths<'a>> {
         match stmt {
-            Stmt::Expr(_) if unconditional_only => None,
-            Stmt::Expr(x) => Some(vec![vec![LastPathExpr {
-                last: LastStmt::Expr,
-                expr: &x.value,
-                guards: guards.as_slice().into(),
-            }]]),
-            Stmt::Return(_) | Stmt::Raise(_) | Stmt::Assert(_) if exits_fall_through => None,
-            Stmt::Return(_) | Stmt::Raise(_) => Some(vec![vec![]]),
+            Stmt::Expr(x) => Some(StmtPaths {
+                clauses: vec![vec![LastPathExpr {
+                    last: LastStmt::Expr,
+                    expr: &x.value,
+                    guards: guards.as_slice().into(),
+                }]],
+                diverges_without_exit: false,
+            }),
+            Stmt::Return(_) | Stmt::Raise(_) => Some(StmtPaths {
+                clauses: vec![vec![]],
+                diverges_without_exit: false,
+            }),
             Stmt::Assert(x) if sys_info.evaluate_bool(&x.test) == Some(false) => {
                 *environment |= SysInfo::depends_on_sys_info(&x.test);
-                Some(vec![vec![]])
+                Some(StmtPaths {
+                    clauses: vec![vec![]],
+                    diverges_without_exit: false,
+                })
             }
             Stmt::With(x) => {
-                if unconditional_only && !x.items.is_empty() {
-                    return None;
-                }
                 let kind = IsAsync::new(x.is_async);
                 let mut with_clause = Vec::new();
                 for y in &x.items {
@@ -1785,15 +1801,12 @@ pub(crate) fn function_last_expressions<'a>(
                         guards: guards.as_slice().into(),
                     });
                 }
-                let body = f(
-                    sys_info,
-                    &x.body,
-                    guards,
-                    environment,
-                    exits_fall_through,
-                    unconditional_only,
-                )?;
-                and_dnf(Some(vec![with_clause]), Some(body))
+                let body = f(sys_info, &x.body, guards, environment)?;
+                let clauses = and_dnf(Some(vec![with_clause]), Some(body.clauses))?;
+                Some(StmtPaths {
+                    clauses,
+                    diverges_without_exit: x.items.is_empty() && body.diverges_without_exit,
+                })
             }
             Stmt::While(x) => {
                 let test_value = sys_info.evaluate_bool(&x.test);
@@ -1804,18 +1817,14 @@ pub(crate) fn function_last_expressions<'a>(
                         .visit(&mut |stmt| loop_body_has_break_statement(stmt, &mut has_break));
                 }
                 if test_value == Some(true) && !has_break {
-                    Some(vec![vec![]])
+                    Some(StmtPaths {
+                        clauses: vec![vec![]],
+                        diverges_without_exit: true,
+                    })
                 } else if has_break || x.orelse.is_empty() {
                     None
                 } else {
-                    f(
-                        sys_info,
-                        &x.orelse,
-                        guards,
-                        environment,
-                        exits_fall_through,
-                        unconditional_only,
-                    )
+                    f(sys_info, &x.orelse, guards, environment)
                 }
             }
             Stmt::For(x) => {
@@ -1828,14 +1837,7 @@ pub(crate) fn function_last_expressions<'a>(
                 if has_break {
                     None
                 } else {
-                    f(
-                        sys_info,
-                        &x.orelse,
-                        guards,
-                        environment,
-                        exits_fall_through,
-                        unconditional_only,
-                    )
+                    f(sys_info, &x.orelse, guards, environment)
                 }
             }
             Stmt::If(x) => {
@@ -1846,6 +1848,7 @@ pub(crate) fn function_last_expressions<'a>(
                 let mut any_branch_processed = false;
                 // AND-identity for diverge formulas: always diverges.
                 let mut acc: Option<Vec<Vec<LastPathExpr<'a>>>> = Some(vec![vec![]]);
+                let mut diverges_without_exit = true;
                 for (index, (range, test, body)) in sys_info.pruned_if_branches(x).enumerate() {
                     any_branch_processed = true;
                     last_test = test;
@@ -1857,33 +1860,28 @@ pub(crate) fn function_last_expressions<'a>(
                     // whenever the statement does, or an `else` after clauses whose tests it
                     // evaluates as false.
                     // Neither can be dead by its test, so it needs no guard.
-                    let branch = if (index == 0 && test.is_none()) || unconditional_only {
-                        f(
-                            sys_info,
-                            body,
-                            guards,
-                            environment,
-                            exits_fall_through,
-                            unconditional_only,
-                        )?
+                    let branch = if index == 0 && test.is_none() {
+                        let branch = f(sys_info, body, guards, environment)?;
+                        diverges_without_exit &= branch.diverges_without_exit;
+                        branch.clauses
                     } else {
                         guards.push(range);
-                        let branch = f(
-                            sys_info,
-                            body,
-                            guards,
-                            environment,
-                            exits_fall_through,
-                            false,
-                        );
+                        let branch = f(sys_info, body, guards, environment);
                         guards.pop();
-                        branch.unwrap_or_else(|| {
-                            vec![vec![LastPathExpr {
-                                last: LastStmt::BranchEnd(range),
-                                expr: &x.test,
-                                guards: guards.as_slice().into(),
-                            }]]
-                        })
+                        match branch {
+                            Some(branch) => {
+                                diverges_without_exit &= branch.diverges_without_exit;
+                                branch.clauses
+                            }
+                            None => {
+                                diverges_without_exit = false;
+                                vec![vec![LastPathExpr {
+                                    last: LastStmt::BranchEnd(range),
+                                    expr: &x.test,
+                                    guards: guards.as_slice().into(),
+                                }]]
+                            }
+                        }
                     };
                     acc = and_dnf(acc, Some(branch));
                 }
@@ -1891,9 +1889,7 @@ pub(crate) fn function_last_expressions<'a>(
                     return None;
                 }
                 if last_test.is_some() {
-                    if unconditional_only {
-                        return None;
-                    }
+                    diverges_without_exit = false;
                     // The chain has no `else`, so control may fall through it. The fall-through's
                     // `BranchEnd` decides whether it is dead, either because its test settles it
                     // or because the chain is type-exhaustive. We use the test expression as a
@@ -1905,69 +1901,46 @@ pub(crate) fn function_last_expressions<'a>(
                     }];
                     acc = and_dnf(acc, Some(vec![fall_through]));
                 }
-                acc
+                acc.map(|clauses| StmtPaths {
+                    clauses,
+                    diverges_without_exit,
+                })
             }
             Stmt::Try(x) => {
                 // Fall-through after try/finally requires both the try path and the finally
                 // path to fall through, so the try diverges if either side diverges (OR).
-                let mut finally_env = false;
-                let finally_paths = if x.finalbody.is_empty() {
-                    None
-                } else {
-                    f(
-                        sys_info,
-                        &x.finalbody,
-                        guards,
-                        &mut finally_env,
-                        exits_fall_through,
-                        unconditional_only,
-                    )
-                };
-                if finally_paths
-                    .as_ref()
-                    .is_some_and(|clauses| clauses.iter().any(Vec::is_empty))
-                {
-                    *environment |= finally_env;
-                    return Some(vec![vec![]]);
-                }
-                let mut body_env = false;
+                let mut body_without_exit = true;
                 let body_paths = {
                     let mut body_acc: Option<Vec<Vec<LastPathExpr<'a>>>> = Some(vec![vec![]]);
-                    let body_suite = if x.orelse.is_empty()
-                        || f(sys_info, &x.body, guards, &mut false, false, true).is_some()
-                    {
+                    let body_suite = if x.orelse.is_empty() {
                         &x.body
                     } else {
                         &x.orelse
                     };
-                    match f(
-                        sys_info,
-                        body_suite,
-                        guards,
-                        &mut body_env,
-                        exits_fall_through,
-                        unconditional_only,
-                    ) {
-                        None => body_acc = None,
-                        Some(p) => body_acc = and_dnf(body_acc, Some(p)),
+                    match f(sys_info, body_suite, guards, environment) {
+                        None => {
+                            body_acc = None;
+                            body_without_exit = false;
+                        }
+                        Some(p) => {
+                            body_without_exit &= p.diverges_without_exit;
+                            body_acc = and_dnf(body_acc, Some(p.clauses));
+                        }
                     }
                     if body_acc.is_some() {
                         for handler in &x.handlers {
                             match handler {
                                 ExceptHandler::ExceptHandler(h) => {
-                                    match f(
-                                        sys_info,
-                                        &h.body,
-                                        guards,
-                                        &mut body_env,
-                                        exits_fall_through,
-                                        unconditional_only,
-                                    ) {
+                                    match f(sys_info, &h.body, guards, environment) {
                                         None => {
                                             body_acc = None;
+                                            body_without_exit = false;
                                             break;
                                         }
-                                        Some(p) => body_acc = and_dnf(body_acc, Some(p)),
+                                        Some(p) => {
+                                            body_without_exit &= p.diverges_without_exit;
+                                            body_acc = and_dnf(body_acc, Some(p.clauses));
+                                        }
                                     }
                                 }
                             }
@@ -1975,36 +1948,37 @@ pub(crate) fn function_last_expressions<'a>(
                     }
                     body_acc
                 };
-                if finally_paths.is_some() {
-                    *environment |= finally_env;
+                if x.finalbody.is_empty() {
+                    body_paths.map(|clauses| StmtPaths {
+                        clauses,
+                        diverges_without_exit: body_without_exit,
+                    })
+                } else {
+                    let finally_paths = f(sys_info, &x.finalbody, guards, environment);
+                    let finally_without_exit = finally_paths
+                        .as_ref()
+                        .is_some_and(|p| p.diverges_without_exit);
+                    or_dnf(finally_paths.map(|p| p.clauses), body_paths).map(|clauses| StmtPaths {
+                        clauses,
+                        diverges_without_exit: finally_without_exit || body_without_exit,
+                    })
                 }
-                if body_paths.is_some() {
-                    *environment |= body_env;
-                }
-                or_dnf(finally_paths, body_paths)
             }
             Stmt::Match(x) => {
                 let mut syntactically_exhaustive = false;
                 let mut acc: Option<Vec<Vec<LastPathExpr<'a>>>> = Some(vec![vec![]]);
+                let mut diverges_without_exit = true;
                 for case in x.cases.iter() {
-                    let branch = f(
-                        sys_info,
-                        &case.body,
-                        guards,
-                        environment,
-                        exits_fall_through,
-                        unconditional_only,
-                    )?;
-                    acc = and_dnf(acc, Some(branch));
+                    let branch = f(sys_info, &case.body, guards, environment)?;
+                    diverges_without_exit &= branch.diverges_without_exit;
+                    acc = and_dnf(acc, Some(branch.clauses));
                     if match_case_always_matches(&case.pattern, &x.subject, case.guard.as_deref()) {
                         syntactically_exhaustive = true;
                         break;
                     }
                 }
                 if !syntactically_exhaustive {
-                    if unconditional_only {
-                        return None;
-                    }
+                    diverges_without_exit = false;
                     let exhaustive = vec![LastPathExpr {
                         last: LastStmt::Exhaustive(x.range),
                         expr: x.subject.as_ref(),
@@ -2012,7 +1986,10 @@ pub(crate) fn function_last_expressions<'a>(
                     }];
                     acc = and_dnf(acc, Some(vec![exhaustive]));
                 }
-                acc
+                acc.map(|clauses| StmtPaths {
+                    clauses,
+                    diverges_without_exit,
+                })
             }
             _ => None,
         }
@@ -2023,52 +2000,63 @@ pub(crate) fn function_last_expressions<'a>(
         x: &'a [Stmt],
         guards: &mut Vec<TextRange>,
         environment: &mut bool,
-        exits_fall_through: bool,
-        unconditional_only: bool,
-    ) -> Option<Vec<Vec<LastPathExpr<'a>>>> {
+    ) -> Option<StmtPaths<'a>> {
         let (last, earlier) = x.split_last()?;
+        let mut earlier_with_clauses: Option<Vec<Vec<LastPathExpr<'a>>>> = None;
         for stmt in earlier {
+            if !can_terminate_early(stmt, sys_info) {
+                continue;
+            }
             // An earlier statement that unconditionally terminates makes the rest of the suite
-            // unreachable (e.g. `return 3; yield` in an empty generator).
+            // unreachable (e.g. `return 3; yield` in an empty generator). A `with` whose body
+            // unconditionally terminates contributes its context-exit clauses to the DNF so
+            // non-suppressing managers like `open(...)` also satisfy the return check.
             let mut stmt_env = false;
-            if f_stmt(sys_info, stmt, guards, &mut stmt_env, false, true).is_some() {
+            let Some(paths) = f_stmt(sys_info, stmt, guards, &mut stmt_env) else {
+                continue;
+            };
+            if paths.clauses.iter().any(Vec::is_empty) {
                 *environment |= stmt_env;
-                return if exits_fall_through {
-                    f_stmt(
-                        sys_info,
-                        stmt,
-                        guards,
-                        environment,
-                        true,
-                        unconditional_only,
-                    )
-                } else {
-                    Some(vec![vec![]])
-                };
+                return Some(StmtPaths {
+                    clauses: vec![vec![]],
+                    diverges_without_exit: earlier_with_clauses.is_none()
+                        && paths.diverges_without_exit,
+                });
+            }
+            let with_clauses: Vec<_> = paths
+                .clauses
+                .into_iter()
+                .filter(|clause| {
+                    clause
+                        .iter()
+                        .all(|path| matches!(path.last, LastStmt::With(_)))
+                })
+                .collect();
+            if !with_clauses.is_empty() {
+                *environment |= stmt_env;
+                earlier_with_clauses = or_dnf(earlier_with_clauses, Some(with_clauses));
             }
         }
-        f_stmt(
-            sys_info,
-            last,
-            guards,
-            environment,
-            exits_fall_through,
-            unconditional_only,
-        )
+        let last_paths = f_stmt(sys_info, last, guards, environment);
+        match (earlier_with_clauses, last_paths) {
+            (None, last_paths) => last_paths,
+            (Some(_), Some(last)) if last.clauses.iter().any(Vec::is_empty) => Some(StmtPaths {
+                clauses: vec![vec![]],
+                diverges_without_exit: false,
+            }),
+            (earlier, last) => or_dnf(earlier, last.map(|p| p.clauses)).map(|clauses| StmtPaths {
+                clauses,
+                diverges_without_exit: false,
+            }),
+        }
     }
 
     let mut environment = false;
-    let clauses = f(
-        sys_info,
-        x,
-        &mut Vec::new(),
-        &mut environment,
-        exits_fall_through,
-        false,
-    )?;
+    let paths = f(sys_info, x, &mut Vec::new(), &mut environment)?;
     Some(LastExpressions {
-        clauses,
+        clauses: paths.clauses,
         decided_by_environment: environment,
+        diverges_without_exit: paths.diverges_without_exit,
     })
 }
 
@@ -2082,6 +2070,7 @@ fn is_docstring(x: &Stmt) -> bool {
 #[cfg(test)]
 mod tests {
     use pyrefly_python::ast::Ast;
+    use pyrefly_python::sys_info::SysInfo;
     use ruff_python_ast::Expr;
     use ruff_python_ast::PySourceType;
     use ruff_python_ast::Stmt;
@@ -2091,6 +2080,51 @@ mod tests {
 
     use crate::binding::function::SelfAttrNames;
     use crate::binding::function::SelfAttrWrite;
+    use crate::binding::function::function_last_expressions;
+
+    #[test]
+    fn function_last_expressions_deep_nesting_is_linear() {
+        // 40 nested try/else and if/else blocks would take 2^40 steps under a double walk.
+        let depth = 40;
+        let mut try_src = String::new();
+        for i in 0..depth {
+            let indent = "    ".repeat(i);
+            try_src.push_str(&format!("{indent}try:\n"));
+        }
+        let inner = "    ".repeat(depth);
+        try_src.push_str(&format!("{inner}return 1\n"));
+        for i in (0..depth).rev() {
+            let indent = "    ".repeat(i);
+            try_src.push_str(&format!(
+                "{indent}except ValueError:\n{indent}    return 2\n{indent}else:\n{indent}    return 3\n"
+            ));
+        }
+        let (module, errors, _) = Ast::parse(&try_src, PySourceType::Python);
+        assert!(errors.is_empty(), "unexpected parse errors: {errors:?}");
+        let res = function_last_expressions(&module.body, SysInfo::default())
+            .expect("nested try/else returning on all paths should diverge");
+        assert!(res.clauses.iter().any(Vec::is_empty));
+        assert!(!res.diverges_without_exit);
+
+        let mut if_src = String::new();
+        for i in 0..depth {
+            let indent = "    ".repeat(i);
+            if_src.push_str(&format!("{indent}if flag:\n"));
+        }
+        if_src.push_str(&format!("{inner}while True:\n{inner}    pass\n"));
+        for i in (0..depth).rev() {
+            let indent = "    ".repeat(i);
+            if_src.push_str(&format!(
+                "{indent}else:\n{indent}    while True:\n{indent}        pass\n{indent}pass\n"
+            ));
+        }
+        let (module, errors, _) = Ast::parse(&if_src, PySourceType::Python);
+        assert!(errors.is_empty(), "unexpected parse errors: {errors:?}");
+        let res = function_last_expressions(&module.body, SysInfo::default())
+            .expect("nested if/else looping forever before dead code should diverge");
+        assert!(res.clauses.iter().any(Vec::is_empty));
+        assert!(res.diverges_without_exit);
+    }
 
     #[test]
     fn self_attr_names_expr_lvalue_preserves_supported_targets() {

@@ -570,6 +570,16 @@ def calls_inferred_never() -> int:
 
 def failing_assert() -> int:
     assert False
+
+def raise_before_loop() -> int:
+    raise RuntimeError
+    while True:  # E: This code is unreachable
+        pass
+
+def loop_before_raise() -> int:  # E: Function declared to return `int` but can never return
+    while True:
+        pass
+    raise RuntimeError  # E: This code is unreachable
 "#,
 );
 
