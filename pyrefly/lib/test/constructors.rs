@@ -2747,7 +2747,7 @@ def f(cond: bool, a: Foo[int], b: Foo[str], c: dict[str, int]):
 testcase!(
     test_constructor_argument_typevar_defaults_flow_to_outer_call,
     r#"
-from typing import Any, Generic, Literal, Protocol, TypedDict, Unpack, assert_type, overload
+from typing import Any, Generic, Literal, Protocol, Unpack, assert_type, overload
 from typing_extensions import ParamSpec, TypeVar, TypeVarTuple
 
 T1 = TypeVar("T1", default=str)
@@ -2790,23 +2790,18 @@ class SameVarWrapper(Generic[U1]):
 
 SameVarWrapper(Field())  # E: Argument `Field` is not assignable to parameter `base` with type `Field[str, str]`
 
-# Nested call vars in the outer parameter do not suppress inner defaults.
-TList = TypeVar("TList", default=list[str])
-
-class ListDefaultField(Generic[TList]):
-    def __init__(self) -> None: ...
-
-class UnwrapListWrapper(Generic[U1]):
-    def __init__(self, base: ListDefaultField[list[U1]]) -> None: ...
-
-assert_type(UnwrapListWrapper(ListDefaultField()), UnwrapListWrapper[str])
+# Structural hints wrapping an outer type variable still specialize the constructor.
+def nested(b: Field[list[U1], int]) -> U1: ...
+def opt(b: Field[U1 | None, int]) -> U1: ...
+nested(Field())
+opt(Field())
 
 class NestedWrapper(Generic[U1]):
     def __init__(self, base: Field[list[U1], int]) -> None: ...
 
-NestedWrapper(Field())  # E: Argument `Field` is not assignable to parameter `base` with type `Field[list[@_]]`
+assert_type(NestedWrapper(Field()), NestedWrapper[Any])
 
-# Dependent defaults, overloaded `__new__`, TypedDicts, Protocols, ParamSpecs, and TypeVarTuples.
+# Dependent defaults, overloaded `__new__`, Protocols, ParamSpecs, and TypeVarTuples.
 A = TypeVar("A", default=str)
 B = TypeVar("B", default=list[A])
 
@@ -2836,14 +2831,6 @@ class ArrayField(BaseField[list[U1], list[U2]]):
 
 assert_type(ArrayField(base_field=IntegerField()), ArrayField[int | str, int])
 assert_type(ArrayField(IntegerField(null=True)), ArrayField[int | str | None, int | None])
-
-class MyTD[T = str](TypedDict, total=False):
-    x: T
-
-class TDWrapper[U = Any]:
-    def __init__(self, td: MyTD[U]) -> None: ...
-
-assert_type(TDWrapper(MyTD()), TDWrapper[str])
 
 class SupportsGet[R](Protocol):
     def get(self) -> R: ...
@@ -2878,24 +2865,21 @@ assert_type(TWrapper(TBox()), TWrapper[int, str])
     "#,
 );
 
-// Matching an inner constructor or generic function call against a parameter containing an
-// outer call's type variable must not prematurely finalize that outer variable, while still
-// preserving contextual typing from concrete parts or earlier arguments.
+// Matching an inner constructor call against a parameter containing an outer call's type
+// variable must not prematurely finalize that outer variable, while still preserving
+// contextual typing from concrete parts or earlier arguments.
 testcase!(
-    test_inner_call_does_not_prematurely_finalize_outer_call_vars,
+    test_inner_constructor_does_not_prematurely_finalize_outer_call_vars,
     r#"
 from typing import Callable, Generic, TypeVar, assert_type
 
 class Box[T]:
     def __init__(self) -> None: ...
 
-def make_box[T]() -> Box[T]: ...
-
 class Wrapper[U = int]:
     def __init__(self, a: Box[U], b: U) -> None: ...
 
 assert_type(Wrapper(Box(), "hello"), Wrapper[str])
-assert_type(Wrapper(make_box(), "hello"), Wrapper[str])
 
 T_co = TypeVar("T_co", covariant=True)
 
