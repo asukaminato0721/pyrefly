@@ -161,7 +161,19 @@ impl Stdlib {
         lookup_export_location: &dyn Fn(ModuleName, &Name) -> Option<(Module, TextRange)>,
         env: &dyn TypeEnv,
     ) -> Self {
-        Self::new_with_bootstrapping(
+        Self::try_new(version, lookup_class, lookup_export_location, env)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Like `new`, but returns an error message instead of panicking when a required class is
+    /// missing or has the wrong number of type parameters.
+    pub fn try_new(
+        version: PythonVersion,
+        lookup_class: &dyn Fn(ModuleName, &Name) -> Option<(Class, Option<Arc<TParams>>)>,
+        lookup_export_location: &dyn Fn(ModuleName, &Name) -> Option<(Module, TextRange)>,
+        env: &dyn TypeEnv,
+    ) -> Result<Self, String> {
+        Self::try_new_with_bootstrapping(
             false,
             version,
             lookup_class,
@@ -180,6 +192,23 @@ impl Stdlib {
         lookup_export_location: &dyn Fn(ModuleName, &Name) -> Option<(Module, TextRange)>,
         env: Option<&dyn TypeEnv>,
     ) -> Self {
+        Self::try_new_with_bootstrapping(
+            bootstrapping,
+            version,
+            lookup_class,
+            lookup_export_location,
+            env,
+        )
+        .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    fn try_new_with_bootstrapping(
+        bootstrapping: bool,
+        version: PythonVersion,
+        lookup_class: &dyn Fn(ModuleName, &Name) -> Option<(Class, Option<Arc<TParams>>)>,
+        lookup_export_location: &dyn Fn(ModuleName, &Name) -> Option<(Module, TextRange)>,
+        env: Option<&dyn TypeEnv>,
+    ) -> Result<Self, String> {
         let builtins = ModuleName::builtins();
         let types = ModuleName::types();
         let typing = ModuleName::typing();
@@ -191,11 +220,11 @@ impl Stdlib {
 
         let lookup_generic = |module: ModuleName, name: &'static str, args: usize| {
             match lookup_class(module, &Name::new_static(name)) {
-                Some((cls, Some(tparams))) if tparams.len() == args => Ok((cls, tparams)),
-                _ if bootstrapping => Err(StdlibError { name }),
-                _ => panic!(
+                Some((cls, Some(tparams))) if tparams.len() == args => Ok(Ok((cls, tparams))),
+                _ if bootstrapping => Ok(Err(StdlibError { name })),
+                _ => Err(format!(
                     "Stdlib class `{module}.{name}` is missing or does not have {args} type parameters"
-                ),
+                )),
             }
         };
         let find_concrete = |module: ModuleName, name: &'static str| match lookup_class(
@@ -217,9 +246,11 @@ impl Stdlib {
             _ => None,
         };
         let lookup_concrete = |module, name| match find_concrete(module, name) {
-            Some(cls) => Ok(cls),
-            None if bootstrapping => Err(StdlibError { name }),
-            None => panic!("Stdlib class `{module}.{name}` is missing or generic"),
+            Some(cls) => Ok(Ok(cls)),
+            None if bootstrapping => Ok(Err(StdlibError { name })),
+            None => Err(format!(
+                "Stdlib class `{module}.{name}` is missing or generic"
+            )),
         };
 
         let none_location = if version.at_least(3, 10) {
@@ -250,94 +281,98 @@ impl Stdlib {
             }
         }
 
-        Self {
-            str: lookup_concrete(builtins, "str"),
-            bool: lookup_concrete(builtins, "bool"),
-            int: lookup_concrete(builtins, "int"),
-            bytes: lookup_concrete(builtins, "bytes"),
-            bytearray: lookup_concrete(builtins, "bytearray"),
-            float: lookup_concrete(builtins, "float"),
-            complex: lookup_concrete(builtins, "complex"),
+        Ok(Self {
+            str: lookup_concrete(builtins, "str")?,
+            bool: lookup_concrete(builtins, "bool")?,
+            int: lookup_concrete(builtins, "int")?,
+            bytes: lookup_concrete(builtins, "bytes")?,
+            bytearray: lookup_concrete(builtins, "bytearray")?,
+            float: lookup_concrete(builtins, "float")?,
+            complex: lookup_concrete(builtins, "complex")?,
             supports_index: find_concrete(typing, "SupportsIndex"),
             supports_float: find_concrete(typing, "SupportsFloat"),
             supports_complex: find_concrete(typing, "SupportsComplex"),
-            decimal: lookup_concrete(ModuleName::from_str("decimal"), "Decimal"),
-            date: lookup_concrete(ModuleName::from_str("datetime"), "date"),
-            datetime: lookup_concrete(ModuleName::from_str("datetime"), "datetime"),
-            time: lookup_concrete(ModuleName::from_str("datetime"), "time"),
-            timedelta: lookup_concrete(ModuleName::from_str("datetime"), "timedelta"),
-            path: lookup_concrete(ModuleName::from_str("pathlib"), "Path"),
-            uuid: lookup_concrete(ModuleName::from_str("uuid"), "UUID"),
-            slice: lookup_generic(builtins, "slice", 3),
-            base_exception: lookup_concrete(builtins, "BaseException"),
+            decimal: lookup_concrete(ModuleName::from_str("decimal"), "Decimal")?,
+            date: lookup_concrete(ModuleName::from_str("datetime"), "date")?,
+            datetime: lookup_concrete(ModuleName::from_str("datetime"), "datetime")?,
+            time: lookup_concrete(ModuleName::from_str("datetime"), "time")?,
+            timedelta: lookup_concrete(ModuleName::from_str("datetime"), "timedelta")?,
+            path: lookup_concrete(ModuleName::from_str("pathlib"), "Path")?,
+            uuid: lookup_concrete(ModuleName::from_str("uuid"), "UUID")?,
+            slice: lookup_generic(builtins, "slice", 3)?,
+            base_exception: lookup_concrete(builtins, "BaseException")?,
             base_exception_group: version
                 .at_least(3, 11)
-                .then(|| lookup_generic(builtins, "BaseExceptionGroup", 1)),
+                .then(|| lookup_generic(builtins, "BaseExceptionGroup", 1))
+                .transpose()?,
             exception_group: version
                 .at_least(3, 11)
-                .then(|| lookup_generic(builtins, "ExceptionGroup", 1)),
-            list: lookup_generic(builtins, "list", 1),
-            dict: lookup_generic(builtins, "dict", 2),
-            partial: lookup_generic(ModuleName::from_str("functools"), "partial", 1),
+                .then(|| lookup_generic(builtins, "ExceptionGroup", 1))
+                .transpose()?,
+            list: lookup_generic(builtins, "list", 1)?,
+            dict: lookup_generic(builtins, "dict", 2)?,
+            partial: lookup_generic(ModuleName::from_str("functools"), "partial", 1)?,
             #[cfg(test)]
-            deque: lookup_generic(ModuleName::collections(), "deque", 1),
-            frozenset: lookup_generic(builtins, "frozenset", 1),
-            dict_items: lookup_generic(collections_abc, "dict_items", 2),
-            dict_values: lookup_generic(collections_abc, "dict_values", 2),
-            set: lookup_generic(builtins, "set", 1),
-            tuple: lookup_generic(builtins, "tuple", 1),
-            enumerate: lookup_generic(builtins, "enumerate", 1),
-            builtins_type: lookup_concrete(builtins, "type"),
-            ellipsis_type: lookup_concrete(types, "EllipsisType"),
-            none_type: lookup_concrete(none_location, "NoneType"),
-            iterable: lookup_generic(typing, "Iterable", 1),
-            iterator: lookup_generic(typing, "Iterator", 1),
-            supports_iter: lookup_generic(ModuleName::from_str("_typeshed"), "SupportsIter", 1),
-            supports_next: lookup_generic(ModuleName::from_str("_typeshed"), "SupportsNext", 1),
-            async_iterable: lookup_generic(typing, "AsyncIterable", 1),
-            mutable_sequence: lookup_generic(typing, "MutableSequence", 1),
-            sequence: lookup_generic(typing, "Sequence", 1),
-            generator: lookup_generic(typing, "Generator", 3),
-            async_generator: lookup_generic(typing, "AsyncGenerator", 2),
-            awaitable: lookup_generic(typing, "Awaitable", 1),
-            coroutine: lookup_generic(typing, "Coroutine", 3),
-            hashable: lookup_concrete(typing, "Hashable"),
-            coroutine_type: lookup_generic(types, "CoroutineType", 3),
-            type_var: lookup_concrete(typing, "TypeVar"),
-            param_spec: lookup_concrete(standardised(3, 10), "ParamSpec"),
-            param_spec_args: lookup_concrete(standardised(3, 10), "ParamSpecArgs"),
-            param_spec_kwargs: lookup_concrete(standardised(3, 10), "ParamSpecKwargs"),
-            type_var_tuple: lookup_concrete(standardised(3, 11), "TypeVarTuple"),
-            type_alias_type: lookup_concrete(standardised(3, 12), "TypeAliasType"),
+            deque: lookup_generic(ModuleName::collections(), "deque", 1)?,
+            frozenset: lookup_generic(builtins, "frozenset", 1)?,
+            dict_items: lookup_generic(collections_abc, "dict_items", 2)?,
+            dict_values: lookup_generic(collections_abc, "dict_values", 2)?,
+            set: lookup_generic(builtins, "set", 1)?,
+            tuple: lookup_generic(builtins, "tuple", 1)?,
+            enumerate: lookup_generic(builtins, "enumerate", 1)?,
+            builtins_type: lookup_concrete(builtins, "type")?,
+            ellipsis_type: lookup_concrete(types, "EllipsisType")?,
+            none_type: lookup_concrete(none_location, "NoneType")?,
+            iterable: lookup_generic(typing, "Iterable", 1)?,
+            iterator: lookup_generic(typing, "Iterator", 1)?,
+            supports_iter: lookup_generic(ModuleName::from_str("_typeshed"), "SupportsIter", 1)?,
+            supports_next: lookup_generic(ModuleName::from_str("_typeshed"), "SupportsNext", 1)?,
+            async_iterable: lookup_generic(typing, "AsyncIterable", 1)?,
+            mutable_sequence: lookup_generic(typing, "MutableSequence", 1)?,
+            sequence: lookup_generic(typing, "Sequence", 1)?,
+            generator: lookup_generic(typing, "Generator", 3)?,
+            async_generator: lookup_generic(typing, "AsyncGenerator", 2)?,
+            awaitable: lookup_generic(typing, "Awaitable", 1)?,
+            coroutine: lookup_generic(typing, "Coroutine", 3)?,
+            hashable: lookup_concrete(typing, "Hashable")?,
+            coroutine_type: lookup_generic(types, "CoroutineType", 3)?,
+            type_var: lookup_concrete(typing, "TypeVar")?,
+            param_spec: lookup_concrete(standardised(3, 10), "ParamSpec")?,
+            param_spec_args: lookup_concrete(standardised(3, 10), "ParamSpecArgs")?,
+            param_spec_kwargs: lookup_concrete(standardised(3, 10), "ParamSpecKwargs")?,
+            type_var_tuple: lookup_concrete(standardised(3, 11), "TypeVarTuple")?,
+            type_alias_type: lookup_concrete(standardised(3, 12), "TypeAliasType")?,
             sentinel: if version.at_least(3, 15) {
-                lookup_concrete(builtins, "sentinel")
+                lookup_concrete(builtins, "sentinel")?
             } else {
-                lookup_concrete(typing_extensions, "Sentinel")
+                lookup_concrete(typing_extensions, "Sentinel")?
             },
-            traceback_type: lookup_concrete(types, "TracebackType"),
-            function_type: lookup_concrete(types, "FunctionType"),
-            new_type: lookup_concrete(typing, "NewType"),
-            method_type: lookup_concrete(types, "MethodType"),
-            module_type: lookup_concrete(types, "ModuleType"),
-            mapping: lookup_generic(typing, "Mapping", 2),
-            enum_meta: lookup_concrete(enum_, "EnumMeta"),
-            protocol_meta: lookup_concrete(typing, "_ProtocolMeta"),
-            special_form: lookup_concrete(typing, "_SpecialForm"),
-            enum_flag: lookup_concrete(enum_, "Flag"),
-            enum_class: lookup_concrete(enum_, "Enum"),
-            named_tuple_fallback: lookup_concrete(type_checker_internals, "NamedTupleFallback"),
-            typed_dict_fallback: lookup_concrete(type_checker_internals, "TypedDictFallback"),
-            property: lookup_concrete(builtins, "property"),
-            object: lookup_concrete(builtins, "object"),
+            traceback_type: lookup_concrete(types, "TracebackType")?,
+            function_type: lookup_concrete(types, "FunctionType")?,
+            new_type: lookup_concrete(typing, "NewType")?,
+            method_type: lookup_concrete(types, "MethodType")?,
+            module_type: lookup_concrete(types, "ModuleType")?,
+            mapping: lookup_generic(typing, "Mapping", 2)?,
+            enum_meta: lookup_concrete(enum_, "EnumMeta")?,
+            protocol_meta: lookup_concrete(typing, "_ProtocolMeta")?,
+            special_form: lookup_concrete(typing, "_SpecialForm")?,
+            enum_flag: lookup_concrete(enum_, "Flag")?,
+            enum_class: lookup_concrete(enum_, "Enum")?,
+            named_tuple_fallback: lookup_concrete(type_checker_internals, "NamedTupleFallback")?,
+            typed_dict_fallback: lookup_concrete(type_checker_internals, "TypedDictFallback")?,
+            property: lookup_concrete(builtins, "property")?,
+            object: lookup_concrete(builtins, "object")?,
             union_type: version
                 .at_least(3, 10)
-                .then(|| lookup_concrete(types, "UnionType")),
+                .then(|| lookup_concrete(types, "UnionType"))
+                .transpose()?,
             special_form_qnames,
-            generic_alias: lookup_concrete(types, "GenericAlias"),
+            generic_alias: lookup_concrete(types, "GenericAlias")?,
             template: version
                 .at_least(3, 14)
-                .then(|| lookup_concrete(string_templatelib, "Template")),
-        }
+                .then(|| lookup_concrete(string_templatelib, "Template"))
+                .transpose()?,
+        })
     }
 
     /// Create a new Stdlib with all types set to `Any``.
@@ -783,5 +818,17 @@ mod tests {
             &|_, _| None,
             &TestTypeEnv::new(),
         );
+    }
+
+    #[test]
+    fn try_new_returns_err_when_a_class_is_missing() {
+        let err = Stdlib::try_new(
+            PythonVersion::default(),
+            &|_, _| None,
+            &|_, _| None,
+            &TestTypeEnv::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "Stdlib class `builtins.str` is missing or generic");
     }
 }

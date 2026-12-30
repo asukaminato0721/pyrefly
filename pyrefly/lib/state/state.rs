@@ -78,6 +78,7 @@ use pyrefly_util::demand_tree::DemandCollector;
 use pyrefly_util::demand_tree::DemandEdge;
 use pyrefly_util::demand_tree::DemandSpan;
 use pyrefly_util::events::CategorizedEvents;
+use pyrefly_util::interned_path::InternedPath;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::lock::RwLock;
 use pyrefly_util::locked_map::LockedMap;
@@ -101,6 +102,7 @@ use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use tracing::debug;
+use tracing::warn;
 use web_time::Instant;
 
 use crate::alt::answers::AnswerEntry;
@@ -1063,9 +1065,17 @@ impl ModuleDataMut {
     }
 }
 
+/// Cache key for a computed `Stdlib`: both the target Python environment and the
+/// custom `typeshed_path` (if any) determine which stubs `Stdlib` is loaded from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StdlibKey {
+    sys_info: SysInfo,
+    typeshed_path: Option<InternedPath>,
+}
+
 /// A subset of State that contains readable information for various systems (e.g. IDE, error reporting, etc).
 struct StateData {
-    stdlib: SmallMap<SysInfo, Arc<Stdlib>>,
+    stdlib: SmallMap<StdlibKey, Arc<Stdlib>>,
     modules: HashMap<Handle, ModuleData>,
     /// Keyed by config and by the Python environment that the loader resolves imports in, if it
     /// is not the config's own.
@@ -1172,7 +1182,7 @@ pub(crate) struct TransactionTimingCounters {
 /// It is used to store uncommitted transaction state in between transaction runs.
 pub(crate) struct TransactionData<'a> {
     state: &'a State,
-    stdlib: SmallMap<SysInfo, Arc<Stdlib>>,
+    stdlib: SmallMap<StdlibKey, Arc<Stdlib>>,
     updated_modules: LockedMap<Handle, ArcId<ModuleDataMut>>,
     updated_loaders:
         LockedMap<(ArcId<ConfigFile>, Option<ImporterEnvironment>), Arc<LoaderFindCache>>,
@@ -2833,7 +2843,7 @@ impl<'a> Transaction<'a> {
 
     /// The standard library of each Python environment of the transaction.
     pub(crate) fn stdlibs(&self) -> impl Iterator<Item = (&SysInfo, &Arc<Stdlib>)> {
-        self.data.stdlib.iter()
+        self.data.stdlib.iter().map(|(k, v)| (&k.sys_info, v))
     }
 
     pub(crate) fn get_stdlib(&self, handle: &Handle) -> Arc<Stdlib> {
@@ -2842,46 +2852,86 @@ impl<'a> Transaction<'a> {
             return self.data.stdlib.first().unwrap().1.dupe();
         }
 
-        self.data.stdlib.get(handle.sys_info()).unwrap().dupe()
+        let sys_info = handle.sys_info();
+        // A file inside a custom typeshed's `stdlib/` directory belongs to that
+        // custom typeshed even if its own config doesn't set `typeshed_path`.
+        let handle_path = handle.path().as_path();
+        if let Some((_, stdlib)) = self.data.stdlib.iter().find(|(key, _)| {
+            &key.sys_info == sys_info
+                && key
+                    .typeshed_path
+                    .as_ref()
+                    .is_some_and(|p| handle_path.starts_with(p.join("stdlib")))
+        }) {
+            return stdlib.dupe();
+        }
+
+        let config = self
+            .get_config(handle)
+            .unwrap_or_else(|| self.data.state.get_config(handle));
+        let key = StdlibKey {
+            sys_info: sys_info.dupe(),
+            typeshed_path: config.typeshed_path.as_deref().map(InternedPath::from_path),
+        };
+        if let Some(stdlib) = self.data.stdlib.get(&key) {
+            return stdlib.dupe();
+        }
+
+        // A transitive dependency (e.g., in site-packages) may resolve to a
+        // config with a different `typeshed_path` than the importer whose
+        // `SysInfo` it inherited. Fall back to a stdlib matching its `SysInfo`.
+        self.data
+            .stdlib
+            .iter()
+            .find(|(k, _)| &k.sys_info == sys_info)
+            .expect("Stdlib must be computed for handle's SysInfo")
+            .1
+            .dupe()
     }
 
-    /// Compute the `Stdlib` for each requested `SysInfo`.
+    /// Compute the `Stdlib` for each requested `(SysInfo, typeshed_path)` pair.
     ///
-    /// Stdlib is derived from bundled (immutable) typeshed stubs, so the result
-    /// is deterministic for a given `SysInfo`. We skip recomputation for any
-    /// `SysInfo` already present in the stdlib map — this avoids 80-150 ms of
-    /// redundant single-threaded work on rechecks and multi-epoch runs.
+    /// Stdlib is derived from typeshed stubs, so the result is deterministic for a
+    /// given `(SysInfo, typeshed_path)`. We skip recomputation for any entry already
+    /// present in the stdlib map — this avoids 80-150 ms of redundant single-threaded
+    /// work on rechecks and multi-epoch runs.
     ///
     /// Returns `true` if all entries were already cached (no work done).
     fn compute_stdlib(&mut self, handles: &[Handle]) -> bool {
-        // Filter out SysInfos that already have a computed stdlib.
-        let sys_infos: SmallSet<SysInfo> = handles.iter().map(|h| h.sys_info().dupe()).collect();
-        let missing: SmallSet<SysInfo> = sys_infos
-            .into_iter()
-            .filter(|k| !self.data.stdlib.contains_key(k))
-            .collect();
+        // Filter out `(SysInfo, typeshed_path)` keys that already have a computed stdlib.
+        let mut missing: SmallMap<StdlibKey, (Handle, ArcId<ConfigFile>)> = SmallMap::new();
+        for h in handles {
+            let config = self
+                .get_config(h)
+                .unwrap_or_else(|| self.data.state.get_config(h));
+            let key = StdlibKey {
+                sys_info: h.sys_info().dupe(),
+                typeshed_path: config.typeshed_path.as_deref().map(InternedPath::from_path),
+            };
+            if !self.data.stdlib.contains_key(&key) && !missing.contains_key(&key) {
+                missing.insert(key, (h.dupe(), config));
+            }
+        }
         if missing.is_empty() {
             return true;
         }
         // Use defaults (disabled) for stdlib - depth limiting is for user code
         let thread_state = ThreadState::new(None);
-        for k in missing.into_iter_hashed() {
-            // The stdlib is cached per `SysInfo`, so every handle sharing this `SysInfo`
-            // must resolve to the same `typeshed_path`; otherwise the cached stdlib would
-            // depend on which handle happened to be seen first. Enforce that invariant
-            // rather than silently loading the stdlib from an arbitrary handle's typeshed.
-            let config = handles
-                .iter()
-                .filter(|h| h.sys_info() == &*k)
-                .map(|h| self.data.state.get_config(h))
-                .reduce(|a, b| {
-                    assert_eq!(
-                        a.typeshed_path, b.typeshed_path,
-                        "handles sharing a SysInfo must agree on typeshed_path"
-                    );
-                    a
-                })
-                .expect("at least one handle has this SysInfo");
+        for (k, (context, config)) in missing.into_iter_hashed() {
+            let sys_info = k.sys_info.dupe();
+            let bootstrapping = Arc::new(Stdlib::for_bootstrapping());
+            self.data
+                .stdlib
+                .insert_hashed(k.to_owned(), bootstrapping.dupe());
+            let make_loader = |base_stdlib_config: ArcId<ConfigFile>| {
+                // Import availability in typeshed is version-dependent, so the loader used to
+                // initialize this Stdlib must resolve modules for the same SysInfo version.
+                let mut stdlib_config = base_stdlib_config.as_ref().clone();
+                stdlib_config.python_environment.python_version = Some(sys_info.version());
+                stdlib_config.configure();
+                let stdlib_config = ArcId::new(stdlib_config);
+                self.get_cached_loader(&stdlib_config, None)
+            };
             // Load the stdlib from the user-provided typeshed if one is set; otherwise
             // use the bundled typeshed.
             let base_stdlib_config = config
@@ -2890,47 +2940,57 @@ impl<'a> Transaction<'a> {
                 .map_or_else(BundledTypeshedStdlib::config, |_| {
                     custom_typeshed_stdlib_config(&config)
                 });
-            // Import availability in typeshed is version-dependent, so the loader used to
-            // initialize this Stdlib must resolve modules for the same SysInfo version.
-            let mut stdlib_config = base_stdlib_config.as_ref().clone();
-            stdlib_config.python_environment.python_version = Some(k.version());
-            stdlib_config.configure();
-            let stdlib_config = ArcId::new(stdlib_config);
-            let loader = self.get_cached_loader(&stdlib_config, None);
-            self.data
-                .stdlib
-                .insert_hashed(k.to_owned(), Arc::new(Stdlib::for_bootstrapping()));
+            let loader = make_loader(base_stdlib_config);
             // Built by hand rather than with `type_env`, which would register `context` as a
             // module of this transaction before the run does.
-            let context = handles
-                .iter()
-                .find(|h| h.sys_info() == &*k)
-                .expect("at least one handle has this SysInfo");
             let type_env = TransactionTypeEnv {
                 transaction: self,
                 handle: context.dupe(),
-                stdlib: self.get_stdlib(context),
+                stdlib: bootstrapping,
                 thread_state: ThreadState::new(None),
                 answer_scope: AnswerScope::new(),
                 modules: RefCell::default(),
             };
-            let v = Arc::new(Stdlib::new(
-                k.version(),
-                &|module, name| {
-                    let path = loader
-                        .find_import(module, None, Some(&self.timing))
-                        .finding()?;
-                    self.lookup_stdlib(&Handle::new(module, path, (*k).dupe()), name, &thread_state)
+            let build_stdlib = |loader: &Arc<LoaderFindCache>| {
+                Stdlib::try_new(
+                    sys_info.version(),
+                    &|module, name| {
+                        let path = loader
+                            .find_import(module, None, Some(&self.timing))
+                            .finding()?;
+                        self.lookup_stdlib(
+                            &Handle::new(module, path, sys_info.dupe()),
+                            name,
+                            &thread_state,
+                        )
+                    },
+                    &|module, name| {
+                        let path = loader
+                            .find_import(module, None, Some(&self.timing))
+                            .finding()?;
+                        let handle = Handle::new(module, path, sys_info.dupe());
+                        self.lookup_export_location(&handle, name)
+                    },
+                    &type_env,
+                )
+            };
+            let v = match build_stdlib(&loader) {
+                Ok(stdlib) => Arc::new(stdlib),
+                Err(err) => match &config.typeshed_path {
+                    Some(typeshed_path) => {
+                        warn!(
+                            "Failed to load stdlib from custom typeshed at `{}` ({err}); falling back to bundled typeshed",
+                            typeshed_path.display()
+                        );
+                        let bundled_loader = make_loader(BundledTypeshedStdlib::config());
+                        Arc::new(
+                            build_stdlib(&bundled_loader)
+                                .unwrap_or_else(|bundled_err| panic!("{bundled_err}")),
+                        )
+                    }
+                    None => panic!("{err}"),
                 },
-                &|module, name| {
-                    let path = loader
-                        .find_import(module, None, Some(&self.timing))
-                        .finding()?;
-                    let handle = Handle::new(module, path, (*k).dupe());
-                    self.lookup_export_location(&handle, name)
-                },
-                &type_env,
-            ));
+            };
             drop(type_env);
             self.data.stdlib.insert_hashed(k, v);
         }

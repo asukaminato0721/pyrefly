@@ -2242,6 +2242,10 @@ impl ConfigFile {
             self.use_shape_comments_and_stubs = Some(true);
         }
 
+        // Record whether a programmatic in-memory `source_db` was attached before
+        // `build_system` runs below (e.g., the embedder's virtual typeshed).
+        let has_external_source_db = self.build_system.is_none() && self.source_db.is_some();
+
         let mut configure_source_db = |build_system: &mut BuildSystem| {
             let root = match &self.source {
                 ConfigSource::File(path) => {
@@ -2302,6 +2306,15 @@ impl ConfigFile {
             configure_errors.extend(validate(site_package_path.as_ref(), "site-packages-path"));
         }
         configure_errors.extend(validate(&self.search_path_from_file, "search-path"));
+        if !has_external_source_db
+            && let Some(typeshed_path) = &self.typeshed_path
+            && let Err(err) = validate_typeshed_path(typeshed_path)
+        {
+            configure_errors.push(anyhow!(
+                "Invalid typeshed-path: {err}; falling back to bundled typeshed"
+            ));
+            self.typeshed_path = None;
+        }
 
         if let ConfigSource::File(path) = &self.source {
             configure_errors.into_map(|e| ConfigError::warn(e).with_location(path.clone(), None))
@@ -2944,6 +2957,31 @@ pub(crate) fn validate_path(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Returns an error if the path does not exist or is not a directory.
+fn validate_dir(path: &Path) -> anyhow::Result<()> {
+    match path.try_exists() {
+        Ok(true) if path.is_dir() => Ok(()),
+        Ok(true) => Err(anyhow!("`{}` is not a directory", path.display())),
+        Err(err) => {
+            debug!(
+                "Error checking for existence of path {}: {}",
+                path.display(),
+                err
+            );
+            Ok(())
+        }
+        Ok(false) => Err(anyhow!("`{}` does not exist", path.display())),
+    }
+}
+
+/// Returns an error if the typeshed root path is definitely invalid: either it
+/// does not exist / is not a directory, or its `stdlib` subdirectory does not
+/// exist / is not a directory.
+pub(crate) fn validate_typeshed_path(path: &Path) -> anyhow::Result<()> {
+    validate_dir(path)?;
+    validate_dir(&path.join("stdlib"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -3199,13 +3237,16 @@ mod tests {
 
     #[test]
     fn test_configure_does_not_warn_when_custom_typeshed_is_configured() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("stdlib")).unwrap();
         let mut config = ConfigFile::default();
         config.interpreters.skip_interpreter_query = true;
         config.python_environment.python_version = Some(PythonVersion::new(3, 9, 0));
         // A custom typeshed replaces the bundled stdlib and may describe older versions.
-        config.typeshed_path = Some(PathBuf::from("/custom/typeshed"));
+        config.typeshed_path = Some(dir.path().to_path_buf());
 
-        config.configure();
+        let configure_errors = config.configure();
+        assert!(configure_errors.is_empty(), "{configure_errors:?}");
         let messages: Vec<String> = config
             .bundled_typeshed_version_warning()
             .into_iter()
@@ -7236,6 +7277,7 @@ bad-override = "error"
         // named explicitly no event ever arrives for it and edits go unnoticed for the session.
         let root = TempDir::new().unwrap();
         let typeshed = root.path().join("typeshed");
+        fs::create_dir_all(typeshed.join("stdlib")).unwrap();
         let mut config = ConfigFile {
             typeshed_path: Some(typeshed.clone()),
             interpreters: Interpreters {
@@ -7282,6 +7324,85 @@ bad-override = "error"
 
         let handle = config.handle_from_module_path(ModulePath::filesystem(typing));
         assert_eq!(handle.module(), ModuleName::from_str("typing"));
+    }
+
+    #[test]
+    fn test_configure_clears_invalid_typeshed_path_and_warns() {
+        let root = TempDir::new().unwrap();
+
+        // Missing path.
+        let missing = root.path().join("does_not_exist");
+        let mut config = ConfigFile {
+            typeshed_path: Some(missing.clone()),
+            interpreters: Interpreters {
+                skip_interpreter_query: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let errors = config.configure();
+        assert_eq!(config.typeshed_path, None);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.get_message().contains("Invalid typeshed-path")),
+            "expected warning for missing typeshed-path, got: {errors:?}"
+        );
+
+        // Existing directory without `stdlib/` subdirectory.
+        let empty_dir = root.path().join("empty_typeshed");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let mut config = ConfigFile {
+            typeshed_path: Some(empty_dir),
+            interpreters: Interpreters {
+                skip_interpreter_query: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let errors = config.configure();
+        assert_eq!(config.typeshed_path, None);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.get_message().contains("Invalid typeshed-path")),
+            "expected warning for typeshed-path missing stdlib/, got: {errors:?}"
+        );
+
+        // Regular file instead of directory.
+        let file_path = root.path().join("not_a_dir");
+        fs::write(&file_path, "").unwrap();
+        let mut config = ConfigFile {
+            typeshed_path: Some(file_path),
+            interpreters: Interpreters {
+                skip_interpreter_query: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let errors = config.configure();
+        assert_eq!(config.typeshed_path, None);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.get_message().contains("is not a directory")),
+            "expected warning for file typeshed-path, got: {errors:?}"
+        );
+
+        // Valid typeshed directory with `stdlib/` subdirectory.
+        let valid = root.path().join("valid_typeshed");
+        fs::create_dir_all(valid.join("stdlib")).unwrap();
+        let mut config = ConfigFile {
+            typeshed_path: Some(valid.clone()),
+            interpreters: Interpreters {
+                skip_interpreter_query: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let errors = config.configure();
+        assert_eq!(config.typeshed_path, Some(valid));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
     }
 
     #[test]

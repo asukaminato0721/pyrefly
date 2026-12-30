@@ -31,6 +31,7 @@ use crate::base::UntypedDefBehavior;
 use crate::config::ConfigFile;
 use crate::config::SynthesizedPresetReason;
 use crate::config::validate_path;
+use crate::config::validate_typeshed_path;
 use crate::error::ErrorDisplayConfig;
 use crate::error_kind::ErrorKind;
 use crate::error_kind::Severity;
@@ -222,6 +223,9 @@ impl EnvironmentArgs {
         }
         validate_arg("--site-packages-path", self.site_package_path.as_deref())?;
         validate_arg("--search-path", self.search_path.as_deref())?;
+        if let Some(path) = &self.typeshed_path {
+            validate_typeshed_path(path).context("Invalid --typeshed-path")?;
+        }
         if let Some(path) = &self.module_names
             && self.loaded_module_names.get().is_none()
         {
@@ -1077,5 +1081,40 @@ mod tests {
         };
         assert_eq!(severity("other/foo.py"), Severity::Ignore);
         assert_eq!(severity("sub/foo.py"), Severity::Error);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_typeshed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let args = ConfigOverrideArgs::parse_from([
+            "pyrefly",
+            "--typeshed-path",
+            missing.to_str().unwrap(),
+        ]);
+        let err = args.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Invalid --typeshed-path"),
+            "unexpected error: {err:#}"
+        );
+
+        let no_stdlib = dir.path().join("no_stdlib");
+        std::fs::create_dir_all(&no_stdlib).unwrap();
+        let args = ConfigOverrideArgs::parse_from([
+            "pyrefly",
+            "--typeshed-path",
+            no_stdlib.to_str().unwrap(),
+        ]);
+        let err = args.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Invalid --typeshed-path"),
+            "unexpected error: {err:#}"
+        );
+
+        let valid = dir.path().join("valid");
+        std::fs::create_dir_all(valid.join("stdlib")).unwrap();
+        let args =
+            ConfigOverrideArgs::parse_from(["pyrefly", "--typeshed-path", valid.to_str().unwrap()]);
+        assert!(args.validate().is_ok());
     }
 }
