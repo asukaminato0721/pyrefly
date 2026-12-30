@@ -76,6 +76,7 @@ use crate::binding::binding::ExprOrBinding;
 use crate::binding::binding::KeyClassField;
 use crate::binding::django::DjangoDefaultManagerName;
 use crate::binding::django::DjangoFieldInfo;
+use crate::binding::django::DjangoForeignKeyTargetField;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
@@ -118,16 +119,9 @@ pub(crate) fn django_model_metadata(
             })
         }),
         foreign_key_like_fields: django_field_info.foreign_key_like_fields.clone(),
+        foreign_key_to_fields: django_field_info.foreign_key_to_fields.clone(),
         fields_with_choices: django_field_info.fields_with_choices.clone(),
         manager_meta: django_field_info.manager_meta.clone(),
-        is_abstract: django_field_info.is_abstract,
-        is_proxy: django_field_info.is_proxy,
-        has_order_with_respect_to: django_field_info.has_order_with_respect_to
-            || bases_with_metadata.iter().any(|(_, metadata)| {
-                metadata
-                    .django_model_metadata()
-                    .is_some_and(|dm| dm.has_order_with_respect_to)
-            }),
     })
 }
 
@@ -738,7 +732,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if !has_custom_pk {
             names.insert(ID);
         }
-        if django_metadata.is_some_and(|dm| dm.has_order_with_respect_to) {
+        if self.django_model_has_order_with_respect_to(model) {
             names.insert(ORDER);
         }
         let mro = self.get_mro_for_class(model);
@@ -773,6 +767,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         name: &Name,
         kind: DjangoFieldWriteKind,
     ) -> Option<Type> {
+        self.django_model_field_setter_type_impl(model, name, kind, 0)
+    }
+
+    fn django_model_field_setter_type_impl(
+        &self,
+        model: &Class,
+        name: &Name,
+        kind: DjangoFieldWriteKind,
+        depth: usize,
+    ) -> Option<Type> {
+        if depth > 8 {
+            return Some(self.heap.mk_any_implicit());
+        }
         let metadata = self.get_metadata_for_class(model);
         let custom_pk = metadata
             .django_model_metadata()
@@ -782,13 +789,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if let Some(pk_field_name) = custom_pk
                 && *pk_field_name != PK
             {
-                if self
-                    .get_non_synthesized_class_member(model, pk_field_name)
-                    .is_some_and(|field| self.is_django_foreign_key_like_type(&field.ty()))
+                if let Some(member) =
+                    self.get_non_synthesized_class_member_and_defining_class(model, pk_field_name)
+                    && self.is_django_foreign_key_like_type(&member.value.ty())
                 {
-                    return self.get_pk_field_type(model).map(|(ty, _)| ty);
+                    return self
+                        .django_fk_target_setter_type(
+                            &member.defining_class,
+                            pk_field_name,
+                            &member.value.ty(),
+                            depth,
+                        )
+                        .or_else(|| self.get_pk_field_type(model).map(|(ty, _)| ty));
                 }
-                return self.django_model_field_setter_type(model, pk_field_name, kind);
+                return self.django_model_field_setter_type_impl(
+                    model,
+                    pk_field_name,
+                    kind,
+                    depth + 1,
+                );
             }
             // Fall through when the model declares its own `pk` field (e.g. `CompositePrimaryKey`);
             // otherwise `pk` aliases the default `AutoField`.
@@ -824,15 +843,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } else if kind == DjangoFieldWriteKind::Update
                         && self.is_django_foreign_key_like_type(&ty)
                     {
-                        // `QuerySet.update()` accepts either a related model instance or its raw PK.
+                        // `QuerySet.update()` accepts either a related model instance or the raw
+                        // value accepted by the target field (PK or `to_field`).
                         let id_name = Name::new(format!("{name}_id"));
-                        let pk_type = self
-                            .get_class_member(model, &id_name)
-                            .map(|field| field.ty())
-                            .or_else(|| self.get_foreign_key_id_type(&ty))
-                            .or_else(|| self.django_fk_pk_type_from_target(&set_type));
-                        match pk_type {
-                            Some(pk_type) => self.union(set_type, pk_type),
+                        let raw_type = self
+                            .django_fk_target_setter_type(&member.defining_class, name, &ty, depth)
+                            .or_else(|| self.get_class_member(model, &id_name).map(|f| f.ty()))
+                            .or_else(|| self.get_foreign_key_id_type(&ty));
+                        match raw_type {
+                            Some(raw_type) => self.union(set_type, raw_type),
                             None => set_type,
                         }
                     } else {
@@ -882,34 +901,52 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return Some(self.default_django_auto_field_set_type(model, kind));
         }
 
-        if *name == ORDER
-            && metadata
-                .django_model_metadata()
-                .is_some_and(|dm| dm.has_order_with_respect_to)
-        {
+        if *name == ORDER && self.django_model_has_order_with_respect_to(model) {
             return Some(self.default_django_field_set_type(model, INTEGER_FIELD));
         }
 
         if let Some(fk_name) = name.as_str().strip_suffix("_id")
             && !fk_name.is_empty()
-            && let Some(fk_field) =
-                self.get_non_synthesized_class_member(model, &Name::new(fk_name))
-            && self.is_django_foreign_key_like_type(&fk_field.ty())
+            && let fk_name = Name::new(fk_name)
+            && let Some(member) =
+                self.get_non_synthesized_class_member_and_defining_class(model, &fk_name)
+            && self.is_django_foreign_key_like_type(&member.value.ty())
         {
-            if let Some(id_field) = self.get_class_member(model, name) {
-                return Some(id_field.ty());
-            }
             return Some(
-                self.get_foreign_key_id_type(&fk_field.ty())
-                    .unwrap_or_else(|| self.heap.mk_any_implicit()),
+                self.django_fk_target_setter_type(
+                    &member.defining_class,
+                    &fk_name,
+                    &member.value.ty(),
+                    depth,
+                )
+                .or_else(|| self.get_class_member(model, name).map(|f| f.ty()))
+                .or_else(|| self.get_foreign_key_id_type(&member.value.ty()))
+                .unwrap_or_else(|| self.heap.mk_any_implicit()),
             );
         }
 
-        if let Some(ptr_ty) = self.django_parent_pointer_field_type(model, name) {
+        if let Some(ptr_ty) = self.django_parent_pointer_field_type(model, name, depth) {
             return Some(ptr_ty);
         }
 
         None
+    }
+
+    fn django_model_has_order_with_respect_to(&self, model: &Class) -> bool {
+        let mro = self.get_mro_for_class(model);
+        iter::once(model)
+            .chain(
+                mro.ancestors_no_object()
+                    .iter()
+                    .map(|ancestor| ancestor.class_object()),
+            )
+            .take_while(|cls| !cls.is(KnownClass::DjangoModel))
+            .any(|cls| {
+                self.get_metadata_for_class(cls)
+                    .django_model_metadata()
+                    .and_then(|dm| dm.manager_meta.as_ref())
+                    .is_some_and(|meta| meta.has_order_with_respect_to)
+            })
     }
 
     /// Extract the assignment type of a Django `Field` (or union containing one) from its
@@ -962,7 +999,30 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn django_fk_pk_type_from_target(&self, target_ty: &Type) -> Option<Type> {
+    /// Resolve the setter type accepted by the target field (`to_field`, or `pk` by default)
+    /// of a `ForeignKey` / `OneToOneField`, preserving whether the relation itself is nullable.
+    fn django_fk_target_setter_type(
+        &self,
+        defining_class: &Class,
+        fk_name: &Name,
+        fk_field_ty: &Type,
+        depth: usize,
+    ) -> Option<Type> {
+        let target_field = match self
+            .get_metadata_for_class(defining_class)
+            .django_model_metadata()
+            .and_then(|dm| dm.foreign_key_to_fields.get(fk_name))
+        {
+            Some(DjangoForeignKeyTargetField::Dynamic) => {
+                return Some(self.heap.mk_any_implicit());
+            }
+            Some(DjangoForeignKeyTargetField::Named(field_name)) => field_name.clone(),
+            None => PK,
+        };
+        let target_ty = self
+            .django_field_instance_types(fk_field_ty)
+            .map(|(get_type, _)| get_type)
+            .or_else(|| self.django_field_descriptor_set_type(fk_field_ty))?;
         let related_cls = target_ty.as_unions().iter().find_map(|variant| {
             if let Type::ClassType(cls) = variant
                 && self
@@ -974,12 +1034,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 None
             }
         })?;
-        let (pk_type, _) = self.get_pk_field_type(related_cls)?;
-        if target_ty.as_unions().iter().any(Type::is_none) {
-            Some(self.union(pk_type, self.heap.mk_none()))
+        let is_nullable = target_ty.as_unions().iter().any(Type::is_none);
+        let setter_ty = self.django_model_field_setter_type_impl(
+            related_cls,
+            &target_field,
+            DjangoFieldWriteKind::Update,
+            depth + 1,
+        )?;
+        Some(if is_nullable {
+            self.union(setter_ty, self.heap.mk_none())
         } else {
-            Some(pk_type)
-        }
+            self.strip_none(setter_ty)
+        })
+    }
+
+    fn strip_none(&self, ty: Type) -> Type {
+        self.distribute_over_union(&ty, |member| {
+            if member.is_none() {
+                self.heap.mk_never()
+            } else {
+                member.clone()
+            }
+        })
     }
 
     fn default_django_field_set_type(&self, model: &Class, field_name: Name) -> Type {
@@ -1058,7 +1134,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Resolve `<parent>_ptr` and `<parent>_ptr_id` links created by multi-table inheritance.
-    fn django_parent_pointer_field_type(&self, model: &Class, name: &Name) -> Option<Type> {
+    fn django_parent_pointer_field_type(
+        &self,
+        model: &Class,
+        name: &Name,
+        depth: usize,
+    ) -> Option<Type> {
         let (prefix, is_id) = if let Some(prefix) = name.as_str().strip_suffix("_ptr_id") {
             (prefix, true)
         } else {
@@ -1068,7 +1149,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             || self
                 .get_metadata_for_class(model)
                 .django_model_metadata()
-                .is_some_and(|dm| dm.is_proxy)
+                .and_then(|dm| dm.manager_meta.as_ref())
+                .is_some_and(|meta| meta.is_proxy)
         {
             return None;
         }
@@ -1082,14 +1164,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     && self
                         .get_metadata_for_class(ancestor)
                         .django_model_metadata()
-                        .is_some_and(|dm| !dm.is_abstract)
+                        .is_some_and(|dm| {
+                            dm.manager_meta
+                                .as_ref()
+                                .is_none_or(|meta| meta.is_abstract != Some(true))
+                        })
                     && ancestor.name(self).as_str().to_lowercase() == prefix
             })?;
         if is_id {
             Some(
-                self.get_pk_field_type(parent)
-                    .map(|(ty, _)| ty)
-                    .unwrap_or_else(|| self.heap.mk_any_implicit()),
+                self.django_model_field_setter_type_impl(
+                    parent,
+                    &PK,
+                    DjangoFieldWriteKind::Update,
+                    depth + 1,
+                )
+                .map(|ty| self.strip_none(ty))
+                .unwrap_or_else(|| self.heap.mk_any_implicit()),
             )
         } else {
             Some(self.instantiate(parent))
@@ -1382,23 +1473,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn is_django_foreign_key_like_type(&self, ty: &Type) -> bool {
-        match ty {
-            Type::ClassType(cls) => {
-                self.is_foreign_key_like_field(cls.class_object())
-                    || self
-                        .get_mro_for_class(cls.class_object())
-                        .ancestors(self.stdlib)
-                        .any(|ancestor| self.is_foreign_key_like_field(ancestor.class_object()))
-            }
-            Type::Union(union) => union
-                .members
-                .iter()
-                .all(|member| self.is_django_foreign_key_like_type(member)),
-            _ => false,
-        }
-    }
-
     /// Preserve `Prefetch` constructor arguments until `prefetch_related` applies them to a query.
     pub(crate) fn apply_django_prefetch_call(
         &self,
@@ -1577,7 +1651,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             field_ty.unwrap_or_else(|| self.heap.mk_any_implicit()),
         ))
     }
-
     /// Preserve constructor arguments whose meaning depends on the receiving query.
     pub(crate) fn apply_django_expression_call(
         &self,

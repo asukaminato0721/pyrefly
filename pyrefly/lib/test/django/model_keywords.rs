@@ -179,7 +179,9 @@ def f(u: uuid.UUID) -> None:
 
     FkPk(parent=DefaultPk())
     FkPk(parent_id=1)
+    FkPk(parent_id="1")
     FkPk(pk=1)
+    FkPk(pk="1")
     FkPk(pk=[])  # E: Argument `list[@_]` is not assignable to parameter `pk`
     FkPk(id=1)  # E: Unexpected keyword argument `id` for model `FkPk`
 "#,
@@ -203,6 +205,16 @@ class UuidAuthor(models.Model):
 class UuidBook(models.Model):
     author = models.ForeignKey(UuidAuthor, on_delete=models.CASCADE)
 
+class Slugged(models.Model):
+    slug = models.CharField(max_length=50, unique=True)
+
+class Coded(models.Model):
+    code = models.UUIDField(unique=True)
+
+class ToField(models.Model):
+    s = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="slug")
+    c = models.ForeignKey(Coded, on_delete=models.CASCADE, to_field="code")
+
 class Comp(models.Model):
     pk = models.CompositePrimaryKey("a", "b")
     a = models.IntegerField()
@@ -225,9 +237,25 @@ def f(u: uuid.UUID) -> None:
     Comp(a=[])  # E: Argument `list[@_]` is not assignable to parameter `a`
     Comp(id=1)  # E: Unexpected keyword argument `id` for model `Comp`
 
-    # update() accepts raw UUID PK for FK to UUID-PK model, rejects int
+    # `_id` and update() use the related PK's setter type (including str for UUIDField).
+    UuidBook(author_id=u)
+    UuidBook.objects.create(author_id=str(u))
+    UuidBook.objects.create(author_id=123)  # E: Argument `Literal[123]` is not assignable to parameter `author_id`
     UuidBook.objects.update(author=u)
-    UuidBook.objects.update(author=123)  # E: Argument `Literal[123]` is not assignable to parameter `author` with type `UUID | UuidAuthor`
+    UuidBook.objects.update(author=str(u))
+    UuidBook.objects.update(author=123)  # E: Argument `Literal[123]` is not assignable to parameter `author`
+
+    # ForeignKey(..., to_field=...) uses the target field's setter type.
+    ToField(s_id="x")
+    ToField.objects.create(s_id="x")
+    ToField.objects.create(s_id=[])  # E: Argument `list[@_]` is not assignable to parameter `s_id`
+    ToField.objects.update(s="x")
+    ToField.objects.update(s=[])  # E: Argument `list[@_]` is not assignable to parameter `s`
+    ToField.objects.create(c_id=u)
+    ToField.objects.create(c_id=str(u))
+    ToField.objects.create(c_id=123)  # E: Argument `Literal[123]` is not assignable to parameter `c_id`
+    ToField.objects.update(c=str(u))
+    ToField.objects.update(c=123)  # E: Argument `Literal[123]` is not assignable to parameter `c`
 
     # update() accepts QuerySet and Q in addition to Combinable / BaseExpression
     Author.objects.update(age=Author.objects.values("age")[:1])
@@ -284,22 +312,24 @@ def f(author: Author, book: Book, reader: Reader, author_or_f: Author | F) -> No
     # Forward FK and `_id`
     Book(title="Dune", author=author, editor=None)
     Book(title="Dune", author_id=1, editor_id=None)
+    Book(author_id="1")
     Book(author=reader)  # E: Argument `Reader` is not assignable to parameter `author` with type `Author`
     Book(author=123)  # E: Argument `Literal[123]` is not assignable to parameter `author` with type `Author`
     Book(author=None)  # E: Argument `None` is not assignable to parameter `author` with type `Author`
-    Book(author_id="bad")  # E: Argument `Literal['bad']` is not assignable to parameter `author_id` with type `int`
-    Book(author_id=None)  # E: Argument `None` is not assignable to parameter `author_id` with type `int`
+    Book(author_id=[])  # E: Argument `list[@_]` is not assignable to parameter `author_id`
+    Book(author_id=None)  # E: Argument `None` is not assignable to parameter `author_id`
 
     # SQL expressions and raw PKs in update() on FK and `_id`
     Book.objects.update(author=F("editor"))
     Book.objects.update(author=author_or_f)
     Book.objects.update(author_id=F("editor_id"))
     Book.objects.update(author=1)
+    Book.objects.update(author="1")
     Book.objects.update(author=123)
     Book.objects.update(editor=None)
-    Book.objects.update(author=reader)  # E: Argument `Reader` is not assignable to parameter `author` with type `Author | int`
-    Book.objects.update(author="bad")  # E: Argument `Literal['bad']` is not assignable to parameter `author` with type `Author | int`
-    Book.objects.update(author=None)  # E: Argument `None` is not assignable to parameter `author` with type `Author | int`
+    Book.objects.update(author=reader)  # E: Argument `Reader` is not assignable to parameter `author`
+    Book.objects.update(author=[])  # E: Argument `list[@_]` is not assignable to parameter `author`
+    Book.objects.update(author=None)  # E: Argument `None` is not assignable to parameter `author`
     Book.objects.create(author=123)  # E: Argument `Literal[123]` is not assignable to parameter `author` with type `Author`
 
     # ManyToManyField and reverse relations cannot be assigned directly.

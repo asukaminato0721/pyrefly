@@ -25,9 +25,12 @@ const COMPOSITE_PRIMARY_KEY: Name = Name::new_static("CompositePrimaryKey");
 const FOREIGN_KEY: Name = Name::new_static("ForeignKey");
 const ONE_TO_ONE_FIELD: Name = Name::new_static("OneToOneField");
 const MANY_TO_MANY_FIELD: Name = Name::new_static("ManyToManyField");
+const TO_FIELD: Name = Name::new_static("to_field");
 const CHOICES: Name = Name::new_static("choices");
 const META: Name = Name::new_static("Meta");
 const DEFAULT_MANAGER_NAME: Name = Name::new_static("default_manager_name");
+const PROXY: Name = Name::new_static("proxy");
+const ORDER_WITH_RESPECT_TO: Name = Name::new_static("order_with_respect_to");
 
 /// Read explicit method-copy flags once, before class statements are consumed.
 pub(crate) fn collect_django_queryset_only(body: &[Stmt]) -> SmallMap<Name, bool> {
@@ -61,50 +64,17 @@ pub(crate) struct DjangoManagerMeta {
     pub(crate) default_manager_name: DjangoDefaultManagerName,
     /// Django leaves `Meta` visible to subclasses only when the declaring model is abstract.
     pub(crate) is_abstract: Option<bool>,
-}
-
-/// Model `class Meta` flags detected during binding before class statements are consumed.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DjangoMetaFlags {
-    pub(crate) is_abstract: bool,
+    /// Whether `class Meta` sets `proxy = True`.
     pub(crate) is_proxy: bool,
+    /// Whether `class Meta` sets a non-None `order_with_respect_to`.
     pub(crate) has_order_with_respect_to: bool,
 }
 
-/// Read `class Meta` options (`abstract`, `proxy`, `order_with_respect_to`) before class
-/// statements are consumed.
-pub(crate) fn collect_django_meta_flags(body: &[Stmt]) -> DjangoMetaFlags {
-    let mut flags = DjangoMetaFlags::default();
-    for stmt in body {
-        if let Stmt::ClassDef(meta) = stmt
-            && meta.name.as_str() == "Meta"
-        {
-            for meta_stmt in &meta.body {
-                if let Stmt::Assign(assign) = meta_stmt {
-                    for target in &assign.targets {
-                        if let Expr::Name(name) = target {
-                            match (name.id.as_str(), assign.value.as_ref()) {
-                                ("abstract", Expr::BooleanLiteral(value)) => {
-                                    flags.is_abstract = value.value;
-                                }
-                                ("proxy", Expr::BooleanLiteral(value)) => {
-                                    flags.is_proxy = value.value;
-                                }
-                                ("order_with_respect_to", Expr::NoneLiteral(_)) => {
-                                    flags.has_order_with_respect_to = false;
-                                }
-                                ("order_with_respect_to", _) => {
-                                    flags.has_order_with_respect_to = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    flags
+/// Target field specified via `to_field=...` on a `ForeignKey` or `OneToOneField`.
+#[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
+pub(crate) enum DjangoForeignKeyTargetField {
+    Named(Name),
+    Dynamic,
 }
 
 /// Django-specific field information detected during binding phase.
@@ -114,18 +84,14 @@ pub(crate) struct DjangoFieldInfo {
     pub(crate) primary_key_field: Option<Name>,
     /// Names of ForeignKey and OneToOneField fields.
     pub(crate) foreign_key_like_fields: Vec<Name>,
+    /// Explicit non-None `to_field=...` targets on ForeignKey / OneToOneField fields.
+    pub(crate) foreign_key_to_fields: SmallMap<Name, DjangoForeignKeyTargetField>,
     /// Names of fields that may create reverse relationships.
     pub(crate) relation_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
     /// The model's own `Meta` declaration, before Django applies inheritance.
     pub(crate) manager_meta: Option<DjangoManagerMeta>,
-    /// Whether `class Meta` sets `abstract = True`.
-    pub(crate) is_abstract: bool,
-    /// Whether `class Meta` sets `proxy = True`.
-    pub(crate) is_proxy: bool,
-    /// Whether `class Meta` sets a non-None `order_with_respect_to`.
-    pub(crate) has_order_with_respect_to: bool,
 }
 
 impl<'a> BindingsBuilder<'a> {
@@ -133,6 +99,8 @@ impl<'a> BindingsBuilder<'a> {
         let opaque = DjangoManagerMeta {
             default_manager_name: DjangoDefaultManagerName::Unknown,
             is_abstract: None,
+            is_proxy: false,
+            has_order_with_respect_to: false,
         };
         let ClassFieldDefinition::NestedClass { definition } = definition else {
             return match definition {
@@ -185,9 +153,21 @@ impl<'a> BindingsBuilder<'a> {
             None | Some(ClassFieldDefinition::DeclaredByAnnotation { .. }) => Some(false),
             _ => None,
         };
+        let is_proxy = matches!(
+            field(PROXY),
+            Some(ClassFieldDefinition::AssignedInBody { value, .. })
+                if matches!(value.as_ref(), ExprOrBinding::Expr(Expr::BooleanLiteral(lit)) if lit.value)
+        );
+        let has_order_with_respect_to = matches!(
+            field(ORDER_WITH_RESPECT_TO),
+            Some(ClassFieldDefinition::AssignedInBody { value, .. })
+                if !matches!(value.as_ref(), ExprOrBinding::Expr(Expr::NoneLiteral(_)))
+        );
         Some(DjangoManagerMeta {
             default_manager_name,
             is_abstract,
+            is_proxy,
+            has_order_with_respect_to,
         })
     }
 
@@ -197,10 +177,10 @@ impl<'a> BindingsBuilder<'a> {
     pub(crate) fn extract_django_fields_from_class_body(
         &self,
         field_definitions: &SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
-        meta_flags: DjangoMetaFlags,
     ) -> DjangoFieldInfo {
         let mut primary_key_field = None;
         let mut foreign_key_like_fields = Vec::new();
+        let mut foreign_key_to_fields = SmallMap::new();
         let mut relation_fields = Vec::new();
         let mut fields_with_choices = Vec::new();
         for (name, (definition, _range, _initialized)) in field_definitions.iter() {
@@ -237,6 +217,22 @@ impl<'a> BindingsBuilder<'a> {
                         }
                     } else if *arg_name == CHOICES {
                         fields_with_choices.push(name.clone());
+                    } else if *arg_name == TO_FIELD {
+                        match &keyword.value {
+                            Expr::NoneLiteral(_) => {}
+                            Expr::StringLiteral(lit) => {
+                                foreign_key_to_fields.insert(
+                                    name.clone(),
+                                    DjangoForeignKeyTargetField::Named(Name::new(
+                                        lit.value.to_str(),
+                                    )),
+                                );
+                            }
+                            _ => {
+                                foreign_key_to_fields
+                                    .insert(name.clone(), DjangoForeignKeyTargetField::Dynamic);
+                            }
+                        }
                     }
                 }
             }
@@ -244,14 +240,12 @@ impl<'a> BindingsBuilder<'a> {
         DjangoFieldInfo {
             primary_key_field,
             foreign_key_like_fields,
+            foreign_key_to_fields,
             relation_fields,
             fields_with_choices,
             manager_meta: field_definitions
                 .get(&META)
                 .and_then(|(definition, _, _)| self.django_manager_meta(definition)),
-            is_abstract: meta_flags.is_abstract,
-            is_proxy: meta_flags.is_proxy,
-            has_order_with_respect_to: meta_flags.has_order_with_respect_to,
         }
     }
 }
