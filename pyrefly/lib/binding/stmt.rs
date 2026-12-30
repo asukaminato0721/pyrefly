@@ -2598,27 +2598,19 @@ impl<'a> BindingsBuilder<'a> {
                             ),
                         );
                     }
-                    // Narrow the patched targets inside the `with` body unless `as <target>`
+                    // Record patched targets active inside the `with` body unless `as <target>`
                     // rebound the root name itself.
                     for (subject, pre_opt_value) in patch_subjects {
-                        if self
+                        let current_value = self
                             .scopes
-                            .current_flow_value_idx(Hashed::new(subject.name()))
-                            == pre_opt_value
-                            && let Some((pre_idx, narrowed_idx, pre_value)) = self
-                                .apply_unittest_patch_narrow(
-                                    &subject,
-                                    PatchSource::ContextExpr(context_idx),
-                                    item_range,
-                                )
-                        {
+                            .current_flow_value_idx(Hashed::new(subject.name()));
+                        if current_value == pre_opt_value {
                             active_patches.push(ActivePatch {
                                 subject,
-                                context_idx,
-                                pre_idx,
-                                narrowed_idx,
-                                pre_value,
+                                source: PatchSource::ContextExpr(context_idx),
+                                pre_value: current_value,
                                 item_range,
+                                body_range: with_range,
                             });
                         }
                     }
@@ -2628,7 +2620,7 @@ impl<'a> BindingsBuilder<'a> {
                 let managers = context_ranges.len();
                 self.scopes.enter_with(managers, active_patches);
                 self.stmts(x.body, parent);
-                let mut active_patches = self.scopes.exit_with();
+                self.scopes.exit_with();
                 let raises = self.scopes.exit_with_raise_regions(managers);
                 // `is_definitely_unreachable` is set by a definite exit only, not by one taken
                 // under a static test, such as a `sys.version_info` guard, which stays
@@ -2671,10 +2663,6 @@ impl<'a> BindingsBuilder<'a> {
                     }
                 }
                 self.scopes.release(entry);
-                // Context managers exit in reverse order; restore each patched target unless
-                // the `with` body rebound the root name itself.
-                active_patches.reverse();
-                self.restore_unittest_patches(&active_patches, with_range);
             }
             Stmt::Match(x) => {
                 self.stmt_match(x, parent);
@@ -3304,7 +3292,7 @@ impl<'a> BindingsBuilder<'a> {
                         "`break` in a `finally` block will silence exceptions".to_owned(),
                     );
                 }
-                self.add_loop_exitpoint(LoopExit::Break, x.range);
+                self.add_loop_exitpoint(LoopExit::Break);
             }
             Stmt::Continue(x) => {
                 // PEP 765: Disallow continue in finally block if not inside a nested loop
@@ -3318,7 +3306,7 @@ impl<'a> BindingsBuilder<'a> {
                         "`continue` in a `finally` block will silence exceptions".to_owned(),
                     );
                 }
-                self.add_loop_exitpoint(LoopExit::Continue, x.range);
+                self.add_loop_exitpoint(LoopExit::Continue);
             }
             Stmt::IpyEscapeCommand(x) => {
                 if self.module_info.source_type().is_ipynb() {

@@ -93,6 +93,7 @@ use crate::binding::narrow::NarrowingSubject;
 use crate::binding::narrow::PatchSource;
 use crate::binding::pattern::match_case_always_matches;
 use crate::binding::raises::Op;
+use crate::binding::scope::ActivePatch;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::InstanceAttribute;
 use crate::binding::scope::MethodAttribute;
@@ -996,14 +997,19 @@ impl<'a> BindingsBuilder<'a> {
             .def_paths
             .get(func_name.range)
             .expect("a function gets its path before its body is bound");
-        for (subject, dec_idx, dec_range) in decorator_patches {
-            if !self.scopes.current_static_contains(subject.name()) {
-                self.apply_unittest_patch_narrow(
-                    subject,
-                    PatchSource::Decorator(*dec_idx),
-                    *dec_range,
-                );
-            }
+        let patches: Vec<_> = decorator_patches
+            .iter()
+            .filter(|(subject, _, _)| !self.scopes.current_static_contains(subject.name()))
+            .map(|(subject, dec_idx, dec_range)| ActivePatch {
+                subject: subject.clone(),
+                source: PatchSource::Decorator(*dec_idx),
+                pre_value: None,
+                item_range: *dec_range,
+                body_range: range,
+            })
+            .collect();
+        if !patches.is_empty() {
+            self.scopes.set_decorator_patches(patches);
         }
         self.stmts(
             body,

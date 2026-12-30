@@ -463,6 +463,11 @@ impl<'a> BindingsBuilder<'a> {
 
                 // TODO: `global x` reads bypass this (they use Flow, not Anywhere).
 
+                let lookup_result_idx = if !usage.is_static() {
+                    self.apply_active_unittest_patches(name, lookup_result_idx, value_idx)
+                } else {
+                    lookup_result_idx
+                };
                 let promote = self.scopes.in_function_scope()
                     && (is_module_scope || self.scopes.is_defined_at_module_scope(hashed))
                     && !is_constant_name(&name.id)

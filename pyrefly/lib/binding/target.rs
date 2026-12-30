@@ -239,6 +239,19 @@ impl<'a> BindingsBuilder<'a> {
         };
         let augmented = store.is_none();
         let range = target.range();
+        // Writes to or beneath an active `unittest.mock.patch` overlay are still checked
+        // against the mock, but must not write a facet into the scope's flow where it would
+        // outlive the `with` block.
+        let root = match &*target {
+            Expr::Attribute(attr) => store_root(&attr.value),
+            Expr::Subscript(subscript) => store_root(&subscript.value),
+            _ => unreachable!("facet stores have attribute or subscript targets"),
+        }
+        .filter(|identifier| {
+            !self
+                .scopes
+                .has_active_patch_covering(&identifier.id, target)
+        });
         let (receiver, slice, metadata_write, allow_assign_to_final) = match target {
             Expr::Attribute(attr) => {
                 // Only the direct base of a docstring update is exempt from
@@ -257,7 +270,6 @@ impl<'a> BindingsBuilder<'a> {
             ),
             _ => unreachable!("facet stores have attribute or subscript targets"),
         };
-        let root = store_root(receiver);
         let mut user = self.declare_current_idx(match &root {
             Some(identifier) => Key::FacetAssign(ShortIdentifier::new(identifier)),
             None => Key::Anon(range),

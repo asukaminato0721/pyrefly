@@ -109,6 +109,8 @@ use crate::binding::narrow::ExcludedNonePair;
 use crate::binding::narrow::ExcludedNonePairs;
 use crate::binding::narrow::NarrowOps;
 use crate::binding::narrow::NarrowingSubject;
+use crate::binding::narrow::PatchSource;
+use crate::binding::narrow::identifier_and_chain_for_expr;
 use crate::binding::raises::Op;
 use crate::binding::raises::Raise;
 use crate::binding::raises::raise_flags;
@@ -2602,19 +2604,19 @@ fn captured_writes(body: &[Stmt]) -> SmallSet<Name> {
     visitor.0
 }
 
-/// An active `with` body.
-/// A `unittest.mock.patch` / `patch.object` narrow that is active inside a `with` body and must
-/// be restored when leaving the `with` block (normally or via `break`/`continue`).
+/// A lexical `unittest.mock.patch` / `patch.object` overlay active inside a `with` body or
+/// decorated function body. Applied at runtime name reads rather than written into control flow,
+/// so exiting via `break`, `continue`, `finally`, or exceptions cannot leak the patch.
 #[derive(Clone, Debug)]
 pub(crate) struct ActivePatch {
     pub(crate) subject: NarrowingSubject,
-    pub(crate) context_idx: Idx<Key>,
-    pub(crate) pre_idx: Idx<Key>,
-    pub(crate) narrowed_idx: Idx<Key>,
+    pub(crate) source: PatchSource,
     pub(crate) pre_value: Option<FlowIdx>,
     pub(crate) item_range: TextRange,
+    pub(crate) body_range: TextRange,
 }
 
+/// An active `with` body.
 #[derive(Clone, Debug)]
 struct WithBlock {
     /// The number of the scope's `raise_regions` open when the statement's first manager was
@@ -2622,7 +2624,7 @@ struct WithBlock {
     raise_regions_depth: usize,
     /// The number of the statement's managers, each with a region.
     managers: usize,
-    /// Active `unittest.mock.patch` narrows entered by this `with` statement, in entry order.
+    /// Active `unittest.mock.patch` overlays entered by this `with` statement, in entry order.
     active_patches: Vec<ActivePatch>,
 }
 
@@ -2665,6 +2667,8 @@ pub(crate) struct Scope {
     relations_start: TextSize,
     /// Stack of active `with` bodies. Resets in new function scopes.
     with_blocks: Vec<WithBlock>,
+    /// Active `unittest.mock.patch` overlays from decorators on the current function, in outer-to-inner order.
+    decorator_patches: Vec<ActivePatch>,
     /// Stack of active `try` bodies, recording the names bound by each one's `except`
     /// clauses. Resets in a new scope.
     try_fallbacks: Vec<SmallSet<Name>>,
@@ -2756,6 +2760,7 @@ impl Scope {
             finally_depth: 0,
             relations_start: TextSize::new(0),
             with_blocks: Vec::new(),
+            decorator_patches: Vec::new(),
             try_fallbacks: Vec::new(),
             finally_exits: Vec::new(),
             raise_regions: Vec::new(),
@@ -3604,38 +3609,78 @@ impl Scopes {
     /// Exit a with block, whose managers' exits run once its body is done, innermost first. The
     /// managers before one may suppress what its exit raises, so the exits raise in all of the
     /// statement's regions but the last, which is its last manager's.
-    pub(crate) fn exit_with(&mut self) -> Vec<ActivePatch> {
+    pub(crate) fn exit_with(&mut self) {
         let block = self
             .current_mut()
             .with_blocks
             .pop()
             .expect("exit_with must match an active with body");
         self.raise_point_after_jump(Op::WithExit, block.raise_regions_depth + block.managers - 1);
-        block.active_patches
     }
 
-    /// Return the active `unittest.mock.patch` narrows on `with` blocks that a `break` or
-    /// `continue` exits before reaching the next `finally` or the innermost enclosing loop,
-    /// ordered innermost-first (matching `__exit__` order).
-    pub(crate) fn loop_exit_active_patches(&self) -> Vec<ActivePatch> {
+    pub(crate) fn set_decorator_patches(&mut self, patches: Vec<ActivePatch>) {
+        self.current_mut().decorator_patches = patches;
+    }
+
+    /// Return all active lexical `unittest.mock.patch` overlays targeting `name` in the current
+    /// scope, ordered outer-to-inner (function decorators first, then enclosing `with` blocks).
+    pub(crate) fn active_patches_for_name(&self, name: &Name) -> Vec<ActivePatch> {
         let scope = self.current();
-        let Some(innermost) = scope.loops.last() else {
+        if scope.decorator_patches.is_empty()
+            && scope
+                .with_blocks
+                .iter()
+                .all(|block| block.active_patches.is_empty())
+        {
             return Vec::new();
-        };
-        let next_finally = scope
-            .finally_exits
-            .get(innermost.finally_exits_depth..)
-            .and_then(|statements| statements.last())
-            .map(|statement| statement.with_depth);
-        let target_with_depth = next_finally.unwrap_or(innermost.with_depth);
+        }
         scope
-            .with_blocks
-            .get(target_with_depth..)
-            .into_iter()
-            .flatten()
-            .rev()
-            .flat_map(|block| block.active_patches.iter().rev().cloned())
+            .decorator_patches
+            .iter()
+            .chain(
+                scope
+                    .with_blocks
+                    .iter()
+                    .flat_map(|block| block.active_patches.iter()),
+            )
+            .filter(|patch| patch.subject.name() == name)
+            .cloned()
             .collect()
+    }
+
+    /// Whether `target` (a facet store rooted at `root`) assigns to or beneath an active
+    /// `unittest.mock.patch` overlay on `root`.
+    pub(crate) fn has_active_patch_covering(&self, root: &Name, target: &Expr) -> bool {
+        let scope = self.current();
+        if scope.decorator_patches.is_empty()
+            && scope
+                .with_blocks
+                .iter()
+                .all(|block| block.active_patches.is_empty())
+        {
+            return false;
+        }
+        let target_facets = identifier_and_chain_for_expr(target).map(|(_, chain)| chain);
+        scope
+            .decorator_patches
+            .iter()
+            .chain(
+                scope
+                    .with_blocks
+                    .iter()
+                    .flat_map(|block| block.active_patches.iter()),
+            )
+            .any(|patch| match &patch.subject {
+                NarrowingSubject::Name(name) => name == root,
+                NarrowingSubject::Facets(name, patch_facets) if name == root => {
+                    target_facets.as_ref().is_some_and(|chain| {
+                        let prefix = patch_facets.chain.facets().as_slice();
+                        let full = chain.facets().as_slice();
+                        full.len() >= prefix.len() && full[..prefix.len()] == *prefix
+                    })
+                }
+                _ => false,
+            })
     }
 
     /// Enter a finally block (PEP 765).
@@ -10362,11 +10407,7 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    pub(crate) fn add_loop_exitpoint(&mut self, exit: LoopExit, range: TextRange) {
-        let patches = self.scopes.loop_exit_active_patches();
-        if !patches.is_empty() {
-            self.restore_unittest_patches(&patches, range);
-        }
+    pub(crate) fn add_loop_exitpoint(&mut self, exit: LoopExit) {
         self.scopes.add_loop_exit(exit);
     }
 

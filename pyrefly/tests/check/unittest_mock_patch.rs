@@ -688,3 +688,72 @@ with patch.multiple("other.C", method=DEFAULT):
     other.C.nonexistent  # E: Class `C` has no class attribute `nonexistent`
 "#,
 );
+
+testcase!(
+    test_with_patch_does_not_leak_through_finally_or_except_or_unrelated_attr,
+    r#"
+from typing import assert_type
+from unittest.mock import patch
+
+class Q:
+    other: int | None = None
+    def run(self) -> int:
+        return 1
+
+def test_break_through_finally(c: bool) -> None:
+    q = Q()
+    while True:
+        with patch.object(q, "run", new=None):
+            try:
+                if c:
+                    break
+            finally:
+                assert_type(q.run, None)
+    assert_type(q.run(), int)
+
+def test_raise_caught_outside_with() -> None:
+    q = Q()
+    try:
+        with patch.object(q, "run", new=None):
+            assert_type(q.run, None)
+            raise RuntimeError("boom")
+    except RuntimeError:
+        assert_type(q.run(), int)
+
+def test_unrelated_attr_assign_inside_with(val: int) -> None:
+    q = Q()
+    with patch.object(q, "run", new=None):
+        q.other = val
+        assert_type(q.other, int)
+        assert_type(q.run, None)
+    assert_type(q.other, int)
+    assert_type(q.run(), int)
+"#,
+);
+
+testcase!(
+    test_patch_class_with_multiple_definitions_keeps_annotations_valid,
+    TestEnv::one("other", "class Client:\n    pass\nclass C:\n    pass"),
+    r#"
+import sys
+from typing import assert_type
+from unittest.mock import patch
+
+if sys.argv:
+    from other import Client
+else:
+    from other import C as Client
+
+def test_with() -> None:
+    with patch("main.Client"):
+        c: Client = Client()
+        assert_type(c, Client)
+        Client.return_value = c
+
+@patch("main.Client")
+def test_decorator(mock_client) -> None:
+    c: Client = Client()
+    assert_type(c, Client)
+    Client.return_value = c
+"#,
+);

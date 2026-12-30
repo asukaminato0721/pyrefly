@@ -205,6 +205,7 @@ use crate::binding::binding::TypeParameter;
 use crate::binding::binding::UnpackedPosition;
 use crate::binding::binding::WrittenFacetsId;
 use crate::binding::bindings::UnsetNodeId;
+use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::FacetSubject;
 use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::identifier_and_chain_for_expr;
@@ -7891,6 +7892,33 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         res.narrowed
     }
 
+    /// Read `read` without any lexical `unittest.mock.patch` overlay so writing an unrelated
+    /// facet inside a `with patch(...)` block does not bake the temporary patch into flow state.
+    fn get_read_without_patch_overlay(&self, read: ShortIdentifier) -> TypeInfo {
+        let mut target = self.read_entry(read).target;
+        let mut stripped = false;
+        loop {
+            match self.bindings().get(target) {
+                Binding::Forward(next) | Binding::PromoteForward(next) => target = *next,
+                Binding::Narrow(prev, op, _)
+                    if matches!(
+                        op.as_ref(),
+                        NarrowOp::Atomic(_, AtomicNarrowOp::PatchApply(_))
+                    ) =>
+                {
+                    stripped = true;
+                    target = *prev;
+                }
+                _ => break,
+            }
+        }
+        if stripped {
+            self.get_idx(target).clone()
+        } else {
+            self.get_read(read).clone()
+        }
+    }
+
     /// The value of the name that a store to the facet `target`, an attribute or an item, goes
     /// through, once the store has narrowed the facet to `narrowed`, or has forgotten the facet's
     /// narrow if `narrowed` is `None`.
@@ -7901,7 +7929,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // Note that the value we are doing `self.get` on is the same one we did in infer_expr, which is a bit sad.
             // But avoiding the duplicate get/clone would require us to duplicate some of infer_expr here, which might
             // fall out of sync.
-            let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
+            let mut type_info =
+                self.get_read_without_patch_overlay(ShortIdentifier::new(&identifier));
             type_info.update_for_assignment(chain.facets(), narrowed);
             type_info
         } else if let Some((identifier, unresolved_facets)) =
@@ -7918,7 +7947,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     break;
                 }
             }
-            let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
+            let mut type_info =
+                self.get_read_without_patch_overlay(ShortIdentifier::new(&identifier));
             type_info.invalidate_all_indexes_for_assignment(&facets);
             type_info
         } else {

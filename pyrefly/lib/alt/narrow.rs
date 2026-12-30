@@ -2218,8 +2218,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.polars_series_constructor(callee)
                 })
             }
-            AtomicNarrowOp::PatchApply(_) | AtomicNarrowOp::PatchRestore { .. } => {
-                unreachable!("PatchApply and PatchRestore are handled in narrow")
+            AtomicNarrowOp::PatchApply(_) => {
+                unreachable!("PatchApply is handled in narrow")
             }
             AtomicNarrowOp::Eq(v) => {
                 let right = self.expr_infer(v, errors);
@@ -2600,29 +2600,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         narrowed
                     }
                     None => TypeInfo::of_ty(patch_ty),
-                }
-            }
-            NarrowOp::Atomic(subject, AtomicNarrowOp::PatchRestore { patch, pre }) => {
-                if self
-                    .unittest_mock_patch_value_type(PatchSource::ContextExpr(*patch))
-                    .is_none()
-                {
-                    return type_info.clone();
-                }
-                let pre_info = self.get_idx(*pre);
-                match subject {
-                    Some(facet_subject) => {
-                        let Some(resolved_chain) =
-                            self.resolve_facet_chain(facet_subject.chain.clone())
-                        else {
-                            return type_info.clone();
-                        };
-                        let pre_narrow = pre_info.narrowed_type_at_facets(resolved_chain.facets());
-                        let mut restored = type_info.clone();
-                        restored.update_for_assignment(resolved_chain.facets(), pre_narrow);
-                        restored
-                    }
-                    None => pre_info.clone(),
                 }
             }
             NarrowOp::Atomic(None, op) => {

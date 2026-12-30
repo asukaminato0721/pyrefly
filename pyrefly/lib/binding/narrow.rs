@@ -159,12 +159,6 @@ pub(crate) enum AtomicNarrowOp {
     /// Replace a patched target with the replacement value type from a `unittest.mock._patch[T]`.
     /// A no-op if the source expression does not resolve to `unittest.mock._patch`.
     PatchApply(PatchSource),
-    /// Restore a patched target to its pre-`with` binding after exiting a `with` block.
-    /// A no-op if the context manager expression does not resolve to `unittest.mock._patch`.
-    PatchRestore {
-        patch: Idx<Key>,
-        pre: Idx<Key>,
-    },
     /// An operation that might be true or false, but does not narrow the name
     /// currently under consideration (for example, if we are modeling the
     /// narrowing for name `x` from `x is None or y is None`). We need to
@@ -313,9 +307,6 @@ impl DisplayWith<Module> for AtomicNarrowOp {
                 write!(f, "PolarsColumnMutation({kind:?})")
             }
             AtomicNarrowOp::PatchApply(source) => write!(f, "PatchApply({source:?})"),
-            AtomicNarrowOp::PatchRestore { patch, pre } => {
-                write!(f, "PatchRestore({patch:?}, {pre:?})")
-            }
             AtomicNarrowOp::Placeholder => write!(f, "Placeholder"),
             AtomicNarrowOp::ClassCoverageGate(ks) => write!(f, "ClassCoverageGate({ks:?})"),
             AtomicNarrowOp::ClassCoverageGateNeg(ks) => write!(f, "ClassCoverageGateNeg({ks:?})"),
@@ -426,7 +417,7 @@ impl AtomicNarrowOp {
             Self::IsTruthy => Some(subject.to_owned()),
             Self::IsFalsy => Some(format!("not {subject}")),
             Self::PolarsColumnMutation(_) => None,
-            Self::PatchApply(_) | Self::PatchRestore { .. } => None,
+            Self::PatchApply(_) => None,
             Self::TypeGuard(_, arguments) => Some(format!(
                 "TypeGuard{}",
                 snippet(arguments.range()).unwrap_or_default()
@@ -489,7 +480,7 @@ impl AtomicNarrowOp {
             Self::IsTruthy => Self::IsFalsy,
             Self::IsFalsy => Self::IsTruthy,
             Self::PolarsColumnMutation(kind) => Self::PolarsColumnMutation(kind.clone()),
-            Self::PatchApply(_) | Self::PatchRestore { .. } => Self::Placeholder,
+            Self::PatchApply(_) => Self::Placeholder,
             Self::Placeholder => Self::Placeholder,
             // Element projections apply only within the current case.
             Self::MatchSubjectElement(_, _) => Self::Placeholder,
@@ -561,17 +552,6 @@ impl NarrowingSubject {
 }
 
 impl NarrowOp {
-    /// Whether this operation is a `unittest.mock.patch` apply or restore narrow.
-    pub(crate) fn is_patch_op(&self) -> bool {
-        matches!(
-            self,
-            Self::Atomic(
-                _,
-                AtomicNarrowOp::PatchApply(_) | AtomicNarrowOp::PatchRestore { .. }
-            )
-        )
-    }
-
     /// Return a `None` expression if this operation proves the bare name is `None`.
     fn is_none_expr(&self) -> Option<&Expr> {
         match self {
