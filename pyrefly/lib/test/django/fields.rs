@@ -5,8 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use crate::binding::binding::KeyClassSynthesizedFields;
 use crate::django_testcase;
 use crate::test::django::util::django_env;
+use crate::test::util::get_class;
 use crate::testcase;
 
 django_testcase!(
@@ -541,13 +543,24 @@ from django.db import models
 def get_name() -> str:
     return "dynamic"
 
+class Author(models.Model):
+    pass
+
 class Book(models.Model):
     visibility = models.CharField(name="access", max_length=1, choices=[("P", "Public")])
     level = models.CharField(max_length=1, choices=[("H", "High")], name="priority")
+    pos_field = models.CharField("Access", "pos_access", max_length=1, choices=[("P", "Public")])
+    verbose_only = models.CharField("Verbose", max_length=1, choices=[("P", "Public")])
+    pos_empty = models.CharField("Label", "", max_length=1, choices=[("A", "A")])
+    pos_none = models.CharField("Label", None, max_length=1, choices=[("A", "A")])
+    pos_dynamic = models.CharField("Label", get_name(), max_length=1, choices=[("A", "A")])
     empty_name = models.CharField(name="", max_length=1, choices=[("A", "A")])
     none_name = models.CharField(name=None, max_length=1, choices=[("A", "A")])
     no_choices = models.CharField(max_length=1, choices=None)
     dynamic_name = models.CharField(name=get_name(), max_length=1, choices=[("A", "A")])
+    code = models.CharField(name="123", max_length=1, choices=[("A", "A")])
+    owner = models.ForeignKey(Author, models.CASCADE, choices=[(1, "Alice")])
+    reviewer = models.ForeignKey(Author, models.CASCADE, name="editor", choices=[(1, "Bob")])
 
 class SubBook(Book):
     pass
@@ -565,11 +578,25 @@ def f(book: Book, sub: SubBook, custom: CustomDisplayBook) -> None:
     book.get_level_display()  # E: Object of class `Book` has no attribute `get_level_display`
     assert_type(book.get_priority_display(), str)
 
+    book.get_pos_field_display()  # E: Object of class `Book` has no attribute `get_pos_field_display`
+    assert_type(book.get_pos_access_display(), str)
+    assert_type(book.get_verbose_only_display(), str)
+    assert_type(book.get_pos_empty_display(), str)
+    assert_type(book.get_pos_none_display(), str)
+    book.get_pos_dynamic_display()  # E: Object of class `Book` has no attribute `get_pos_dynamic_display`
+
     assert_type(book.get_empty_name_display(), str)
     assert_type(book.get_none_name_display(), str)
 
     book.get_no_choices_display()  # E: Object of class `Book` has no attribute `get_no_choices_display`
     book.get_dynamic_name_display()  # E: Object of class `Book` has no attribute `get_dynamic_name_display`
+
+    book.get_code_display()  # E: Object of class `Book` has no attribute `get_code_display`
+    assert_type(book.get_123_display(), str)
+
+    assert_type(book.get_owner_display(), str)
+    book.get_reviewer_display()  # E: Object of class `Book` has no attribute `get_reviewer_display`
+    assert_type(book.get_editor_display(), str)
 
     sub.get_visibility_display()  # E: Object of class `SubBook` has no attribute `get_visibility_display`
     assert_type(sub.get_access_display(), str)
@@ -578,6 +605,41 @@ def f(book: Book, sub: SubBook, custom: CustomDisplayBook) -> None:
     assert_type(custom.get_access_display(), int)
 "#,
 );
+
+// An attribute whose name is not an identifier is unreachable from Python code, so we
+// inspect the synthesized fields directly to verify invalid `name=` values are dropped.
+#[test]
+fn test_get_foo_display_invalid_identifier_synthesizes_nothing() {
+    let mut env = django_env();
+    env.add(
+        "main",
+        r#"
+from django.db import models
+
+class Book(models.Model):
+    valid = models.CharField(name="access", max_length=1, choices=[("P", "Public")])
+    digits = models.CharField(name="123", max_length=1, choices=[("P", "Public")])
+    dash = models.CharField(name="foo-bar", max_length=1, choices=[("P", "Public")])
+    space = models.CharField(name="foo bar", max_length=1, choices=[("P", "Public")])
+    pos_dot = models.CharField("Label", "bad.name", max_length=1, choices=[("P", "Public")])
+"#,
+    );
+    let (state, handle_for) = env.to_state();
+    let handle = handle_for("main");
+    let reader = state.reader();
+    let book = get_class("Book", &handle, &reader);
+    let solutions = reader.get_solutions(&handle).unwrap();
+    let fields = solutions.get(&KeyClassSynthesizedFields(book.index()));
+    let mut names = fields
+        .fields()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["get_123_display", "get_access_display", "id", "pk"]
+    );
+}
 
 django_testcase!(
     test_charfield_choices_inline_tuple,

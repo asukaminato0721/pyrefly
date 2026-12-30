@@ -759,8 +759,9 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) custom_primary_key_field: Option<Name>,
     /// Names of ForeignKey and OneToOneField fields.
     pub(crate) foreign_key_like_fields: Vec<Name>,
-    /// Django field names (from `name=` when set, otherwise the attribute name)
-    /// for fields with `choices=...`, used to synthesize `get_<name>_display()`.
+    /// Valid Django field names (from `name=` or positional `name` when set, otherwise
+    /// the attribute name) for fields with `choices=...`, used to synthesize
+    /// `get_<name>_display()`.
     pub(crate) fields_with_choices: Vec<Name>,
     /// The model's own `Meta` declaration, before Django applies inheritance.
     pub(crate) manager_meta: Option<DjangoManagerMeta>,
