@@ -3208,9 +3208,10 @@ pub(crate) enum Binding {
     /// end of a long chain recurses through at most one stretch of narrows and merges at a time
     /// (see `MAX_FLOW_NARROW_DEPTH`).
     FlowCheckpoint(Box<FlowCheckpoint>),
-    /// A definition boundary for a capture pattern. It forwards type information during solving,
-    /// but origin and definition lookups must not follow it through to the matched subject.
-    PatternCapture(Idx<Key>),
+    /// A definition boundary for a capture pattern. It forwards type information during solving
+    /// (checking against any existing annotation for the captured variable), but origin and
+    /// definition lookups must not follow it through to the matched subject.
+    PatternCapture(Option<Idx<KeyAnnotation>>, Idx<Key>, TextRange),
     /// Like Forward, but widens implicit literals.
     PromoteForward(Idx<Key>),
     /// A forward reference produced during first-use resolution of a partial type.
@@ -3265,8 +3266,9 @@ pub(crate) enum Binding {
     /// An entry in a MatchMapping. The Key looks up the value being matched, the Expr is the key we're extracting.
     PatternMatchMapping(Box<Expr>, Idx<Key>),
     /// The `**rest` capture of a MatchMapping, a new `dict` of the entries that the pattern does
-    /// not extract. The Key looks up the value being matched.
-    PatternMatchMappingRest(Idx<Key>),
+    /// not extract. The Key looks up the value being matched, and the optional annotation is
+    /// checked if the target variable already has a declared type.
+    PatternMatchMappingRest(Option<Idx<KeyAnnotation>>, Idx<Key>, TextRange),
     /// An entry in a MatchClass. The Key looks up the value being matched, the Expr is the class name.
     /// Positional patterns index into __match_args__, and keyword patterns match an attribute name.
     PatternMatchClassPositional(Box<(Box<Expr>, usize, Idx<Key>, TextRange)>),
@@ -3494,7 +3496,9 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 write!(f, ")")
             }
-            Self::PatternCapture(k) => write!(f, "PatternCapture({})", ctx.display(*k)),
+            Self::PatternCapture(a, k, _) => {
+                write!(f, "PatternCapture({}, {})", ann(a), ctx.display(*k))
+            }
             Self::PromoteForward(k) => write!(f, "PromoteForward({})", ctx.display(*k)),
             Self::ForwardToFirstUse(k) => {
                 write!(f, "ForwardToFirstUse({})", ctx.display(*k))
@@ -3574,8 +3578,13 @@ impl DisplayWith<Bindings> for Binding {
                     ctx.display(*binding_key),
                 )
             }
-            Self::PatternMatchMappingRest(k) => {
-                write!(f, "PatternMatchMappingRest({})", ctx.display(*k))
+            Self::PatternMatchMappingRest(a, k, _) => {
+                write!(
+                    f,
+                    "PatternMatchMappingRest({}, {})",
+                    ann(a),
+                    ctx.display(*k)
+                )
             }
             Self::PatternMatchClassPositional(pattern) => {
                 let (class, idx, key, range) = pattern.as_ref();
@@ -3870,7 +3879,7 @@ impl Binding {
             | Binding::StaticLambdaParameter(_)
             | Binding::TypeLevelLambdaParameter(_)
             | Binding::FunctionParameter(_) => Some(SymbolKind::Parameter),
-            Binding::PatternCapture(_) | Binding::PatternMatchMappingRest(_) => {
+            Binding::PatternCapture(..) | Binding::PatternMatchMappingRest(..) => {
                 Some(SymbolKind::Variable)
             }
             Binding::IterableValueLoop(..) => Some(SymbolKind::Variable),

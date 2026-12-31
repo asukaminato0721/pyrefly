@@ -280,9 +280,10 @@ impl<'a> Transaction<'a> {
                     // transparent here when examining how its type was produced.
                     let mut insertable = true;
                     let binding = bindings.get(idx);
-                    let is_pattern_capture = matches!(binding, Binding::PatternCapture(_));
+                    let is_pattern_capture = matches!(binding, Binding::PatternCapture(..));
                     let source = match binding {
-                        Binding::PatternCapture(source_idx) => bindings.get(*source_idx),
+                        Binding::PatternCapture(None, source_idx, _) => bindings.get(*source_idx),
+                        Binding::PatternCapture(Some(_), _, _) => continue,
                         _ => binding,
                     };
                     let (e, is_unpacked) = match source {

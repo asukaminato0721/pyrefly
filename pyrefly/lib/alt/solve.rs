@@ -3397,7 +3397,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Binding::FieldRead { source: fwd, .. }
             | Binding::Forward(fwd)
-            | Binding::PatternCapture(fwd)
+            | Binding::PatternCapture(None, fwd, _)
             | Binding::ForwardToFirstUse(fwd) => Some(fwd),
             _ => None,
         };
@@ -5474,6 +5474,32 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ops.iter().find_map(Self::extract_facet_from_op)
             }
             NarrowOp::JoinBranch(narrow) => Self::extract_facet_from_op(&narrow.op),
+        }
+    }
+
+    /// Handle `Binding::PatternMatchMappingRest` - extract remaining mapping entries.
+    /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
+    #[inline(never)]
+    fn binding_to_type_pattern_match_mapping_rest(
+        &self,
+        ann: Option<Idx<KeyAnnotation>>,
+        subject: Idx<Key>,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Type {
+        // A member of the subject that is not a mapping does not match the pattern.
+        let subject = self.get_idx(subject);
+        let ty = self.distribute_over_union(subject.ty(), |mapping| {
+            self.unwrap_mapping(mapping).map_or_else(
+                || self.heap.mk_never(),
+                |(key, value)| self.heap.mk_class_type(self.stdlib.dict(key, value)),
+            )
+        });
+        match ann {
+            Some(ann_idx) => self
+                .check_pattern_capture_annotation(ann_idx, TypeInfo::of_ty(ty), range, errors)
+                .into_ty(),
+            None => ty,
         }
     }
 
@@ -8120,6 +8146,32 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .map_ty(|ty| ty.promote_captured_read(self.stdlib))
     }
 
+    /// Check a match pattern capture's value against an already-declared annotation for the target
+    /// variable, falling back to the declared type on mismatch.
+    /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
+    #[inline(never)]
+    fn check_pattern_capture_annotation(
+        &self,
+        ann_idx: Idx<KeyAnnotation>,
+        got: TypeInfo,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> TypeInfo {
+        let annot = self.get_idx(ann_idx);
+        self.check_final_reassignment(annot, range, errors);
+        if let Some(want) = annot.ty(self.heap, self.stdlib) {
+            let name = Name::new(self.module().code_at(range));
+            let tcc: &dyn Fn() -> TypeCheckContext = &|| {
+                TypeCheckContext::of_kind(TypeCheckKind::AnnotatedName(name.clone()))
+                    .with_annotation(self.annotation_range(ann_idx), "declared type".to_owned())
+            };
+            if !self.check_type(got.ty(), &want, range, errors, tcc) {
+                return TypeInfo::of_ty(want);
+            }
+        }
+        got
+    }
+
     pub(crate) fn binding_to_type_info(
         &self,
         binding: &Binding,
@@ -8128,7 +8180,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match binding {
             Binding::FieldRead { source: k, .. }
             | Binding::Forward(k)
-            | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            | Binding::PatternCapture(None, k, _) => self.get_idx(*k).clone(),
+            Binding::PatternCapture(Some(ann_idx), k, range) => self
+                .check_pattern_capture_annotation(
+                    *ann_idx,
+                    self.get_idx(*k).clone(),
+                    *range,
+                    errors,
+                ),
             Binding::FlowCheckpoint(checkpoint) => {
                 self.solve_checkpoints_first(&checkpoint.previous);
                 self.get_idx(checkpoint.target).clone()
@@ -8829,15 +8888,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     None,
                 )
             }
-            Binding::PatternMatchMappingRest(subject) => {
-                // A member of the subject that is not a mapping does not match the pattern.
-                let subject = self.get_idx(*subject);
-                self.distribute_over_union(subject.ty(), |mapping| {
-                    self.unwrap_mapping(mapping).map_or_else(
-                        || self.heap.mk_never(),
-                        |(key, value)| self.heap.mk_class_type(self.stdlib.dict(key, value)),
-                    )
-                })
+            Binding::PatternMatchMappingRest(ann, subject, range) => {
+                self.binding_to_type_pattern_match_mapping_rest(*ann, *subject, *range, errors)
             }
             Binding::PatternMatchClassPositional(pattern) => self
                 .binding_to_type_pattern_match_class_positional(

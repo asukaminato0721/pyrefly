@@ -18,6 +18,7 @@ use ruff_python_ast::CmpOp;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprNumberLiteral;
 use ruff_python_ast::ExprStringLiteral;
+use ruff_python_ast::Identifier;
 use ruff_python_ast::Int;
 use ruff_python_ast::MappingPatternItem;
 use ruff_python_ast::MatchCase;
@@ -36,6 +37,7 @@ use crate::binding::binding::BindingExpect;
 use crate::binding::binding::ExhaustiveBinding;
 use crate::binding::binding::ExhaustivenessKind;
 use crate::binding::binding::Key;
+use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::MatchCaseNegations;
 use crate::binding::binding::NarrowUseLocation;
@@ -43,6 +45,7 @@ use crate::binding::binding::SizeExpectation;
 use crate::binding::binding::UnpackedPosition;
 use crate::binding::binding::UnpackedValue;
 use crate::binding::bindings::BindingsBuilder;
+use crate::binding::bindings::CurrentIdx;
 use crate::binding::expr::Usage;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::FacetOrigin;
@@ -180,11 +183,6 @@ struct PatternNarrowOps {
     /// Instead, we use the `ClassCoverageGate` mechanism to consider all sub-patterns of a class
     /// together when determining exhaustiveness.
     body_only: NarrowOps,
-    /// The narrows of a capture into the subject's name where the pattern does not narrow that
-    /// name (see `bind_pattern`): the capture binds what its sub-pattern matched, so the
-    /// sub-pattern's narrows hold for it in the case body, but they say nothing about the subject,
-    /// so they are not in its negation.
-    capture: NarrowOps,
 }
 
 impl PatternNarrowOps {
@@ -197,7 +195,6 @@ impl PatternNarrowOps {
             scope,
             subject: None,
             body_only: NarrowOps::new(),
-            capture: NarrowOps::new(),
         }
     }
 
@@ -216,14 +213,12 @@ impl PatternNarrowOps {
     fn and_all(&mut self, other: Self) {
         self.scope.and_all(other.scope);
         self.body_only.and_all(other.body_only);
-        self.capture.and_all(other.capture);
         self.and_subject(other.subject);
     }
 
     fn or_all(&mut self, other: Self) {
         self.scope.or_all(other.scope);
         self.body_only.or_all(other.body_only);
-        self.capture.or_all(other.capture);
         self.subject = match (self.subject.take(), other.subject) {
             (Some((op, range)), Some((other_op, other_range))) => {
                 // Cover both operands so the merged range is independent of subpattern order.
@@ -240,14 +235,28 @@ impl PatternNarrowOps {
                 .subject
                 .as_ref()
                 .map(|(op, range)| (op.negate(), *range)),
-            // Body-only and capture narrows are intentionally dropped from the negation.
+            // Body-only narrows are intentionally dropped from the negation.
             body_only: NarrowOps::new(),
-            capture: NarrowOps::new(),
         }
     }
 }
 
 impl<'a> BindingsBuilder<'a> {
+    /// Declare and bind a pattern capture variable in the current flow, returning its
+    /// `CurrentIdx` and any existing annotation for the variable.
+    fn bind_capture_name(&mut self, name: &Identifier) -> (CurrentIdx, Option<Idx<KeyAnnotation>>) {
+        self.scopes.register_variable(name);
+        let was_uninitialized = matches!(
+            self.scopes.current_flow_style(&name.id),
+            Some(FlowStyle::Uninitialized)
+        );
+        let user = self.declare_current_idx(Key::Definition(ShortIdentifier::new(name)));
+        let ann = self.bind_current(&name.id, &user, FlowStyle::Other);
+        if was_uninitialized && let Some(ann_idx) = ann {
+            self.insert_subsequently_initialized(ann_idx);
+        }
+        (user, ann)
+    }
     /// Project the narrowed tuple before pattern captures can rebind its original names.
     fn narrow_tuple_match_subject(
         &mut self,
@@ -380,7 +389,6 @@ impl<'a> BindingsBuilder<'a> {
             }
             narrow_ops.body_only.and_all(sub_ops.scope);
             narrow_ops.body_only.and_all(sub_ops.body_only);
-            narrow_ops.capture.and_all(sub_ops.capture);
         } else {
             narrow_ops.and_all(sub_ops);
         }
@@ -429,31 +437,34 @@ impl<'a> BindingsBuilder<'a> {
                 let captures_unnarrowed_name =
                     alias_name.is_some() && subject_name.unnarrowed == alias_name.as_ref();
                 let mut subject = match_subject;
-                if let Some(name) = &p.name
-                    && !Ast::is_synthesized_empty_identifier(name)
-                {
-                    self.bind_definition(
-                        name,
-                        Binding::PatternCapture(subject_idx),
-                        FlowStyle::Other,
-                    );
-                    let alias_subject = NarrowingSubject::Name(name.id.clone());
-                    if let MatchSubject::Tuple { alias, .. } = &mut subject {
-                        *alias = Some(alias_subject);
-                    } else {
-                        subject = MatchSubject::Single(alias_subject);
-                    }
-                };
+                let capture = p
+                    .name
+                    .as_ref()
+                    .filter(|name| !Ast::is_synthesized_empty_identifier(name))
+                    .map(|name| {
+                        let (user, ann) = self.bind_capture_name(name);
+                        let alias_subject = NarrowingSubject::Name(name.id.clone());
+                        if let MatchSubject::Tuple { alias, .. } = &mut subject {
+                            *alias = Some(alias_subject);
+                        } else {
+                            subject = MatchSubject::Single(alias_subject);
+                        }
+                        (user, ann, name.range)
+                    });
                 if let Some(pattern) = p.pattern {
                     // An alias holds the whole subject, so the subject's narrows hold for it.
                     let subject_name = CaseSubjectName {
                         unnarrowed: subject_name
                             .unnarrowed
                             .filter(|name| alias_name.as_ref() != Some(*name)),
-                        ..subject_name
+                        start: match &alias_name {
+                            Some(name) => Some((name, FlowIdx::Key(subject_idx))),
+                            None => subject_name.start,
+                        },
                     };
                     let mut narrow_ops =
                         self.bind_pattern(subject, *pattern, subject_idx, subject_name);
+                    let mut capture_source_idx = subject_idx;
                     if let Some(alias_name) = &alias_name {
                         let alias_subject = NarrowingSubject::Name(alias_name.clone());
                         if matches!(original_subject, MatchSubject::Tuple { .. })
@@ -461,16 +472,21 @@ impl<'a> BindingsBuilder<'a> {
                         {
                             narrow_ops.scope.and_for_subject(&alias_subject, op, range);
                         }
-                        // The alias's own narrows. A capture into the subject's name where the
-                        // pattern does not narrow that name keeps them for itself.
-                        let own_ops =
-                            [&mut narrow_ops.scope, &mut narrow_ops.body_only].map(|ops| {
-                                if captures_unnarrowed_name {
-                                    ops.0.shift_remove(alias_name)
-                                } else {
-                                    ops.0.get(alias_name).cloned()
-                                }
-                            });
+                        // When `original_subject` is the alias's own name (not a facet of it and
+                        // not unnarrowed), `narrow_ops.scope[alias_name]` is also the subject's
+                        // narrow and must stay in `narrow_ops.scope` for reachability and negation.
+                        let alias_is_subject_name = !captures_unnarrowed_name
+                            && matches!(
+                                original_subject.as_single(),
+                                Some(NarrowingSubject::Name(name)) if name == alias_name
+                            );
+                        let own_scope_op = if alias_is_subject_name {
+                            narrow_ops.scope.0.get(alias_name).cloned()
+                        } else {
+                            narrow_ops.scope.0.shift_remove(alias_name)
+                        };
+                        let own_body_op = narrow_ops.body_only.0.shift_remove(alias_name);
+                        let own_ops = [own_scope_op, own_body_op];
                         for (ops, own_op) in [&mut narrow_ops.scope, &mut narrow_ops.body_only]
                             .into_iter()
                             .zip(own_ops.clone())
@@ -521,16 +537,44 @@ impl<'a> BindingsBuilder<'a> {
                         {
                             narrow_ops.and_subject(Some((alias_op, range)));
                         }
-                        if captures_unnarrowed_name {
-                            for (op, range) in own_ops.into_iter().flatten() {
-                                narrow_ops
-                                    .capture
-                                    .and_for_subject(&alias_subject, op, range);
+                        // Apply the sub-pattern's narrows directly to the capture's source so that
+                        // annotation checking validates the matched type (e.g. `str` in
+                        // `case str() as name:`), and a failed check falls back to the declared
+                        // type without a later narrow collapsing it to `Never`.
+                        let capture_op = match own_ops {
+                            [Some((op1, r1)), Some((op2, r2))] => {
+                                Some((NarrowOp::And(vec![op1, op2]), r1.cover(r2)))
                             }
+                            [Some(op), None] | [None, Some(op)] => Some(op),
+                            [None, None] => None,
+                        };
+                        if let Some((op, range)) = capture_op
+                            && let Some((_, _, name_range)) = &capture
+                        {
+                            capture_source_idx = self.insert_binding(
+                                Key::PatternNarrow(*name_range),
+                                Binding::Narrow(
+                                    subject_idx,
+                                    Box::new(op),
+                                    NarrowUseLocation::Span(range),
+                                ),
+                            );
                         }
+                    }
+                    if let Some((user, ann, name_range)) = capture {
+                        self.insert_binding_current(
+                            user,
+                            Binding::PatternCapture(ann, capture_source_idx, name_range),
+                        );
                     }
                     narrow_ops
                 } else {
+                    if let Some((user, ann, name_range)) = capture {
+                        self.insert_binding_current(
+                            user,
+                            Binding::PatternCapture(ann, subject_idx, name_range),
+                        );
+                    }
                     PatternNarrowOps::new()
                 }
             }
@@ -664,21 +708,21 @@ impl<'a> BindingsBuilder<'a> {
                                 && !Ast::is_synthesized_empty_identifier(name)
                             {
                                 let position = UnpackedPosition::Slice(i, num_patterns - i - 1);
+                                let (user, ann) = self.bind_capture_name(name);
                                 // Bind the star capture directly to its `UnpackedValue`. Unlike the
                                 // `Forward`-based captures, `UnpackedValue` is its own definition, so
                                 // `follow_to_partial_type` does not collapse a use past it and
                                 // go-to-def resolves to the capture without a `PatternCapture` wrapper.
-                                self.bind_definition(
-                                    name,
+                                self.insert_binding_current(
+                                    user,
                                     Binding::UnpackedValue(Box::new(UnpackedValue {
-                                        annotation: None,
+                                        annotation: ann,
                                         source: subject_idx,
                                         range: p.range,
                                         position,
                                         receiver: None,
                                         in_class_body,
                                     })),
-                                    FlowStyle::Other,
                                 );
                             }
                             seen_star = true;
@@ -858,10 +902,10 @@ impl<'a> BindingsBuilder<'a> {
                 if let Some(rest) = rest
                     && !Ast::is_synthesized_empty_identifier(&rest)
                 {
-                    self.bind_definition(
-                        &rest,
-                        Binding::PatternMatchMappingRest(subject_idx),
-                        FlowStyle::Other,
+                    let (user, ann) = self.bind_capture_name(&rest);
+                    self.insert_binding_current(
+                        user,
+                        Binding::PatternMatchMappingRest(ann, subject_idx, rest.range),
                     );
                 }
                 narrow_ops
@@ -1098,10 +1142,10 @@ impl<'a> BindingsBuilder<'a> {
                 if let Some(name) = &p.name
                     && !Ast::is_synthesized_empty_identifier(name)
                 {
-                    self.bind_definition(
-                        name,
-                        Binding::PatternCapture(subject_idx),
-                        FlowStyle::Other,
+                    let (user, ann) = self.bind_capture_name(name);
+                    self.insert_binding_current(
+                        user,
+                        Binding::PatternCapture(ann, subject_idx, name.range),
                     );
                 }
                 PatternNarrowOps::new()
@@ -1110,9 +1154,8 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Bind the narrows of a pattern that matched, except those of `unnarrowed` (see
-    /// `bind_pattern`) other than a capture's into it. Body-only and capture narrows (e.g.
-    /// sub-pattern facet narrows) apply positively to the case body but are excluded from the
-    /// negation the next case takes.
+    /// `bind_pattern`). Body-only narrows (e.g. sub-pattern facet narrows) apply positively to
+    /// the case body but are excluded from the negation the next case takes.
     fn bind_matched_narrows(
         &mut self,
         narrow_ops: &PatternNarrowOps,
@@ -1129,7 +1172,6 @@ impl<'a> BindingsBuilder<'a> {
                 }
             }
         }
-        self.bind_narrow_ops(&narrow_ops.capture, NarrowUseLocation::Span(range));
     }
 
     pub(crate) fn stmt_match(&mut self, mut x: StmtMatch, parent: &NestingContext) {
