@@ -3529,10 +3529,10 @@ match x:
         assert_type(y, int)
         assert_type(c, dict[str, int])
 
-y: dict[str, object] = {}
-match y:
+z: dict[str, object] = {}
+match z:
     case { "a": int() }:
-        assert_type(y["a"], int)
+        assert_type(z["a"], int)
 "#,
 );
 

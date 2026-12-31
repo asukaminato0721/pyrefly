@@ -603,7 +603,8 @@ def direct(items: dict[int, A | B], key: int) -> int:
         case A(): return 1
         case B(): return 2
 
-def shadow(items: dict[str, A | B], key: str) -> int:
+def shadow(d: dict[str, A | B], key: str) -> int:
+    items = d
     match items[key]:
         case A() as items: return 1
         case B(): return 2
@@ -3086,7 +3087,8 @@ def rebound_subject_name_after(foo: int | str) -> None:
 class Foo:
     a: int
 
-def capture_rebinds_subject_name(x: Foo | str) -> None:
+def capture_rebinds_subject_name(arg: Foo | str) -> None:
+    x = arg
     match x:
         case Foo(a=x) if x > 0:
             assert_type(x, int)
@@ -3172,14 +3174,16 @@ def or_pattern_without_rebinding(x: int) -> None:
         case 1 | 2:
             assert_type(x, Literal[1, 2])
 
-def alias_of_whole_subject(x: Foo | Bar) -> None:
+def alias_of_whole_subject(arg: Foo | Bar) -> None:
+    x = arg
     match x:
         case Foo(a=x) if x > 0:
             pass
         case Bar() as x:
             assert_type(x, Bar)
 
-def capture_of_whole_subject(x: Foo | Bar) -> None:
+def capture_of_whole_subject(arg: Foo | Bar) -> None:
+    x = arg
     match x:
         case Foo(a=x) if x > 0:
             pass
@@ -3204,27 +3208,32 @@ class Pair:
     left: Box | int
     right: list[int | str]
 
-def keyword(x: Box | int) -> None:
+def keyword(arg: Box | int) -> None:
+    x = arg
     match x:
         case Box(value=str() as x):
             assert_type(x, str)
 
-def positional(x: Box | int) -> None:
+def positional(arg: Box | int) -> None:
+    x = arg
     match x:
         case Box(str() as x):
             assert_type(x, str)
 
-def in_sequence(x: Pair | int) -> None:
+def in_sequence(arg: Pair | int) -> None:
+    x = arg
     match x:
         case Pair(_, [_, str() as x]):
             assert_type(x, str)
 
-def in_mapping(x: dict[str, int | str] | int) -> None:
+def in_mapping(arg: dict[str, int | str] | int) -> None:
+    x = arg
     match x:
         case {"k": str() as x}:
             assert_type(x, str)
 
-def then_guard(x: Box | int) -> None:
+def then_guard(arg: Box | int) -> None:
+    x = arg
     match x:
         case Box(value=str() as x) if x:
             assert_type(x, str)
@@ -3295,20 +3304,23 @@ class Bar:
     __match_args__ = ("a",)
     a: int | str
 
-def fall_through(x: Foo | str) -> None:
+def fall_through(arg: Foo | str) -> None:
+    x = arg
     match x:
         case Foo(int(x)):
             assert_type(x, int)
             return
     assert_type(x, str)
 
-def or_pattern(x: Foo | Bar | str) -> None:
+def or_pattern(arg: Foo | Bar | str) -> None:
+    x = arg
     match x:
         case Foo(int(x)) | Bar(int(x)):
             return
     assert_type(x, Bar | str)
 
-def guard_fails(x: Foo | str, flag: bool) -> None:
+def guard_fails(arg: Foo | str, flag: bool) -> None:
+    x = arg
     match x:
         case Foo(int(x)) if flag:
             return
@@ -3320,21 +3332,24 @@ def fall_through_other_name(y: Foo | str) -> None:
             return
     assert_type(y, str)
 
-def keyword(x: Foo | str) -> None:
+def keyword(arg: Foo | str) -> None:
+    x = arg
     match x:
         case Foo(a=int() as x):
             assert_type(x, int)
             return
     assert_type(x, str)
 
-def later_case(x: Foo | str) -> None:
+def later_case(arg: Foo | str) -> None:
+    x = arg
     match x:
         case Foo(int(x)):
             pass
         case _:
             assert_type(x, str)
 
-def exhaustive(x: Foo | str) -> int:
+def exhaustive(arg: Foo | str) -> int:
+    x = arg
     match x:
         case Foo(int(x)):
             return x
@@ -3408,7 +3423,8 @@ def path_past_statement_sees_walrus() -> None:
             pass
     assert_type(x, Literal[11])
 
-def guard_after_capture(x: int | list[str], flag: bool) -> None:
+def guard_after_capture(arg: int | list[str], flag: bool) -> None:
+    x = arg
     match x:
         case [x] if flag:
             pass
@@ -3459,5 +3475,192 @@ def failed_class_pattern(flag: bool) -> int:  # E: missing an explicit `return`
             return 0
         case int():
             return 1
+"#,
+);
+
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/6141.
+testcase!(
+    test_match_capture_checked_against_declared_type,
+    r#"
+from typing import Any, Final, assert_type
+
+def issue_6141(row: list[str], obj: object, config: dict[str, object]) -> None:
+    first: int = 0
+    match row:
+        case [first, *_]:  # E: `str` is not assignable to variable `first` with type `int`
+            assert_type(first, int)
+    assert_type(first, int)
+
+    name: int = 0
+    match obj:
+        case str() as name:  # E: `str` is not assignable to variable `name` with type `int`
+            assert_type(name, int)
+    assert_type(name, int)
+
+    tail: list[int] = []
+    match row:
+        case [_, *tail]:  # E: `list[str]` is not assignable to `list[int]`
+            assert_type(tail, list[int])
+    assert_type(tail, list[int])
+
+    extra: list[int] = []
+    match config:
+        case {"id": 1, **extra}:  # E: `dict[str, object]` is not assignable to variable `extra` with type `list[int]`
+            assert_type(extra, list[int])
+    assert_type(extra, list[int])
+
+def compatible_captures(
+    row: list[int],
+    obj: object,
+    config: dict[str, int],
+    mixed: list[int] | dict[str, int],
+    any_val: Any,
+) -> None:
+    first: int = 0
+    match row:
+        case [first, *_]:
+            assert_type(first, int)
+
+    name: int | str = 0
+    match obj:
+        case str() as name:
+            assert_type(name, str)
+
+    tail: list[int] = []
+    match row:
+        case [_, *tail]:
+            assert_type(tail, list[int])
+
+    extra: dict[str, int] = {}
+    match config:
+        case {"id": 1, **extra}:
+            assert_type(extra, dict[str, int])
+
+    seq: list[int] = []
+    match mixed:
+        case [_, _] as seq:
+            assert_type(seq, list[int])
+
+    d: dict[str, int] = {}
+    match mixed:
+        case {"a": _} as d:
+            assert_type(d, dict[str, int])
+
+    x: int = 0
+    match any_val:
+        case [x, *_]:
+            pass
+
+def as_pattern_variants(obj: object, a: int | str, b: int | str) -> None:
+    x: int = 0
+    match obj:
+        case 1 as x:
+            pass
+        case "a" as x:  # E: `Literal['a']` is not assignable to variable `x` with type `int`
+            assert_type(x, int)
+        case None as x:  # E: `None` is not assignable to variable `x` with type `int`
+            assert_type(x, int)
+        case (int() | str()) as x:  # E: `int | str` is not assignable to variable `x` with type `int`
+            assert_type(x, int)
+        case (int() as x) | (str() as x):  # E: `str` is not assignable to variable `x` with type `int`
+            assert_type(x, int)
+
+    s: str = ""
+    match obj:
+        case (str() as x) as s:  # E: `str` is not assignable to variable `x` with type `int`
+            assert_type(x, int)
+            assert_type(s, str)
+
+    pair: tuple[int, str] = (0, "")
+    bad_pair: tuple[str, int] = ("", 0)
+    match a, b:
+        case (int(), str()) as pair:
+            assert_type(pair, tuple[int, str])
+    match a, b:
+        case (int(), str()) as bad_pair:  # E: `tuple[int, str]` is not assignable to variable `bad_pair` with type `tuple[str, int]`
+            assert_type(bad_pair, tuple[str, int])
+
+class Box:
+    __match_args__ = ("val",)
+    val: int | str
+
+class TagA:
+    x: int
+
+class TagB:
+    pass
+
+def class_and_mapping_captures(obj: object, box: Box, mapping: dict[str, str]) -> None:
+    b: Box = Box()
+    match obj:
+        case Box(val=int()) as b:
+            assert_type(b, Box)
+            assert_type(b.val, int)
+
+    not_box: int = 0
+    match obj:
+        case Box(val=int()) as not_box:  # E: `Box` is not assignable to variable `not_box` with type `int`
+            assert_type(not_box, int)
+
+    n: int = 0
+    match obj:
+        case str(n):  # E: `str` is not assignable to variable `n` with type `int`
+            assert_type(n, int)
+    match box:
+        case Box(n):  # E: `int | str` is not assignable to variable `n` with type `int`
+            assert_type(n, int)
+    match box:
+        case Box(val=n):  # E: `int | str` is not assignable to variable `n` with type `int`
+            assert_type(n, int)
+    match mapping:
+        case {"k": n}:  # E: `str` is not assignable to variable `n` with type `int`
+            assert_type(n, int)
+
+def partial_class_alias_mismatch_preserves_coverage(tagged: TagA | TagB) -> int:  # E: missing an explicit `return`
+    # An incompatible alias on a partial class pattern must not break coverage checking.
+    alias: int = 0
+    match tagged:
+        case TagA(x=1) as alias:  # E: `TagA` is not assignable to variable `alias` with type `int`
+            return 1
+        case TagB():
+            return 2
+
+def parameter_uninitialized_guard_final(
+    param: int,
+    row: list[str],
+    ints: list[int],
+    union_val: int | str,
+) -> None:
+    match row:
+        case [param, *_]:  # E: `str` is not assignable to variable `param` with type `int`
+            assert_type(param, int)
+
+    uninit: int
+    match row:
+        case [uninit, *_]:  # E: `str` is not assignable to variable `uninit` with type `int`
+            assert_type(uninit, int)
+
+    # Capture binds before the guard executes, so the guard does not prevent an invalid capture.
+    guarded: int = 0
+    match union_val:
+        case guarded if isinstance(guarded, int):  # E: `int | str` is not assignable to variable `guarded` with type `int`
+            pass
+
+    const_val: Final[int] = 0
+    match ints:
+        case [const_val, *_]:  # E: Cannot assign to variable `const_val` because it is marked final
+            pass
+
+    init_later: Final[int]
+    match ints:
+        case [init_later, *_]:
+            assert_type(init_later, int)
+
+    # Unreachable captures narrow to `Never`, which should not produce a spurious bad-assignment.
+    only_int: int = 1
+    target: list[int] = []
+    match only_int:
+        case str() as target:  # E: Case pattern can never match
+            pass
 "#,
 );
