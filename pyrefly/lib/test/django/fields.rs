@@ -274,6 +274,129 @@ assert_type(Doc.objects.aggregate(latest=models.Max("optional_pdf"))["latest"], 
 );
 
 django_testcase!(
+    bug = "Field defaults overwrite type arguments inferred by the constructor",
+    test_field_constructor_solved_type_arguments,
+    r#"
+from collections.abc import Sequence
+from typing import Any, TypeVar, assert_type
+from django.db import models
+
+Value = TypeVar("Value", default=str)
+
+class ConvertedField(models.Field[Value, Value]):
+    def __init__(self, convert: type[Value]) -> None:
+        super().__init__()
+
+# The ArrayField overload in django-stubs 6.1.3+ infers its own arguments
+# from its base field, rather than taking them directly as parameters.
+Set = TypeVar("Set", contravariant=True, default=Sequence[Any])
+Get = TypeVar("Get", covariant=True, default=list[Any])
+ElemSet = TypeVar("ElemSet")
+ElemGet = TypeVar("ElemGet")
+
+class ArrayField(models.Field[Set, Get]):
+    def __init__(self: "ArrayField[Sequence[ElemSet], list[ElemGet]]", base_field: models.Field[ElemSet, ElemGet]) -> None:
+        ...
+
+class Record(models.Model):
+    amount = ConvertedField(int)
+    scores = ArrayField(models.IntegerField[int, int]())
+    nested_scores = ArrayField(ArrayField(models.IntegerField[int, int]()))
+
+assert_type(Record().amount, str)
+assert_type(Record().scores, list[Any])
+assert_type(Record().nested_scores, list[Any])
+
+def update(record: Record) -> None:
+    record.amount = 1  # E: not assignable
+    record.scores = [object()]
+"#,
+);
+
+django_testcase!(
+    bug = "An unrelated field type parameter suppresses nullability",
+    test_nullable_field_with_unrelated_type_parameter,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class TaggedField[Tag](models.CharField[str, str]): ...
+
+class Record(models.Model):
+    label = TaggedField[int](max_length=40, null=True)
+
+assert_type(Record().label, str)
+
+def update(record: Record) -> None:
+    record.label = None  # E: not assignable
+"#,
+);
+
+// django-stubs 6.1.4 uses a self-typed overload to distinguish non-null stored names.
+// Keep the test's newer file stubs isolated from tests that cover the legacy declarations.
+testcase!(
+    bug = "File field specialization confuses stored names with wrapped reads",
+    test_file_field_stored_name_and_instance_read,
+    {
+        let mut env = django_env();
+        env.add_with_path(
+            "django.db.models.fields.files",
+            "django/db/models/fields/files.pyi",
+            r#"
+from typing import Any, Generic, Self, TypeVar, overload
+from django.db.models.base import Model
+from django.db.models.fields import Field
+
+Name = TypeVar("Name", covariant=True, default=str | None)
+Set = TypeVar("Set", contravariant=True, default=str | None)
+Get = TypeVar("Get", covariant=True, default=str)
+
+class FieldFile(Generic[Name]):
+    @property
+    def name(self) -> Name: ...
+
+class FileDescriptor: ...
+
+class FileField(Field[Set, Get]):
+    def __init__(self, *, null: bool = False) -> None: ...
+    @overload
+    def __get__(self, instance: None, owner: Any) -> FileDescriptor: ...  # E: inconsistent manner
+    @overload
+    def __get__(self: FileField[Any, str], instance: Model, owner: Any) -> FieldFile[str]: ...
+    @overload
+    def __get__(self, instance: Model, owner: Any) -> FieldFile: ...
+    @overload
+    def __get__(self, instance: Any, owner: Any) -> Self: ...
+
+class ImageField(FileField[Set, Get]): ...
+"#,
+        );
+        env
+    },
+    r#"
+from typing import Literal, assert_type
+from django.db import models
+from django.db.models.fields.files import FieldFile, FileField
+
+class Document(models.Model):
+    inferred = FileField()
+    annotated: FileField[str, str] = FileField()
+    nullable = FileField(null=True)
+
+# The inferred field should have a non-null name, like the annotated field.
+assert_type(Document().inferred.name, str | None)
+assert_type(Document().annotated.name, str)
+assert_type(Document().nullable.name, str | None)
+assert_type(Document.objects.aggregate(name=models.Max("nullable"))["name"], str | None)
+
+def update(document: Document) -> None:
+    document.annotated = "report.pdf"
+    # Assignment should not change the wrapper into the stored name.
+    assert_type(document.annotated, Literal["report.pdf"])
+"#,
+);
+
+django_testcase!(
     test_field_access_on_class_and_instance,
     r#"
 from typing import assert_type
@@ -1243,5 +1366,33 @@ class Record(models.Model):
 record = Record()
 assert_type(record.duration, timedelta)
 record.duration = "nope"  # E: `Literal['nope']` is not assignable to attribute `duration`
+"#,
+);
+
+django_testcase!(
+    bug = "The field default overrides a constructor solution of Any",
+    test_field_constructor_solved_any,
+    r#"
+from typing import Any, TypeVar, assert_type
+from django.db import models
+
+Value = TypeVar("Value", default=str)
+
+class ConvertedField(models.Field[Value, Value]):
+    def __init__(self, convert: type[Value]) -> None:
+        super().__init__()
+
+def dynamic_type() -> Any:
+    return int
+
+assert_type(ConvertedField(dynamic_type()), ConvertedField[Any])
+
+class Record(models.Model):
+    value = ConvertedField(dynamic_type())
+
+assert_type(Record().value, str)
+
+def update(record: Record) -> None:
+    record.value = 1  # E: not assignable
 "#,
 );
