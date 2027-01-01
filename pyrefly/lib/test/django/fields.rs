@@ -129,6 +129,7 @@ class Contact(models.Model):
     code = models.CharField[str, str](max_length=20)
     permissive: models.CharField[Any, str] = models.CharField(max_length=200)
     literal = models.CharField[str, Literal["fixed"]](max_length=20)
+    loose: models.IntegerField[Any, Any] = models.IntegerField()
 
 def update(contact: Contact) -> None:
     contact.name = "Alice"
@@ -141,6 +142,134 @@ assert_type(Contact.name, _FieldDescriptor[models.CharField[str, str]])
 assert_type(Contact.code, _FieldDescriptor[models.CharField[str, str]])
 assert_type(Contact.permissive, _FieldDescriptor[models.CharField[Any, str]])
 assert_type(Contact().literal, Literal["fixed"])
+assert_type(Contact().loose, Any)
+"#,
+);
+
+// `SerialField` is declared like django-stubs 6.1.3's `AutoField`: renamed type parameters
+// alongside `_pyi_private_get_type`. Explicit arguments must still set its types.
+django_testcase!(
+    test_field_explicit_type_arguments_renamed_parameters,
+    r#"
+from typing import TypeVar, assert_type
+
+from django.db import models
+from django.db.models.fields import _FieldDescriptor
+
+_ST_Serial_contra = TypeVar("_ST_Serial_contra", contravariant=True, default=int | str | None)
+_GT_Serial_co = TypeVar("_GT_Serial_co", covariant=True, default=int)
+
+class SerialField(models.Field[_ST_Serial_contra, _GT_Serial_co]):
+    _pyi_private_set_type: int | str | None
+    _pyi_private_get_type: int
+
+class Ticket(models.Model):
+    annotated: SerialField[bytes, bytes] = SerialField()
+    constructed = SerialField[bytes, bytes]()
+
+def update(ticket: Ticket) -> None:
+    ticket.annotated = b"1"
+    ticket.annotated = 1  # E: not assignable
+    ticket.constructed = b"1"
+    ticket.constructed = 1  # E: not assignable
+
+assert_type(Ticket().annotated, bytes)
+assert_type(Ticket().constructed, bytes)
+assert_type(Ticket.constructed, _FieldDescriptor[SerialField[bytes, bytes]])
+"#,
+);
+
+// Since django-stubs 6.1.3, most fields declare their types only as `Field` type arguments, with
+// defaults, and no longer declare `_pyi_private_get_type`.
+django_testcase!(
+    test_field_types_from_field_base_defaults,
+    r#"
+from typing import TypeVar, assert_type
+
+from django.db import models
+
+_ST_Title_contra = TypeVar("_ST_Title_contra", contravariant=True, default=str | int)
+_GT_Title_co = TypeVar("_GT_Title_co", covariant=True, default=str)
+
+class TitleField(models.Field[_ST_Title_contra, _GT_Title_co]): ...
+
+class Book(models.Model):
+    title = TitleField()
+    subtitle = TitleField(null=True)
+
+def update(book: Book) -> None:
+    book.subtitle = None
+    book.title = None  # E: not assignable
+
+assert_type(Book().title, str)
+assert_type(Book().subtitle, str | None)
+assert_type(Book.objects.aggregate(latest=models.Max("subtitle"))["latest"], str | None)
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5975
+django_testcase!(
+    test_non_generic_field_subclass_null,
+    r#"
+from typing import TypeVar, assert_type
+
+from django.db import models
+
+_ST_Title_contra = TypeVar("_ST_Title_contra", contravariant=True, default=str | int)
+_GT_Title_co = TypeVar("_GT_Title_co", covariant=True, default=str)
+
+class TitleField(models.Field[_ST_Title_contra, _GT_Title_co]): ...
+
+class TruncatingTitleField(TitleField):
+    pass
+
+class Transaction(models.Model):
+    plain = TitleField(null=True)
+    custom = TruncatingTitleField(null=True)
+
+def update(transaction: Transaction) -> None:
+    transaction.custom = None
+
+assert_type(Transaction().plain, str | None)
+assert_type(Transaction().custom, str | None)
+assert_type(Transaction.plain.field.value_from_object(Transaction()), str | None)
+assert_type(Transaction.custom.field.value_from_object(Transaction()), str | None)
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5907
+// A file field reads as a file object on an instance, even when `null=True` and the database
+// holds `NULL`, while queries see the stored path. django-stubs 6.1.3 declares the first in
+// `__get__` and the second as `_GT`.
+django_testcase!(
+    test_field_instance_read_from_descriptor,
+    r#"
+from typing import Any, Self, TypeVar, assert_type, overload
+
+from django.db import models
+
+_ST_File_contra = TypeVar("_ST_File_contra", contravariant=True, default=str | None)
+_GT_File_co = TypeVar("_GT_File_co", covariant=True, default=str)
+
+class StoredFile: ...
+
+class AttachmentField(models.Field[_ST_File_contra, _GT_File_co]):
+    @overload
+    def __get__(self, instance: None, owner: Any) -> Self: ...  # E: inconsistent manner
+    @overload
+    def __get__(self, instance: models.Model, owner: Any) -> StoredFile: ...
+    @overload
+    def __get__(self, instance: Any, owner: Any) -> Self: ...
+    def __get__(self, instance: Any, owner: Any) -> Any:
+        raise NotImplementedError
+
+class Doc(models.Model):
+    pdf = AttachmentField()
+    optional_pdf = AttachmentField(null=True)
+
+assert_type(Doc().pdf, StoredFile)
+assert_type(Doc().optional_pdf, StoredFile)
+assert_type(Doc.objects.aggregate(latest=models.Max("optional_pdf"))["latest"], str | None)
 "#,
 );
 
@@ -199,7 +328,8 @@ def update(document: Document) -> None:
     assert_type(document.attachment, FieldFile)
     assert_type(document.thumbnail, ImageFieldFile)
     assert_type(document.custom, CustomFieldFile)
-    assert_type(document.typed, CustomFieldFile)
+    # `TypedFileField` does not pass its `_GT` to `Field`, so it is not the read type.
+    assert_type(document.typed, FieldFile)
     assert_type(document.pages, int | None)
 
     document.pdf = None
@@ -1085,5 +1215,33 @@ assert_type(GrandChild.records.get(), GrandChild)
 assert_type(GrandChild.objects.get(), GrandChild)
 grandchild = GrandChild()
 grandchild.objects = GrandChild.objects  # E: Cannot set field `objects`
+"#,
+);
+
+// `Field` in django-stubs 6.1.3 defaults its type parameters to `Any`. A field that passes no
+// arguments to it and declares its types the older way must keep them.
+django_testcase!(
+    test_field_private_types_under_defaulted_field_base,
+    r#"
+from datetime import timedelta
+from typing import Any, Generic, TypeVar, assert_type
+
+from django.db import models
+
+_ST = TypeVar("_ST", contravariant=True, default=Any)
+_GT = TypeVar("_GT", covariant=True, default=Any)
+
+class DefaultedField(models.Field[_ST, _GT], Generic[_ST, _GT]): ...
+
+class DurationField(DefaultedField):
+    _pyi_private_get_type: timedelta
+    _pyi_private_set_type: timedelta
+
+class Record(models.Model):
+    duration = DurationField()
+
+record = Record()
+assert_type(record.duration, timedelta)
+record.duration = "nope"  # E: `Literal['nope']` is not assignable to attribute `duration`
 "#,
 );
