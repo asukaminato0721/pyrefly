@@ -630,6 +630,16 @@ pub struct ClassType(Class, TArgs);
 
 assert_bytes!(ClassType, 24);
 
+/// Additional per-field metadata stored alongside a Django field's descriptor types.
+#[derive(Debug, Clone)]
+pub enum DjangoFieldExtra {
+    None,
+    /// The raw value stored in the database before a file field wraps it.
+    QueryType(Type),
+    /// The `to_field` target of a `ForeignKey` or `OneToOneField`.
+    ToField(Type),
+}
+
 /// A Django specialization of a class instance, made where the instance is constructed.
 ///
 /// A manager bound to a model resolves generated members against its queryset. A related manager
@@ -651,12 +661,14 @@ pub enum DjangoSpecialization<'a> {
     /// The effective base of a strict subclass of a Django manager or queryset.
     EffectiveBase(&'a ClassType),
     /// The types of a model field: what reading it from a model instance gives, what assigning
-    /// it accepts, what an override in a subclass must accept, and what a query returns.
+    /// it accepts, what an override in a subclass must accept, what a query returns, and an
+    /// optional `to_field` target on relational fields.
     Field {
         get_type: &'a Type,
         set_type: &'a Type,
         override_type: &'a Type,
         query_type: &'a Type,
+        to_field: Option<&'a Type>,
     },
     /// Expression sources, an explicit output type and a default. `None` marks an absent
     /// output type or default. All expressions store their sources as a tuple.
@@ -795,16 +807,20 @@ impl ClassType {
         get_type: Type,
         set_type: Type,
         override_type: Type,
-        query_type: Option<Type>,
+        extra: DjangoFieldExtra,
     ) -> Self {
-        let targs = match query_type {
-            Some(query_type) => self.1.with_specialization(
+        let targs = match extra {
+            DjangoFieldExtra::None => self.1.with_specialization(
+                SpecializationKind::Field,
+                [get_type, set_type, override_type],
+            ),
+            DjangoFieldExtra::QueryType(query_type) => self.1.with_specialization(
                 SpecializationKind::FileField,
                 [get_type, set_type, override_type, query_type],
             ),
-            None => self.1.with_specialization(
-                SpecializationKind::Field,
-                [get_type, set_type, override_type],
+            DjangoFieldExtra::ToField(to_field) => self.1.with_specialization(
+                SpecializationKind::RelatedField,
+                [get_type, set_type, override_type, to_field],
             ),
         };
         Self(self.0, targs)

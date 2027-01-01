@@ -20,6 +20,7 @@ use pyrefly_types::callable::Required;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassFields;
 use pyrefly_types::class::ClassType;
+use pyrefly_types::class::DjangoFieldExtra;
 use pyrefly_types::class::DjangoSpecialization;
 use pyrefly_types::function::DescriptorSetterMetadata;
 use pyrefly_types::function::FuncMetadata;
@@ -151,6 +152,7 @@ const AS_MANAGER: Name = Name::new_static("as_manager");
 const FROM_QUERYSET: Name = Name::new_static("from_queryset");
 const DESCRIPTOR_CLASS: Name = Name::new_static("descriptor_class");
 const ATTR_CLASS: Name = Name::new_static("attr_class");
+const TO_FIELD: Name = Name::new_static("to_field");
 
 fn django_app_label(module: &ModuleName) -> Option<&str> {
     let mut parts = module.as_str().rsplit('.');
@@ -607,15 +609,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    fn inherits_foreign_key_like_field(&self, field: &Class) -> bool {
+        self.is_foreign_key_like_field(field)
+            || self
+                .get_mro_for_class(field)
+                .ancestors(self.stdlib)
+                .any(|ancestor| self.is_foreign_key_like_field(ancestor.class_object()))
+    }
+
     fn is_django_foreign_key_like_type(&self, ty: &Type) -> bool {
         match ty {
-            Type::ClassType(cls) => {
-                self.is_foreign_key_like_field(cls.class_object())
-                    || self
-                        .get_mro_for_class(cls.class_object())
-                        .ancestors(self.stdlib)
-                        .any(|ancestor| self.is_foreign_key_like_field(ancestor.class_object()))
-            }
+            Type::ClassType(cls) => self.inherits_foreign_key_like_field(cls.class_object()),
             Type::Union(union) => union
                 .members
                 .iter()
@@ -1133,7 +1137,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return self.heap.mk_any_implicit();
         };
         let mut ty = row.clone();
-        for part in path.split("__") {
+        let mut parts = path.split("__").peekable();
+        while let Some(part) = parts.next() {
+            let is_last = parts.peek().is_none();
             ty = self.distribute_over_union(&ty, |base| {
                 if base.is_none() {
                     return base.clone();
@@ -1160,8 +1166,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 let ty = if let Type::ClassType(model) = &base
                     && let Some(field) = self.get_class_member(model.class_object(), &name)
-                    && let Some(query_type) = self.django_field_query_type(&field.ty())
-                {
+                    && let Some(query_type) =
+                        if is_last && self.is_django_foreign_key_like_type(&field.ty()) {
+                            Some(
+                                self.get_foreign_key_id_type(&field.ty())
+                                    .unwrap_or_else(|| self.heap.mk_any_implicit()),
+                            )
+                        } else {
+                            self.django_field_query_type(&field.ty())
+                        } {
                     query_type
                 } else {
                     if !self.has_attr(&base, &name) {
@@ -1347,11 +1360,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 };
                 let explicit_set =
                     !infer_arguments && self.django_explicit_field_base_targs(&field).1.is_some();
-                let (get_type, query_type) =
+                let (get_type, extra) =
                     if let Some(wrapper) = self.django_file_field_read_type(field.class_object()) {
-                        (wrapper, Some(get_type))
+                        (wrapper, DjangoFieldExtra::QueryType(get_type))
+                    } else if let Some(to_field) =
+                        self.django_foreign_key_to_field(field.class_object(), initial_value)
+                    {
+                        (get_type, DjangoFieldExtra::ToField(to_field))
                     } else {
-                        (get_type, None)
+                        (get_type, DjangoFieldExtra::None)
                     };
                 let override_type = if explicit_set {
                     set_type.clone()
@@ -1359,7 +1376,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     get_type.clone()
                 };
                 // The stored name, not the wrapper, selects the file getter overload.
-                let descriptor_read = query_type.as_ref().unwrap_or(&get_type);
+                let descriptor_read = match &extra {
+                    DjangoFieldExtra::QueryType(query_type) => query_type,
+                    _ => &get_type,
+                };
                 let (constructor_get, constructor_set) = constructor_contract
                     .as_ref()
                     .map(|(get, set)| (get, set))
@@ -1375,13 +1395,37 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     get_type,
                     set_type,
                     override_type,
-                    query_type,
+                    extra,
                 ))
             } else {
                 get_type
             }
         });
         (specialized != *ty).then_some(specialized)
+    }
+
+    /// Extract the `to_field` argument type of a `ForeignKey` or `OneToOneField`, if given and
+    /// not statically `None`.
+    fn django_foreign_key_to_field(
+        &self,
+        field: &Class,
+        initial_value_expr: Option<&Expr>,
+    ) -> Option<Type> {
+        let call_expr = initial_value_expr?.as_call_expr()?;
+        let to_field_expr = if self.is_one_to_one_field(field) {
+            call_expr.arguments.find_argument_value("to_field", 2)
+        } else if field.is(KnownClass::DjangoForeignKey) {
+            call_expr.arguments.find_argument_value("to_field", 6)
+        } else if self.inherits_foreign_key_like_field(field) {
+            find_keyword(call_expr, &TO_FIELD)
+        } else {
+            return None;
+        }?;
+        let to_field = self.solver().force(
+            self.expr_infer(to_field_expr, &self.error_swallower()),
+            self,
+        );
+        (!to_field.is_none()).then_some(to_field)
     }
 
     /// SQL expressions use the stored value, before any file descriptor wraps it.
@@ -2598,38 +2642,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Returns a tuple of (pk_type, has_custom_pk) where has_custom_pk indicates
     /// whether the model has a custom primary key field defined.
     fn get_pk_field_type(&self, model: &Class) -> Option<(Type, bool)> {
+        self.get_pk_field_type_inner(model, &mut Vec::new())
+    }
+
+    fn get_pk_field_type_inner(
+        &self,
+        model: &Class,
+        visited: &mut Vec<(Class, Name)>,
+    ) -> Option<(Type, bool)> {
         let metadata = self.get_metadata_for_class(model);
 
         if let Some(pk_field_name) = metadata
             .django_model_metadata()
             .and_then(|dm| dm.custom_primary_key_field.as_ref())
         {
-            let instance_type = self.heap.mk_class_type(self.as_class_type_unchecked(model));
-            let pk_type = self.attr_infer_for_type(
-                &instance_type,
-                pk_field_name,
-                TextRange::default(),
-                &self.error_swallower(),
-                None,
-            );
-            // A relational primary key stores the related model's raw key value.
-            // Attribute lookup handles cycles between models' primary keys.
-            let pk_type = if self
-                .get_non_synthesized_class_member(model, pk_field_name)
-                .is_some_and(|field| {
-                    matches!(field.ty(), Type::ClassType(field)
-                        if self.is_foreign_key_like_field(field.class_object()))
-                }) {
-                self.attr_infer_for_type(
-                    &pk_type,
-                    &PK,
-                    TextRange::default(),
-                    &self.error_swallower(),
-                    None,
-                )
-            } else {
-                pk_type
-            };
+            let pk_type = self
+                .get_django_target_field_type(model, pk_field_name, visited)
+                .unwrap_or_else(|| self.heap.mk_any_implicit());
             Some((pk_type, true))
         } else {
             // No custom pk, use default AutoField type
@@ -2638,6 +2667,64 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self.get_django_field_types(auto_field_type, model, None, None)
                 .map(|(get_type, _)| (get_type, false))
         }
+    }
+
+    /// Resolve the stored database value type of `field_name` on `model` when referenced by
+    /// `to_field=` or a relational primary key. `visited` breaks cyclic `to_field=` or
+    /// relational primary key chains.
+    fn get_django_target_field_type(
+        &self,
+        model: &Class,
+        field_name: &Name,
+        visited: &mut Vec<(Class, Name)>,
+    ) -> Option<Type> {
+        let key = (*model, field_name.clone());
+        if visited.contains(&key) {
+            return None;
+        }
+        visited.push(key);
+        let result = self.get_django_target_field_type_inner(model, field_name, visited);
+        visited.pop();
+        result
+    }
+
+    fn get_django_target_field_type_inner(
+        &self,
+        model: &Class,
+        field_name: &Name,
+        visited: &mut Vec<(Class, Name)>,
+    ) -> Option<Type> {
+        let Some(member) = self.get_non_synthesized_class_member(model, field_name) else {
+            // Auto-generated `id` has no non-synthesized class member; resolve it via the
+            // model's primary key without touching `KeyClassSynthesizedFields` (which would
+            // cycle on self-referential `to_field="id"`).
+            if *field_name == ID
+                && self
+                    .get_metadata_for_class(model)
+                    .django_model_metadata()
+                    .is_some_and(|dm| dm.custom_primary_key_field.is_none())
+            {
+                return self
+                    .get_pk_field_type_inner(model, visited)
+                    .map(|(ty, _)| ty);
+            }
+            return None;
+        };
+        let member_ty = member.ty();
+        if self.is_django_foreign_key_like_type(&member_ty) {
+            return self.get_foreign_key_id_type_inner(&member_ty, visited);
+        }
+        if let Some(query_type) = self.django_field_query_type(&member_ty) {
+            return Some(query_type);
+        }
+        let instance_type = self.heap.mk_class_type(self.as_class_type_unchecked(model));
+        Some(self.attr_infer_for_type(
+            &instance_type,
+            field_name,
+            TextRange::default(),
+            &self.error_swallower(),
+            None,
+        ))
     }
 
     fn is_django_field_nullable(&self, call_expr: &ExprCall) -> bool {
@@ -2688,19 +2775,90 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ClassSynthesizedField::new(self.synthesized_method(cls, method_name.clone(), params, ret))
     }
 
-    /// Returns the primary key type of the related model.
+    /// Returns the stored column value type of a ForeignKey or OneToOneField (`to_field=` if
+    /// specified, otherwise the related model's primary key).
     fn get_foreign_key_id_type(&self, field_type: &Type) -> Option<Type> {
-        let (ty, _) = self.django_field_instance_types(field_type)?;
-        let related_cls = ty.as_unions().iter().find_map(|variant| match variant {
-            Type::ClassType(cls) => Some(cls.class_object()),
+        self.get_foreign_key_id_type_inner(field_type, &mut Vec::new())
+    }
+
+    fn get_foreign_key_id_type_inner(
+        &self,
+        field_type: &Type,
+        visited: &mut Vec<(Class, Name)>,
+    ) -> Option<Type> {
+        match field_type {
+            Type::ClassType(cls) => {
+                let DjangoSpecialization::Field {
+                    get_type, to_field, ..
+                } = cls.django_specialization()?
+                else {
+                    return None;
+                };
+                let mut is_nullable = false;
+                let mut types = Vec::new();
+                for variant in get_type.as_unions() {
+                    if variant.is_none() {
+                        is_nullable = true;
+                    } else if let Type::ClassType(related) = variant {
+                        types.push(self.resolve_foreign_key_target_type(
+                            related.class_object(),
+                            to_field,
+                            visited,
+                        )?);
+                    } else {
+                        return None;
+                    }
+                }
+                if types.is_empty() {
+                    return None;
+                }
+                let id_type = self.unions(types);
+                if is_nullable {
+                    Some(self.union(id_type, self.heap.mk_none()))
+                } else {
+                    Some(id_type)
+                }
+            }
+            Type::Union(union) => {
+                let types = union
+                    .members
+                    .iter()
+                    .map(|member| self.get_foreign_key_id_type_inner(member, visited))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(self.unions(types))
+            }
             _ => None,
-        })?;
-        let (pk_type, _) = self.get_pk_field_type(related_cls)?;
-        if ty.as_unions().iter().any(Type::is_none) {
-            Some(self.union(pk_type, self.heap.mk_none()))
-        } else {
-            Some(pk_type)
         }
+    }
+
+    fn resolve_foreign_key_target_type(
+        &self,
+        related_cls: &Class,
+        to_field: Option<&Type>,
+        visited: &mut Vec<(Class, Name)>,
+    ) -> Option<Type> {
+        let Some(to_field) = to_field else {
+            return self
+                .get_pk_field_type_inner(related_cls, visited)
+                .map(|(pk_type, _)| pk_type);
+        };
+        let mut types = Vec::new();
+        for variant in to_field.as_unions() {
+            let ty = match variant {
+                Type::None => self
+                    .get_pk_field_type_inner(related_cls, visited)
+                    .map(|(pk_type, _)| pk_type)?,
+                Type::Literal(lit) => {
+                    let Lit::Str(field_name) = &lit.value else {
+                        return None;
+                    };
+                    self.get_django_target_field_type(related_cls, &Name::new(field_name), visited)?
+                }
+                _ => return None,
+            };
+            types.push(ty);
+        }
+        (!types.is_empty()).then(|| self.unions(types))
     }
 
     pub(crate) fn get_django_model_synthesized_fields(
@@ -2728,11 +2886,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 continue;
             };
             let field_type = class_field.ty();
-            if let Type::ClassType(field) = &field_type
-                && self.is_foreign_key_like_field(field.class_object())
-            {
+            if self.is_django_foreign_key_like_type(&field_type) {
+                let mut visited = vec![(*cls, field_name.clone())];
                 let fk_id_type = self
-                    .get_foreign_key_id_type(&field_type)
+                    .get_foreign_key_id_type_inner(&field_type, &mut visited)
                     .unwrap_or_else(|| self.heap.mk_any_implicit());
                 let id_field_name = Name::new(format!("{}_id", field_name));
                 fields.insert(id_field_name, ClassSynthesizedField::new(fk_id_type));

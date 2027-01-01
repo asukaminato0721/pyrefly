@@ -366,6 +366,8 @@ pub(crate) enum SpecializationKind {
     Field,
     /// A file field also retains its stored value type for queries.
     FileField,
+    /// A relational field with an explicit `to_field` target.
+    RelatedField,
     /// Guaranteed additional instance fields, stored as a `Type::AnonymousTypedDict`.
     InstanceFields,
     /// The source, explicit output type and default of a Django expression.
@@ -384,7 +386,7 @@ impl SpecializationKind {
             | Self::EffectiveBase
             | Self::InstanceFields => 1,
             Self::Field | Self::DjangoExpression | Self::DjangoPrefetch => 3,
-            Self::FileField => 4,
+            Self::FileField | Self::RelatedField => 4,
         }
     }
 }
@@ -410,6 +412,7 @@ impl Visit<Type> for TArgs {
                 | SpecializationKind::DefaultRelatedManagerWithPk
                 | SpecializationKind::Field
                 | SpecializationKind::FileField
+                | SpecializationKind::RelatedField
                 | SpecializationKind::InstanceFields
                 | SpecializationKind::DjangoExpression
                 | SpecializationKind::DjangoPrefetch,
@@ -440,6 +443,7 @@ impl VisitMut<Type> for TArgs {
                 | SpecializationKind::DefaultRelatedManagerWithPk
                 | SpecializationKind::Field
                 | SpecializationKind::FileField
+                | SpecializationKind::RelatedField
                 | SpecializationKind::InstanceFields
                 | SpecializationKind::DjangoExpression
                 | SpecializationKind::DjangoPrefetch,
@@ -551,6 +555,7 @@ impl TArgs {
                     set_type,
                     override_type,
                     query_type: get_type,
+                    to_field: None,
                 }
             }
             (SpecializationKind::FileField, [get_type, set_type, override_type, query_type]) => {
@@ -559,6 +564,16 @@ impl TArgs {
                     set_type,
                     override_type,
                     query_type,
+                    to_field: None,
+                }
+            }
+            (SpecializationKind::RelatedField, [get_type, set_type, override_type, to_field]) => {
+                DjangoSpecialization::Field {
+                    get_type,
+                    set_type,
+                    override_type,
+                    query_type: get_type,
+                    to_field: Some(to_field),
                 }
             }
             (SpecializationKind::InstanceFields, [_]) => return None,
@@ -3239,6 +3254,7 @@ mod tests {
     use crate::callable::Callable;
     use crate::callable::ParamList;
     use crate::class::ClassType;
+    use crate::class::DjangoFieldExtra;
     use crate::class::DjangoSpecialization;
     use crate::dimension::Int;
     use crate::dimension::ShapeError;
@@ -3372,15 +3388,33 @@ mod tests {
             Type::None,
             t.clone(),
             Type::None,
-            None,
+            DjangoFieldExtra::None,
         );
         assert!(field.targs().is_empty());
         assert!(matches!(
             field.django_specialization(),
-            Some(DjangoSpecialization::Field { set_type, .. }) if *set_type == t
+            Some(DjangoSpecialization::Field {
+                set_type,
+                to_field: None,
+                ..
+            }) if *set_type == t
         ));
         let rebuilt = ClassType::new(field.class_object().dupe(), field.targs().clone());
         assert_eq!(rebuilt.targs(), &TArgs::default());
+
+        let fk_field = ClassType::new(env.class("foo", "Qux"), TArgs::default()).with_django_field(
+            Type::None,
+            Type::None,
+            Type::None,
+            DjangoFieldExtra::ToField(t.clone()),
+        );
+        assert!(matches!(
+            fk_field.django_specialization(),
+            Some(DjangoSpecialization::Field {
+                to_field: Some(to_field),
+                ..
+            }) if *to_field == t
+        ));
 
         let related = ClassType::new(
             env.generic_class(
