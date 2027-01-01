@@ -335,7 +335,6 @@ def update(record: Record) -> None:
 // django-stubs 6.1.4 uses a self-typed overload to distinguish non-null stored names.
 // Keep the test's newer file stubs isolated from tests that cover the legacy declarations.
 testcase!(
-    bug = "File field specialization confuses stored names with wrapped reads",
     test_file_field_stored_name_and_instance_read,
     {
         let mut env = django_env();
@@ -374,7 +373,7 @@ class ImageField(FileField[Set, Get]): ...
         env
     },
     r#"
-from typing import Literal, assert_type
+from typing import assert_type
 from django.db import models
 from django.db.models.fields.files import FieldFile, FileField
 
@@ -383,16 +382,14 @@ class Document(models.Model):
     annotated: FileField[str, str] = FileField()
     nullable = FileField(null=True)
 
-# The inferred field should have a non-null name, like the annotated field.
-assert_type(Document().inferred.name, str | None)
+assert_type(Document().inferred.name, str)
 assert_type(Document().annotated.name, str)
 assert_type(Document().nullable.name, str | None)
 assert_type(Document.objects.aggregate(name=models.Max("nullable"))["name"], str | None)
 
 def update(document: Document) -> None:
     document.annotated = "report.pdf"
-    # Assignment should not change the wrapper into the stored name.
-    assert_type(document.annotated, Literal["report.pdf"])
+    assert_type(document.annotated, FieldFile[str])
 "#,
 );
 

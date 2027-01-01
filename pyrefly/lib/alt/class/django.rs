@@ -1277,18 +1277,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let Type::ClassType(field) = self.solver().force(member.clone(), self) else {
                     unreachable!("forcing a field instance preserves its class type")
                 };
-                let (explicit_get, explicit_set) = if infer_arguments {
-                    (None, None)
+                let explicit_set = if infer_arguments {
+                    None
                 } else {
-                    self.django_field_base_targs(&field)
+                    self.django_field_base_targs(&field).1
                 };
-                let (get_type, query_type) = if explicit_get.is_none()
-                    && let Some(wrapper) = self.django_file_field_read_type(field.class_object())
-                {
-                    (wrapper, Some(get_type))
-                } else {
-                    (get_type, None)
-                };
+                let (get_type, query_type) =
+                    if let Some(wrapper) = self.django_file_field_read_type(field.class_object()) {
+                        (wrapper, Some(get_type))
+                    } else {
+                        (get_type, None)
+                    };
                 let override_type = if explicit_set.is_some() {
                     set_type.clone()
                 } else {
@@ -1296,7 +1295,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 };
                 let field = self.specialize_django_field_descriptor(
                     &field,
-                    get_type.clone(),
+                    // File-field stub parameters describe the stored name, not the wrapper.
+                    query_type.as_ref().unwrap_or(&get_type).clone(),
                     set_type.clone(),
                     infer_arguments,
                 );
