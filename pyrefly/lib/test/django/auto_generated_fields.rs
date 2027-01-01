@@ -139,6 +139,32 @@ assert_type(Reference().z_id, UUID | None)
 "#,
 );
 
+django_testcase!(
+    test_related_primary_key_with_to_field,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class Slugged(models.Model):
+    slug = models.CharField(max_length=20, unique=True)
+
+class Book(models.Model):
+    slugged = models.OneToOneField(Slugged, on_delete=models.CASCADE, primary_key=True, to_field="slug")
+
+class Review(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+
+class ChildBook(Book):
+    pass
+
+assert_type(Book().slugged, Slugged)
+assert_type(Book().slugged_id, str)
+assert_type(Book().pk, str)
+assert_type(ChildBook().pk, str)
+assert_type(Review().book_id, str)
+"#,
+);
+
 // Multiple abstract mixins: the one with primary_key=True must win,
 // even if a later base has no custom PK (regression test for #2218).
 django_testcase!(

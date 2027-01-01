@@ -640,3 +640,52 @@ Article.objects.annotate(
 )
 "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/5796
+django_testcase!(
+    test_annotate_and_aggregate_foreign_key_to_field,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class Slugged(models.Model):
+    slug = models.CharField(max_length=20, unique=True)
+    rank = models.IntegerField()
+
+class Book(models.Model):
+    slugged = models.ForeignKey(
+        Slugged,
+        on_delete=models.CASCADE,
+        to_field="slug",
+        related_name="books",
+    )
+    opt_slugged = models.ForeignKey(
+        Slugged,
+        on_delete=models.CASCADE,
+        to_field="slug",
+        null=True,
+        related_name="opt_books",
+    )
+
+for book in Book.objects.annotate(
+    by_fk=models.F("slugged"),
+    by_fk_id=models.F("slugged_id"),
+    by_opt_fk=models.F("opt_slugged"),
+    by_opt_fk_id=models.F("opt_slugged_id"),
+    related_rank=models.F("slugged__rank"),
+    opt_related_rank=models.F("opt_slugged__rank"),
+):
+    assert_type(book.by_fk, str)
+    assert_type(book.by_fk_id, str)
+    assert_type(book.by_opt_fk, str | None)
+    assert_type(book.by_opt_fk_id, str | None)
+    assert_type(book.related_rank, int)
+    assert_type(book.opt_related_rank, int | None)
+
+agg = Book.objects.aggregate(min_slug=models.Min("slugged"))
+assert_type(agg["min_slug"], str | None)
+
+for slugged in Slugged.objects.annotate(book_slug=models.F("books__slugged")):
+    assert_type(slugged.book_slug, str | None)
+"#,
+);

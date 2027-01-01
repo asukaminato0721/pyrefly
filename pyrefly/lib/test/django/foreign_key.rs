@@ -457,3 +457,153 @@ def test_through_db_table_mutually_exclusive(self):
         referred = models.ForeignKey(Child, on_delete=models.CASCADE)
 "#,
 );
+
+// https://github.com/pyrefly-org/pyrefly/issues/5796
+django_testcase!(
+    test_foreign_key_to_field,
+    r#"
+from typing import Any, Final, Literal, assert_type
+from uuid import UUID
+
+from django.db import models
+from django.db.models.fields.files import FieldFile
+
+SLUG_FIELD: Final = "slug"
+dynamic_field: str = "slug"
+
+class SlugBase(models.Model):
+    inherited_slug = models.CharField(max_length=20, unique=True)
+
+    class Meta:
+        abstract = True
+
+class Slugged(SlugBase):
+    slug = models.CharField(max_length=20, unique=True)
+    code = models.UUIDField(unique=True)
+    kind = models.CharField(max_length=1, unique=True, choices=(("A", "Alpha"), ("B", "Beta")))
+    doc = models.FileField(unique=True)
+    optional_slug = models.CharField(max_length=20, unique=True, null=True)
+
+class Book(models.Model):
+    slugged = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="slug")
+    nullable_slugged = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="slug", null=True)
+    coded = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="code")
+    kinded = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="kind")
+    documented = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="doc")
+    inherited = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="inherited_slug")
+    opt_target = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="optional_slug")
+    positional = models.ForeignKey(Slugged, models.CASCADE, None, None, None, False, "slug")
+    explicit_none = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field=None)
+    explicit_id = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="id")
+    final_const = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field=SLUG_FIELD)
+    dynamic = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field=dynamic_field)
+    missing = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="does_not_exist")
+    forward = models.ForeignKey("Later", on_delete=models.CASCADE, to_field="tag")
+    one_to_one = models.OneToOneField(Slugged, on_delete=models.CASCADE, to_field="slug")
+    one_to_one_pos = models.OneToOneField(Slugged, models.CASCADE, "code")
+    one_to_one_null = models.OneToOneField(Slugged, on_delete=models.CASCADE, to_field="slug", null=True)
+
+class Later(models.Model):
+    tag = models.CharField(max_length=20, unique=True)
+
+class SubBook(Book):
+    pass
+
+def f(book: Book, sub: SubBook) -> None:
+    assert_type(book.slugged, Slugged)
+    assert_type(book.slugged_id, str)
+    assert_type(sub.slugged_id, str)
+    assert_type(book.nullable_slugged, Slugged | None)
+    assert_type(book.nullable_slugged_id, str | None)
+    assert_type(book.coded_id, UUID)
+    assert_type(book.kinded_id, Literal["A", "B"])
+    assert_type(Slugged().doc, FieldFile)
+    assert_type(book.documented_id, Any)
+    assert_type(book.inherited_id, str)
+    assert_type(book.opt_target_id, str | None)
+    assert_type(book.positional_id, str)
+    assert_type(book.explicit_none_id, int)
+    assert_type(book.explicit_id_id, int)
+    assert_type(book.final_const_id, str)
+    assert_type(book.dynamic_id, Any)
+    assert_type(book.missing_id, Any)
+    assert_type(book.forward_id, str)
+    assert_type(book.one_to_one, Slugged)
+    assert_type(book.one_to_one_id, str)
+    assert_type(book.one_to_one_pos_id, UUID)
+    assert_type(book.one_to_one_null_id, str | None)
+
+    book.slugged_id = "abc"
+    book.slugged_id = 123  # E: `Literal[123]` is not assignable to attribute `slugged_id` with type `str`
+"#,
+);
+
+django_testcase!(
+    test_foreign_key_to_field_self_chained_and_cyclic,
+    r#"
+from typing import Any, assert_type
+
+from django.db import models
+
+class Node(models.Model):
+    slug = models.CharField(max_length=20, unique=True)
+    parent = models.ForeignKey("self", on_delete=models.CASCADE, null=True, to_field="slug")
+    by_id = models.ForeignKey("self", on_delete=models.CASCADE, null=True, to_field="id")
+
+class Country(models.Model):
+    code = models.CharField(max_length=2, unique=True)
+
+class Region(models.Model):
+    country = models.OneToOneField(Country, on_delete=models.CASCADE, to_field="code")
+
+class City(models.Model):
+    region = models.ForeignKey(Region, on_delete=models.CASCADE, to_field="country")
+
+class SelfCycle(models.Model):
+    loop = models.ForeignKey("self", on_delete=models.CASCADE, null=True, to_field="loop")
+
+class CycleA(models.Model):
+    b = models.OneToOneField("CycleB", on_delete=models.CASCADE, to_field="a")
+
+class CycleB(models.Model):
+    a = models.OneToOneField(CycleA, on_delete=models.CASCADE, to_field="b")
+
+assert_type(Node().parent_id, str | None)
+assert_type(Node().by_id_id, int | None)
+assert_type(Region().country_id, str)
+assert_type(City().region_id, str)
+assert_type(SelfCycle().loop_id, Any)
+assert_type(CycleA().b_id, Any)
+assert_type(CycleB().a_id, Any)
+"#,
+);
+
+fn django_env_with_slugged_model() -> TestEnv {
+    let mut env = django_env();
+    env.add(
+        "slugged",
+        r#"
+from django.db import models
+
+class Slugged(models.Model):
+    slug = models.CharField(max_length=20, unique=True)
+"#,
+    );
+    env
+}
+
+testcase!(
+    test_foreign_key_to_field_cross_module,
+    django_env_with_slugged_model(),
+    r#"
+from typing import assert_type
+from django.db import models
+from slugged import Slugged
+
+class Book(models.Model):
+    slugged = models.ForeignKey(Slugged, on_delete=models.CASCADE, to_field="slug")
+
+assert_type(Book().slugged, Slugged)
+assert_type(Book().slugged_id, str)
+"#,
+);
