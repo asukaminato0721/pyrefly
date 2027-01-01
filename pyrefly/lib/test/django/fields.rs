@@ -314,7 +314,6 @@ def update(record: Record) -> None:
 );
 
 django_testcase!(
-    bug = "An unrelated field type parameter suppresses nullability",
     test_nullable_field_with_unrelated_type_parameter,
     r#"
 from typing import assert_type
@@ -325,10 +324,10 @@ class TaggedField[Tag](models.CharField[str, str]): ...
 class Record(models.Model):
     label = TaggedField[int](max_length=40, null=True)
 
-assert_type(Record().label, str)
+assert_type(Record().label, str | None)
 
 def update(record: Record) -> None:
-    record.label = None  # E: not assignable
+    record.label = None
 "#,
 );
 

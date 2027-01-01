@@ -907,6 +907,31 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         (declared(get_type), declared(set_type))
     }
 
+    /// An explicit argument can override only the `Field` slot that uses that parameter.
+    fn django_explicit_field_base_targs(&self, field: &ClassType) -> (Option<Type>, Option<Type>) {
+        if field.targs().is_empty() {
+            return (None, None);
+        }
+        let (generic_get, generic_set) =
+            self.django_field_base_targs(&self.as_class_type_unchecked(field.class_object()));
+        let depends_on_argument = |projection: Option<Type>| {
+            let mut depends = false;
+            if let Some(projection) = projection {
+                projection.for_each_quantified(&mut |q| {
+                    depends |= field.targs().iter_paired().any(|(param, arg)| {
+                        param == q && !matches!(arg, Type::Any(AnyStyle::Implicit))
+                    });
+                });
+            }
+            depends
+        };
+        let (get, set) = self.django_field_base_targs(field);
+        (
+            get.filter(|_| depends_on_argument(generic_get)),
+            set.filter(|_| depends_on_argument(generic_set)),
+        )
+    }
+
     fn django_field_base_contract(
         &self,
         field: &ClassType,
@@ -1320,18 +1345,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let Type::ClassType(field) = self.solver().force(member.clone(), self) else {
                     unreachable!("forcing a field instance preserves its class type")
                 };
-                let explicit_set = if infer_arguments {
-                    None
-                } else {
-                    self.django_field_base_targs(&field).1
-                };
+                let explicit_set =
+                    !infer_arguments && self.django_explicit_field_base_targs(&field).1.is_some();
                 let (get_type, query_type) =
                     if let Some(wrapper) = self.django_file_field_read_type(field.class_object()) {
                         (wrapper, Some(get_type))
                     } else {
                         (get_type, None)
                     };
-                let override_type = if explicit_set.is_some() {
+                let override_type = if explicit_set {
                     set_type.clone()
                 } else {
                     get_type.clone()
@@ -1471,22 +1493,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .first()
                 .map(|ty| (ty.clone(), ty.clone())),
             Type::ClassType(cls) => {
-                let (mut get_type, mut set_type) = self.get_django_field_types_from_class(
+                let (get_type, set_type) = self.get_django_field_types_from_class(
                     cls.class_object(),
                     class,
                     field_name,
                     initial_value_expr,
                     None,
                 )?;
-                // Explicit descriptor arguments take precedence over inferred defaults. Only a
-                // field's own type arguments are explicit: without them, its `Field` base holds
-                // what the class declares, which the class's types above already account for.
-                if !cls.targs().is_empty() {
-                    let (get_arg, set_arg) = self.django_field_base_targs(cls);
-                    get_type = get_arg.unwrap_or(get_type);
-                    set_type = set_arg.unwrap_or(set_type);
-                }
-                Some((get_type, set_type))
+                let (get_arg, set_arg) = self.django_explicit_field_base_targs(cls);
+                Some((get_arg.unwrap_or(get_type), set_arg.unwrap_or(set_type)))
             }
             Type::ClassDef(cls) => self.get_django_field_types_from_class(
                 cls,
