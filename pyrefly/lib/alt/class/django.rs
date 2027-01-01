@@ -907,6 +907,33 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         (declared(get_type), declared(set_type))
     }
 
+    fn django_field_base_contract(
+        &self,
+        field: &ClassType,
+        from_constructor: bool,
+    ) -> Option<(Type, Type)> {
+        let (get_type, set_type) = self.django_field_base_targs(field);
+        let get_type = get_type?;
+        // A bare Field can default to Any and still declare its read type privately.
+        // Any in place of a more precise default is instead a constructor solution.
+        if get_type.is_any()
+            && !(from_constructor
+                && self
+                    .django_field_base_targs(
+                        &self.promote_nontypeddict_silently_to_classtype(field.class_object()),
+                    )
+                    .0
+                    .is_some_and(|default| !default.is_any()))
+        {
+            return None;
+        }
+        // The stub setter accepts database expressions separately from the type argument.
+        let combinable = self.class_def_to_instance_type(
+            self.try_get_from_export(ModuleName::django_models_expressions(), COMBINABLE)?,
+        );
+        Some((get_type, self.union(set_type?, combinable)))
+    }
+
     /// Resolve supported expressions to database values in the receiving row.
     fn django_expression_type(&self, expression: &Type, row: &Type) -> Type {
         self.distribute_over_union(expression, |expression| {
@@ -1185,9 +1212,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn specialize_django_field_descriptor(
         &self,
         field: &ClassType,
-        get_type: Type,
-        set_type: Type,
-        infer_arguments: bool,
+        get_type: &Type,
+        set_type: &Type,
+        refine_get: bool,
+        refine_set: bool,
     ) -> ClassType {
         // The parameters the generic class passes to its `Field` base are the ones to fill.
         let (get_param, set_param) =
@@ -1195,15 +1223,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut field = field.clone();
         for (param, arg) in field.targs_mut().iter_paired_mut() {
             let param_type = Some(param.clone().to_type(self.heap));
-            let fill = infer_arguments || matches!(arg, Type::Any(AnyStyle::Implicit));
+            let for_set = param_type == set_param;
+            let for_get = param_type == get_param;
+            let missing = matches!(arg, Type::Any(AnyStyle::Implicit));
             let name = param.name().as_str();
-            if fill && param_type == set_param {
+            // A single nominal argument cannot represent different read and write types.
+            if for_set && for_get && set_type != get_type {
+                continue;
+            }
+            if for_set && (refine_set || missing) {
                 *arg = set_type.clone();
-            } else if fill && param_type == get_param {
+            } else if for_get && (refine_get || missing) {
                 *arg = get_type.clone();
             } else if matches!(name, "_To" | "_Through")
-                && matches!(arg, Type::Any(AnyStyle::Implicit))
-                && let Type::ClassType(manager) = &get_type
+                && missing
+                && let Type::ClassType(manager) = get_type
                 && let [target, through] = manager.targs().as_slice()
             {
                 *arg = if name == "_To" {
@@ -1246,8 +1280,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             _ => false,
         };
-        // Constructor type parameters describe inference holes before arguments such as
-        // `db_default` solve them. A specialized constructor has no such parameters.
+        // An unspecialized call can supply generic arguments through its constructor.
+        // An annotation or a specialized callee instead supplies the arguments directly.
         let infer_arguments = !has_annotation_type
             && initial_value
                 .and_then(|expr| expr.as_call_expr())
@@ -1258,16 +1292,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 })
                 .is_some_and(|(parameters, _)| !parameters.is_empty());
         let specialized = self.distribute_over_union(ty, |member| {
-            let types = if infer_arguments && let Type::ClassType(field) = member {
-                self.get_django_field_types_from_class(
-                    field.class_object(),
-                    class,
-                    Some(name),
-                    initial_value,
-                )
-            } else {
-                self.get_django_field_types(member, class, Some(name), initial_value)
-            };
+            let (types, constructor_contract) =
+                if infer_arguments && let Type::ClassType(field) = member {
+                    let constructor_contract = self.django_field_base_contract(field, true);
+                    (
+                        self.get_django_field_types_from_class(
+                            field.class_object(),
+                            class,
+                            Some(name),
+                            initial_value,
+                            constructor_contract.clone(),
+                        ),
+                        constructor_contract,
+                    )
+                } else {
+                    (
+                        self.get_django_field_types(member, class, Some(name), initial_value),
+                        None,
+                    )
+                };
             let Some((get_type, set_type)) = types else {
                 return member.clone();
             };
@@ -1293,12 +1336,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 } else {
                     get_type.clone()
                 };
+                // The stored name, not the wrapper, selects the file getter overload.
+                let descriptor_read = query_type.as_ref().unwrap_or(&get_type);
+                let (constructor_get, constructor_set) = constructor_contract
+                    .as_ref()
+                    .map(|(get, set)| (get, set))
+                    .unzip();
                 let field = self.specialize_django_field_descriptor(
                     &field,
-                    // File-field stub parameters describe the stored name, not the wrapper.
-                    query_type.as_ref().unwrap_or(&get_type).clone(),
-                    set_type.clone(),
-                    infer_arguments,
+                    descriptor_read,
+                    &set_type,
+                    infer_arguments && constructor_get != Some(descriptor_read),
+                    infer_arguments && constructor_set != Some(&set_type),
                 );
                 self.heap.mk_class_type(field.with_django_field(
                     get_type,
@@ -1427,6 +1476,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     class,
                     field_name,
                     initial_value_expr,
+                    None,
                 )?;
                 // Explicit descriptor arguments take precedence over inferred defaults. Only a
                 // field's own type arguments are explicit: without them, its `Field` base holds
@@ -1438,9 +1488,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 Some((get_type, set_type))
             }
-            Type::ClassDef(cls) => {
-                self.get_django_field_types_from_class(cls, class, field_name, initial_value_expr)
-            }
+            Type::ClassDef(cls) => self.get_django_field_types_from_class(
+                cls,
+                class,
+                field_name,
+                initial_value_expr,
+                None,
+            ),
             Type::Union(f) => {
                 let (first_index, (get_type, set_type)) =
                     f.members.iter().enumerate().find_map(|(index, variant)| {
@@ -1473,6 +1527,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         class: &Class,
         field_name: Option<&Name>,
         initial_value_expr: Option<&Expr>,
+        constructor_types: Option<(Type, Type)>,
     ) -> Option<(Type, Type)> {
         if !(self.get_metadata_for_class(class).is_django_model()
             && self.inherits_from_django_field(field))
@@ -1496,21 +1551,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
 
         let base_type = base_type
+            .or(constructor_types)
             .or_else(|| {
-                let (Some(get_type), Some(set_type)) = self.django_field_base_targs(
+                self.django_field_base_contract(
                     &self.promote_nontypeddict_silently_to_classtype(field),
-                ) else {
-                    return None;
-                };
-                // A field that passes no arguments to `Field` gets `Any` from its defaults.
-                if get_type.is_any() {
-                    return None;
-                }
-                // `Field.__set__` also accepts the expressions that `_ST` leaves out.
-                let combinable = self.class_def_to_instance_type(
-                    self.try_get_from_export(ModuleName::django_models_expressions(), COMBINABLE)?,
-                );
-                Some((get_type, self.union(set_type, combinable)))
+                    false,
+                )
             })
             .or_else(|| {
                 // Fields that pass no arguments to `Field`, as in django-stubs releases before

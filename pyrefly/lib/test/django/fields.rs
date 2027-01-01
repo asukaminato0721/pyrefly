@@ -274,7 +274,6 @@ assert_type(Doc.objects.aggregate(latest=models.Max("optional_pdf"))["latest"], 
 );
 
 django_testcase!(
-    bug = "Field defaults overwrite type arguments inferred by the constructor",
     test_field_constructor_solved_type_arguments,
     r#"
 from collections.abc import Sequence
@@ -303,13 +302,14 @@ class Record(models.Model):
     scores = ArrayField(models.IntegerField[int, int]())
     nested_scores = ArrayField(ArrayField(models.IntegerField[int, int]()))
 
-assert_type(Record().amount, str)
-assert_type(Record().scores, list[Any])
-assert_type(Record().nested_scores, list[Any])
+assert_type(Record().amount, int)
+assert_type(Record().scores, list[int])
+assert_type(Record().nested_scores, list[list[int]])
 
 def update(record: Record) -> None:
-    record.amount = 1  # E: not assignable
-    record.scores = [object()]
+    record.amount = 1
+    record.scores = [1]
+    record.scores = [object()]  # E: not assignable
 "#,
 );
 
@@ -1367,7 +1367,6 @@ record.duration = "nope"  # E: `Literal['nope']` is not assignable to attribute 
 );
 
 django_testcase!(
-    bug = "The field default overrides a constructor solution of Any",
     test_field_constructor_solved_any,
     r#"
 from typing import Any, TypeVar, assert_type
@@ -1387,9 +1386,9 @@ assert_type(ConvertedField(dynamic_type()), ConvertedField[Any])
 class Record(models.Model):
     value = ConvertedField(dynamic_type())
 
-assert_type(Record().value, str)
+assert_type(Record().value, Any)
 
 def update(record: Record) -> None:
-    record.value = 1  # E: not assignable
+    record.value = 1
 "#,
 );
