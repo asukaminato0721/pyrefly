@@ -1541,7 +1541,10 @@ impl<'a> BindingsBuilder<'a> {
         let ann_key = KeyAnnotation::Annotation(ShortIdentifier::new(name));
         self.ensure_type(annotation, self.annotation_evaluation());
         self.check_final_in_loop(annotation);
-        let ann_val = if let Some(special) = SpecialForm::new(&name.id, annotation) {
+        let allow_pyrefly_extensions = self.module_info.name().as_str() == "pyrefly_extensions";
+        let ann_val = if let Some(special) =
+            SpecialForm::new(&name.id, annotation, allow_pyrefly_extensions)
+        {
             // Special case `_: SpecialForm` declarations (this mainly affects some names declared in `typing.pyi`)
             BindingAnnotation::SpecialForm(
                 AnnotationTarget::Assign(name.id.clone(), AnnAssignHasValue::Yes),

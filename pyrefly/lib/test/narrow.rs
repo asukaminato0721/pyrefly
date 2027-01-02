@@ -5644,7 +5644,7 @@ from typing import Any, assert_type
 
 def test1(arg: Mapping[str, int] | Iterable[tuple[str, int]]) -> None:
     if isinstance(arg, Mapping):
-        assert_type(arg, Mapping[str, int] | Mapping[tuple[str, int], Any])
+        assert_type(arg, Mapping[str, int] | Mapping[tuple[str, int], object])
     else:
         assert_type(arg, Iterable[tuple[str, int]])
 
@@ -5652,7 +5652,7 @@ def test2(arg: Mapping[str, int] | Iterable[tuple[str, int]]) -> None:
     if not isinstance(arg, Mapping):
         assert_type(arg, Iterable[tuple[str, int]])
     else:
-        assert_type(arg, Mapping[str, int] | Mapping[tuple[str, int], Any])
+        assert_type(arg, Mapping[str, int] | Mapping[tuple[str, int], object])
     "#,
 );
 
@@ -7173,7 +7173,7 @@ from typing import reveal_type
 
 def f[V](x: int | V) -> None:
     if isinstance(x, Awaitable):
-        reveal_type(x)  # E: revealed type: Awaitable[Unknown] & V
+        reveal_type(x)  # E: revealed type: Awaitable[*] & V
     "#,
 );
 

@@ -20,6 +20,9 @@ use crate::display::number_thousands;
 /// The stack size for all created threads.
 ///
 /// Can be overridden by setting the `PYREFLY_STACK_SIZE` environment variable (in bytes).
+#[cfg(debug_assertions)]
+const DEFAULT_STACK_SIZE: usize = 16 * 1024 * 1024;
+#[cfg(not(debug_assertions))]
 const DEFAULT_STACK_SIZE: usize = 10 * 1024 * 1024;
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]

@@ -34,6 +34,7 @@ use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::PropertyRole;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
+use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::read_only::ReadOnlyReason;
 use pyrefly_types::shaped_array::IntTuple;
@@ -59,6 +60,7 @@ use pyrefly_types::types::Forallable;
 use pyrefly_types::types::Overload;
 use pyrefly_types::types::OverloadType;
 use pyrefly_types::types::Type;
+use pyrefly_types::types::TypeProjection;
 use pyrefly_types::types::UnpackKind;
 use pyrefly_types::types::Var;
 use pyrefly_util::display::DisplayWithCtx;
@@ -3807,13 +3809,14 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 };
                 self.check_targ_variance(
                     variance,
+                    param,
                     &as_tuple_carrier(got_arg),
                     &as_tuple_carrier(want_arg),
                 )?;
             } else if param.kind() == QuantifiedKind::IntVar {
                 let got_arg = Self::intvar_targ_for_compare(got_arg, &self.type_order)?;
                 let want_arg = Self::intvar_targ_for_compare(want_arg, &self.type_order)?;
-                self.check_targ_variance(variance, &got_arg, &want_arg)?;
+                self.check_targ_variance(variance, param, &got_arg, &want_arg)?;
             } else if self.solver.tensor_shapes && has_int_tuple_bound(param, &self.type_order) {
                 let as_shape = |arg: &Type| {
                     if arg.is_any() {
@@ -3839,21 +3842,33 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     _ if got_arg.is_any() || want_arg.is_any() => {
                         // A gradual peer is compatible but provides no shape information.
                     }
-                    _ => self.check_targ_variance(variance, got_arg, want_arg)?,
+                    _ => self.check_targ_variance(variance, param, got_arg, want_arg)?,
                 }
             } else {
-                self.check_targ_variance(variance, got_arg, want_arg)?;
+                self.check_targ_variance(variance, param, got_arg, want_arg)?;
             }
         }
         Ok(())
     }
 
+    fn is_projected_arg(&self, arg: &Type) -> bool {
+        match arg {
+            Type::Projection(_) => true,
+            Type::Var(v) => self.solver.var_is_projection(*v),
+            _ => false,
+        }
+    }
+
     fn check_targ_variance(
         &mut self,
         variance: Variance,
+        param: &Quantified,
         got: &Type,
         want: &Type,
     ) -> Result<(), SubsetError> {
+        if self.is_projected_arg(got) || self.is_projected_arg(want) {
+            return self.check_targ_variance_projected(variance, param, got, want);
+        }
         match variance {
             Variance::Covariant => self.is_subset_eq(got, want),
             Variance::Contravariant => self.is_subset_eq(want, got),
@@ -3861,6 +3876,63 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             // type-argument compatibility entirely.
             Variance::Invariant | Variance::Bivariant => self.is_consistent(got, want),
         }
+    }
+
+    #[inline(never)]
+    fn check_targ_variance_projected(
+        &mut self,
+        variance: Variance,
+        param: &Quantified,
+        got: &Type,
+        want: &Type,
+    ) -> Result<(), SubsetError> {
+        let got_proj = match got {
+            Type::Projection(p) => Some(Cow::Borrowed(p)),
+            Type::Var(v) => self.solver.var_projection(*v).map(Cow::Owned),
+            _ => None,
+        };
+        let want_proj = match want {
+            Type::Projection(p) => Some(Cow::Borrowed(p)),
+            Type::Var(v) => self.solver.var_projection(*v).map(Cow::Owned),
+            _ => None,
+        };
+        // Compute effective existential bounds `(lower, upper)` where `None` lower means `Never`
+        // (unconstrained below) and `None` upper means `param.upper_bound()` (unconstrained above).
+        fn effective_bounds<'a>(
+            variance: Variance,
+            arg: &'a Type,
+            proj: Option<&'a TypeProjection>,
+        ) -> (Option<&'a Type>, Option<&'a Type>) {
+            let (lo, hi) = match proj {
+                Some(TypeProjection::Out(t)) => (None, Some(t.as_ref())),
+                Some(TypeProjection::In(t)) => (Some(t.as_ref()), None),
+                Some(TypeProjection::Star) => (None, None),
+                None => (Some(arg), Some(arg)),
+            };
+            match variance {
+                Variance::Covariant => (None, hi),
+                Variance::Contravariant => (lo, None),
+                Variance::Invariant | Variance::Bivariant => (lo, hi),
+            }
+        }
+        let (got_lo, got_hi) = effective_bounds(variance, got, got_proj.as_deref());
+        let (want_lo, want_hi) = effective_bounds(variance, want, want_proj.as_deref());
+        if let Some(want_hi) = want_hi {
+            match got_hi {
+                Some(got_hi) => self.is_subset_eq(got_hi, want_hi)?,
+                None => {
+                    let upper = param.upper_bound(&self.type_order, &self.solver.heap);
+                    self.is_subset_eq(&upper, want_hi)?;
+                }
+            }
+        }
+        if let Some(want_lo) = want_lo {
+            match got_lo {
+                Some(got_lo) => self.is_subset_eq(want_lo, got_lo)?,
+                None => self.is_subset_eq(want_lo, &self.solver.heap.mk_never())?,
+            }
+        }
+        Ok(())
     }
 
     fn intvar_targ_for_compare(arg: &Type, env: &dyn TypeEnv) -> Result<Type, SubsetError> {

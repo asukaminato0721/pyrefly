@@ -617,6 +617,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 errors,
                 |arg| self.heap.mk_typeform(arg),
             ),
+            SpecialForm::Out => self.apply_unary_special_form(
+                SpecialForm::Out.to_string(),
+                arguments,
+                range,
+                TypeFormContext::TypeExpression,
+                errors,
+                |arg| self.heap.mk_out_projection(arg),
+            ),
+            SpecialForm::In => self.apply_unary_special_form(
+                SpecialForm::In.to_string(),
+                arguments,
+                range,
+                TypeFormContext::TypeExpression,
+                errors,
+                |arg| self.heap.mk_in_projection(arg),
+            ),
             SpecialForm::Annotated if arguments.len() > 1 => {
                 let (mut inner, mut inner_metadata) =
                     self.expr_untype_annotated_arg(&arguments[0], type_argument_context, errors);
@@ -648,6 +664,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             | SpecialForm::LiteralString
             | SpecialForm::Never
             | SpecialForm::NoReturn
+            | SpecialForm::Star
             | SpecialForm::TypeAlias
             | SpecialForm::TypedDict => self.error(
                 errors,

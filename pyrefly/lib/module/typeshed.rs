@@ -15,6 +15,8 @@ use std::sync::LazyLock;
 use anyhow::Context as _;
 use anyhow::anyhow;
 use dupe::Dupe;
+use pyrefly_bundled::PYREFLY_EXTENSIONS_PATH;
+use pyrefly_bundled::PYREFLY_EXTENSIONS_STUB;
 use pyrefly_bundled::TYPESHED_OVERLAY_DIR;
 use pyrefly_bundled::bundled_typeshed;
 use pyrefly_bundled::bundled_typeshed_paths;
@@ -113,7 +115,9 @@ fn bundle_file(path: PathBuf) -> BundleFile {
 impl BundledStub for BundledTypeshedStdlib {
     fn new() -> anyhow::Result<Self> {
         let declared = parse_versions(bundled_typeshed_versions())?;
-        let paths = bundled_typeshed_paths();
+        let mut paths = bundled_typeshed_paths();
+        let pyrefly_extensions_path = PathBuf::from(PYREFLY_EXTENSIONS_PATH);
+        let pyrefly_extensions_module = ModuleName::from_str("pyrefly_extensions");
         let overlays = paths
             .iter()
             .filter_map(|path| {
@@ -124,8 +128,28 @@ impl BundledStub for BundledTypeshedStdlib {
                 )
             })
             .collect::<anyhow::Result<_>>()?;
-        let bundle = Bundle::new(paths.into_iter().map(bundle_file), bundled_typeshed)?;
-        let versions = resolve_versions(bundle.modules(), &declared)?;
+        paths.push(pyrefly_extensions_path.clone());
+        let bundle = Bundle::new(paths.into_iter().map(bundle_file), move || {
+            let mut files = bundled_typeshed()?;
+            files.insert(
+                pyrefly_extensions_path.clone(),
+                PYREFLY_EXTENSIONS_STUB.to_owned(),
+            );
+            Ok(files)
+        })?;
+        let mut versions = resolve_versions(
+            bundle
+                .modules()
+                .filter(|module| *module != pyrefly_extensions_module),
+            &declared,
+        )?;
+        versions.insert(
+            pyrefly_extensions_module,
+            VersionRange {
+                min: PythonVersion::new(3, 0, 0),
+                max: None,
+            },
+        );
         Ok(Self {
             bundle,
             versions,

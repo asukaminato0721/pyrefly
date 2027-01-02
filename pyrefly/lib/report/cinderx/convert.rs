@@ -467,6 +467,7 @@ pub(crate) fn type_to_structured(
         | Type::ArgsValue(_)
         | Type::KwargsValue(_)
         | Type::Unpack(..)
+        | Type::Projection(_)
         | Type::TypeForm(_)
         | Type::Sentinel(_)
         | Type::ElementOfTypeVarTuple(_)

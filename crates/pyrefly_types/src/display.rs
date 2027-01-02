@@ -72,6 +72,7 @@ use crate::types::SuperObj;
 use crate::types::TArgs;
 use crate::types::TParams;
 use crate::types::Type;
+use crate::types::TypeProjection;
 use crate::types::UnpackKind;
 
 enum HoverParamRow {
@@ -1712,6 +1713,17 @@ impl<'a> TypeDisplayContext<'a> {
                 output.write_str("]")
             }
             Type::SpecialForm(x) => write!(output, "{x}"),
+            Type::Projection(proj) => match proj {
+                TypeProjection::Out(inner) => {
+                    output.write_str("out ")?;
+                    self.fmt_helper_generic(inner, false, output)
+                }
+                TypeProjection::In(inner) => {
+                    output.write_str("in ")?;
+                    self.fmt_helper_generic(inner, false, output)
+                }
+                TypeProjection::Star => output.write_str("*"),
+            },
             Type::Ellipsis => output.write_str("..."),
             Type::Falsy => output.write_str("Falsy"),
             Type::Truthy => output.write_str("Truthy"),

@@ -12,6 +12,8 @@ use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Param;
 use pyrefly_types::callable::ParamList;
+use pyrefly_types::callable::Params;
+use pyrefly_types::callable::PrefixParam;
 use pyrefly_types::callable::Required;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
@@ -23,24 +25,32 @@ use pyrefly_types::literal::Lit;
 use pyrefly_types::quantified::AnchorIndex;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_types::quantified::QuantifiedId;
 use pyrefly_types::quantified::QuantifiedIdentity;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::quantified::QuantifiedOrigin;
+use pyrefly_types::simplify::unions;
 use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_alias::TypeAliasData;
 use pyrefly_types::type_var::PreInferenceVariance;
 use pyrefly_types::type_var::Restriction;
+use pyrefly_types::type_var::Variance;
+use pyrefly_types::types::BoundMethodType;
 use pyrefly_types::types::Forall;
 use pyrefly_types::types::Forallable;
+use pyrefly_types::types::OverloadType;
 use pyrefly_types::types::Substitution;
 use pyrefly_types::types::TArgs;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::Type;
+use pyrefly_types::types::TypeProjection;
 use pyrefly_util::display::commas_iter;
 use pyrefly_util::display::count;
 use pyrefly_util::prelude::SliceExt;
+use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
+use starlark_map::small_map::SmallMap;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
@@ -52,6 +62,27 @@ use crate::error::context::TypeCheckContext;
 use crate::error::context::TypeCheckKind;
 use crate::solver::shape::type_as_intvar_solution;
 use crate::solver::solver::QuantifiedHandle;
+
+/// Polarity of a type position when substituting use-site type projections.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectionPolarity {
+    Covariant,
+    Contravariant,
+}
+
+impl ProjectionPolarity {
+    fn flip(self) -> Self {
+        match self {
+            Self::Covariant => Self::Contravariant,
+            Self::Contravariant => Self::Covariant,
+        }
+    }
+}
+
+enum ProjectedArg {
+    Exact(Type),
+    Projected { lower: Type, upper: Type },
+}
 
 /// Format a generic entity for implicit-any error messages, e.g.
 /// `` class `Foo[T, *Ts]` `` (or `` class `Foo` `` when there are no tparams).
@@ -177,10 +208,471 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Forallable::TypeAlias(TypeAliasData::Value(mut alias)) = forall.body else {
             return forall.apply_targs(targs);
         };
+        if self.has_projected_targs(&targs) {
+            self.substitute_projected_targs_into_type(
+                &targs,
+                alias.as_type_mut(),
+                None,
+                ProjectionPolarity::Covariant,
+                false,
+            );
+            return Forallable::TypeAlias(TypeAliasData::Value(alias)).as_type();
+        }
         if budget.substitute(alias.as_type_mut(), &targs, 0).is_err() {
             return self.alias_specialization_limit(&alias.name, range, errors);
         }
         Forallable::TypeAlias(TypeAliasData::Value(alias)).as_type()
+    }
+
+    pub(crate) fn has_projected_targs(&self, targs: &TArgs) -> bool {
+        targs.as_slice().iter().any(|ty| match ty {
+            Type::Projection(_) => true,
+            Type::Var(v) => self.solver().var_is_projection(*v),
+            _ => false,
+        })
+    }
+
+    /// Substitute `targs` into an ancestor `ClassType` (for superclass lookup), preserving
+    /// soundness when `targs` contains use-site type projections.
+    #[inline(never)]
+    pub(crate) fn substitute_class_type_with_targs(
+        &self,
+        ancestor: &ClassType,
+        targs: &TArgs,
+    ) -> ClassType {
+        if !self.has_projected_targs(targs) {
+            return ancestor.substitute_with(&targs.substitution(), self);
+        }
+        let mut ty = self.heap.mk_class_type(ancestor.clone());
+        self.substitute_projected_targs_into_type(
+            targs,
+            &mut ty,
+            None,
+            ProjectionPolarity::Covariant,
+            false,
+        );
+        match ty {
+            Type::ClassType(cls) => cls,
+            _ => unreachable!("covariant projection substitution of a ClassType stays a ClassType"),
+        }
+    }
+
+    /// Substitute `targs` into `ty` with variance-aware handling of use-site projections.
+    ///
+    /// When `skip_first_param_flip` is `true`, the first parameter (`self`) of a top-level
+    /// method signature is substituted at `pol` rather than `pol.flip()`, because the receiver
+    /// shares the existential type argument of the projected instance.
+    pub(crate) fn substitute_projected_targs_into_type(
+        &self,
+        targs: &TArgs,
+        ty: &mut Type,
+        receiver: Option<&Type>,
+        pol: ProjectionPolarity,
+        skip_first_param_flip: bool,
+    ) {
+        if !self.has_projected_targs(targs) {
+            match receiver {
+                Some(receiver) => targs.substitute_into_member(ty, receiver),
+                None => targs.substitute_into_mut(ty),
+            }
+            return;
+        }
+        let map: SmallMap<QuantifiedId<'_>, ProjectedArg> = targs
+            .iter_paired()
+            .map(|(param, arg)| {
+                let arg = if matches!(arg, Type::Var(_)) {
+                    self.solver().expand(arg.clone(), self)
+                } else {
+                    arg.clone()
+                };
+                let entry = match arg {
+                    Type::Projection(TypeProjection::Out(upper)) => ProjectedArg::Projected {
+                        lower: self.heap.mk_never(),
+                        upper: *upper,
+                    },
+                    Type::Projection(TypeProjection::In(lower)) => ProjectedArg::Projected {
+                        lower: *lower,
+                        upper: param.upper_bound(self, self.heap),
+                    },
+                    Type::Projection(TypeProjection::Star) => ProjectedArg::Projected {
+                        lower: self.heap.mk_never(),
+                        upper: param.upper_bound(self, self.heap),
+                    },
+                    other => ProjectedArg::Exact(other),
+                };
+                (param.id(), entry)
+            })
+            .collect();
+        self.subst_type_projected(ty, targs, &map, receiver, pol, skip_first_param_flip);
+    }
+
+    fn subst_callable_projected(
+        &self,
+        callable: &mut Callable,
+        targs: &TArgs,
+        map: &SmallMap<QuantifiedId<'_>, ProjectedArg>,
+        receiver: Option<&Type>,
+        pol: ProjectionPolarity,
+        skip_first_param_flip: bool,
+    ) {
+        match &mut callable.params {
+            Params::List(params) | Params::Partial(params) => {
+                for (i, param) in params.items_mut().iter_mut().enumerate() {
+                    let param_pol = if i == 0 && skip_first_param_flip {
+                        pol
+                    } else {
+                        pol.flip()
+                    };
+                    match param {
+                        Param::PosOnly(_, ty, req)
+                        | Param::Pos(_, ty, req)
+                        | Param::KwOnly(_, ty, req) => {
+                            self.subst_type_projected(ty, targs, map, receiver, param_pol, false);
+                            if let Required::Optional(Some(default)) = req
+                                && let Some(default_ty) = &mut default.ty
+                            {
+                                self.subst_type_projected(
+                                    default_ty, targs, map, receiver, param_pol, false,
+                                );
+                            }
+                        }
+                        Param::Varargs(_, ty) | Param::Kwargs(_, ty) => {
+                            self.subst_type_projected(ty, targs, map, receiver, param_pol, false);
+                        }
+                    }
+                }
+            }
+            Params::ParamSpec(prefix, pspec) => {
+                for (i, param) in prefix.iter_mut().enumerate() {
+                    let param_pol = if i == 0 && skip_first_param_flip {
+                        pol
+                    } else {
+                        pol.flip()
+                    };
+                    match param {
+                        PrefixParam::PosOnly(_, ty, req) | PrefixParam::Pos(_, ty, req) => {
+                            self.subst_type_projected(ty, targs, map, receiver, param_pol, false);
+                            if let Required::Optional(Some(default)) = req
+                                && let Some(default_ty) = &mut default.ty
+                            {
+                                self.subst_type_projected(
+                                    default_ty, targs, map, receiver, param_pol, false,
+                                );
+                            }
+                        }
+                    }
+                }
+                self.subst_type_projected(pspec, targs, map, receiver, pol.flip(), false);
+            }
+            Params::Ellipsis | Params::Materialization => {}
+        }
+        self.subst_type_projected(&mut callable.ret, targs, map, receiver, pol, false);
+    }
+
+    fn subst_type_projected(
+        &self,
+        ty: &mut Type,
+        targs: &TArgs,
+        map: &SmallMap<QuantifiedId<'_>, ProjectedArg>,
+        receiver: Option<&Type>,
+        pol: ProjectionPolarity,
+        skip_first_param_flip: bool,
+    ) {
+        match ty {
+            Type::SelfType(_) => {
+                if let Some(receiver) = receiver {
+                    *ty = receiver.clone();
+                }
+            }
+            Type::Quantified(q) => {
+                if let Some(entry) = map.get(&q.id()) {
+                    *ty = match entry {
+                        ProjectedArg::Exact(t) => t.clone(),
+                        ProjectedArg::Projected { lower, upper } => match pol {
+                            ProjectionPolarity::Covariant => upper.clone(),
+                            ProjectionPolarity::Contravariant => lower.clone(),
+                        },
+                    };
+                }
+            }
+            Type::Callable(callable) => {
+                self.subst_callable_projected(
+                    callable,
+                    targs,
+                    map,
+                    receiver,
+                    pol,
+                    skip_first_param_flip,
+                );
+            }
+            Type::Function(func) => {
+                self.subst_callable_projected(
+                    &mut func.signature,
+                    targs,
+                    map,
+                    receiver,
+                    pol,
+                    skip_first_param_flip,
+                );
+                if let Some(meta) = &mut func.metadata.flags.property_metadata {
+                    self.subst_type_projected(&mut meta.getter, targs, map, receiver, pol, true);
+                }
+            }
+            Type::Forall(forall) => match &mut forall.body {
+                Forallable::Function(func) => {
+                    self.subst_callable_projected(
+                        &mut func.signature,
+                        targs,
+                        map,
+                        receiver,
+                        pol,
+                        skip_first_param_flip,
+                    );
+                    if let Some(meta) = &mut func.metadata.flags.property_metadata {
+                        self.subst_type_projected(
+                            &mut meta.getter,
+                            targs,
+                            map,
+                            receiver,
+                            pol,
+                            true,
+                        );
+                    }
+                }
+                Forallable::Callable(callable) => {
+                    self.subst_callable_projected(
+                        callable,
+                        targs,
+                        map,
+                        receiver,
+                        pol,
+                        skip_first_param_flip,
+                    );
+                }
+                Forallable::TypeAlias(ta) => match ta {
+                    TypeAliasData::Value(alias) => {
+                        self.subst_type_projected(
+                            alias.as_type_mut(),
+                            targs,
+                            map,
+                            receiver,
+                            pol,
+                            false,
+                        );
+                    }
+                    TypeAliasData::Ref(r) => {
+                        r.args = Some(targs.clone().without_specialization());
+                    }
+                },
+            },
+            Type::Overload(overload) => {
+                for sig in overload.signatures.iter_mut() {
+                    match sig {
+                        OverloadType::Function(func) => {
+                            self.subst_callable_projected(
+                                &mut func.signature,
+                                targs,
+                                map,
+                                receiver,
+                                pol,
+                                skip_first_param_flip,
+                            );
+                        }
+                        OverloadType::Forall(forall) => {
+                            self.subst_callable_projected(
+                                &mut forall.body.signature,
+                                targs,
+                                map,
+                                receiver,
+                                pol,
+                                skip_first_param_flip,
+                            );
+                        }
+                    }
+                }
+                if let Some(meta) = &mut overload.metadata.flags.property_metadata {
+                    self.subst_type_projected(&mut meta.getter, targs, map, receiver, pol, true);
+                }
+            }
+            Type::BoundMethod(bm) => {
+                self.subst_type_projected(&mut bm.obj, targs, map, receiver, pol, false);
+                match &mut bm.func {
+                    BoundMethodType::Function(func) => {
+                        self.subst_callable_projected(
+                            &mut func.signature,
+                            targs,
+                            map,
+                            receiver,
+                            pol,
+                            true,
+                        );
+                    }
+                    BoundMethodType::Forall(forall) => {
+                        self.subst_callable_projected(
+                            &mut forall.body.signature,
+                            targs,
+                            map,
+                            receiver,
+                            pol,
+                            true,
+                        );
+                    }
+                    BoundMethodType::Overload(overload) => {
+                        for sig in overload.signatures.iter_mut() {
+                            match sig {
+                                OverloadType::Function(func) => {
+                                    self.subst_callable_projected(
+                                        &mut func.signature,
+                                        targs,
+                                        map,
+                                        receiver,
+                                        pol,
+                                        true,
+                                    );
+                                }
+                                OverloadType::Forall(forall) => {
+                                    self.subst_callable_projected(
+                                        &mut forall.body.signature,
+                                        targs,
+                                        map,
+                                        receiver,
+                                        pol,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Type::ClassType(cls) | Type::SpecializedClassDef(cls) => {
+                let class_obj = cls.class_object().dupe();
+                let mentions_projected = |t: &Type| {
+                    t.any(|leaf| {
+                        matches!(leaf, Type::Quantified(q)
+                            if matches!(map.get(&q.id()), Some(ProjectedArg::Projected { .. })))
+                    })
+                };
+                let any_projected_in_args = cls.targs().as_slice().iter().any(mentions_projected);
+                if !any_projected_in_args {
+                    cls.visit_mut(&mut |child| {
+                        self.subst_type_projected(child, targs, map, receiver, pol, false);
+                    });
+                    return;
+                }
+                let variances = self.type_order().get_variance_from_class(&class_obj);
+                let mut collapse_to_never = false;
+                for (param, arg) in cls.targs_mut().iter_paired_mut() {
+                    if !mentions_projected(arg) {
+                        self.subst_type_projected(arg, targs, map, receiver, pol, false);
+                        continue;
+                    }
+                    match arg {
+                        Type::Projection(TypeProjection::Out(inner)) => {
+                            self.subst_type_projected(inner, targs, map, receiver, pol, false);
+                        }
+                        Type::Projection(TypeProjection::In(inner)) => {
+                            self.subst_type_projected(
+                                inner,
+                                targs,
+                                map,
+                                receiver,
+                                pol.flip(),
+                                false,
+                            );
+                        }
+                        Type::Projection(TypeProjection::Star) => {}
+                        _ => {
+                            let variance = variances.get(param.name());
+                            match variance {
+                                Variance::Covariant => {
+                                    self.subst_type_projected(
+                                        arg, targs, map, receiver, pol, false,
+                                    );
+                                }
+                                Variance::Contravariant => {
+                                    self.subst_type_projected(
+                                        arg,
+                                        targs,
+                                        map,
+                                        receiver,
+                                        pol.flip(),
+                                        false,
+                                    );
+                                }
+                                Variance::Invariant | Variance::Bivariant => {
+                                    let mut lo = arg.clone();
+                                    let mut hi = arg.clone();
+                                    self.subst_type_projected(
+                                        &mut lo,
+                                        targs,
+                                        map,
+                                        receiver,
+                                        ProjectionPolarity::Contravariant,
+                                        false,
+                                    );
+                                    self.subst_type_projected(
+                                        &mut hi,
+                                        targs,
+                                        map,
+                                        receiver,
+                                        ProjectionPolarity::Covariant,
+                                        false,
+                                    );
+                                    if lo == hi {
+                                        *arg = hi;
+                                    } else if pol == ProjectionPolarity::Covariant {
+                                        *arg = if lo.is_never() {
+                                            if hi == param.upper_bound(self, self.heap) {
+                                                self.heap.mk_star_projection()
+                                            } else {
+                                                self.heap.mk_out_projection(hi)
+                                            }
+                                        } else {
+                                            self.heap.mk_in_projection(lo)
+                                        };
+                                    } else {
+                                        collapse_to_never = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if collapse_to_never {
+                    *ty = self.heap.mk_never();
+                    return;
+                }
+                for arg in cls.targs_mut().as_mut() {
+                    arg.transform_mut(&mut |x| {
+                        if let Type::Union(u) = x {
+                            *x = u.map_members(|members| unions(members, self, self.heap));
+                        }
+                    });
+                }
+            }
+            Type::Union(u) => {
+                for member in &mut u.members {
+                    self.subst_type_projected(member, targs, map, receiver, pol, false);
+                }
+                *ty = u.map_members(|members| unions(members, self, self.heap));
+            }
+            Type::TypeAlias(ta) | Type::UntypedAlias(ta)
+                if matches!(**ta, TypeAliasData::Ref(_)) =>
+            {
+                if let TypeAliasData::Ref(r) = &mut **ta {
+                    r.args = Some(targs.clone().without_specialization());
+                } else {
+                    unreachable!("guarded by matches! above");
+                }
+            }
+            _ => {
+                ty.recurse_mut(&mut |child| {
+                    self.subst_type_projected(child, targs, map, receiver, pol, false);
+                });
+            }
+        }
     }
 
     fn alias_specialization_limit(
@@ -545,9 +1037,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         // If the only type param is a ParamSpec and the type argument
                         // is not a parameter expression, then treat the entire type argument list
                         // as a parameter list
-                        checked_targs.push(
-                            self.create_paramspec_value(targs_cursor.consume_for_paramspec_value()),
-                        );
+                        checked_targs.push(self.create_paramspec_value(
+                            targs_cursor.consume_for_paramspec_value(),
+                            range,
+                            errors,
+                        ));
                     }
                     QuantifiedKind::ParamSpec => {
                         checked_targs.push(self.create_next_paramspec_arg(
@@ -632,7 +1126,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 }
                 arg => {
-                    let arg = if arg.is_kind_type_var_tuple() {
+                    let arg = if matches!(arg, Type::Projection(_)) {
+                        self.error(
+                            errors,
+                            range,
+                            ErrorKind::BadSpecialization,
+                            "Type projections cannot be used for a `TypeVarTuple` parameter"
+                                .to_owned(),
+                        )
+                    } else if arg.is_kind_type_var_tuple() {
                         self.error(
                             errors,
                             range,
@@ -672,8 +1174,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn create_paramspec_value(&self, targs: &[Type]) -> Type {
-        let params: Vec<Param> = targs.map(|t| Param::PosOnly(None, t.clone(), Required::Required));
+    fn create_paramspec_value(
+        &self,
+        targs: &[Type],
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Type {
+        let params: Vec<Param> = targs.map(|t| {
+            let ty = if matches!(t, Type::Projection(_)) {
+                self.error(
+                    errors,
+                    range,
+                    ErrorKind::BadSpecialization,
+                    "Type projections cannot be used for a `ParamSpec` parameter".to_owned(),
+                )
+            } else {
+                t.clone()
+            };
+            Param::PosOnly(None, ty, Required::Required)
+        });
         self.heap.mk_param_spec_value(ParamList::new(params))
     }
 
@@ -774,6 +1293,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         range: TextRange,
         errors: &ErrorCollector,
     ) {
+        let (arg, is_projection) = match arg {
+            Type::Projection(TypeProjection::Star) => return,
+            Type::Projection(TypeProjection::Out(inner) | TypeProjection::In(inner)) => {
+                (inner.as_ref(), true)
+            }
+            _ => (arg, false),
+        };
         let tcc = &|| {
             TypeCheckContext::of_kind(TypeCheckKind::TypeVarSpecialization(param.name().clone()))
         };
@@ -809,10 +1335,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     matches!(restriction, Restriction::Constraints(arg_cs)
                         if arg_cs.iter().all(is_constraint))
                 };
-                let is_valid = match arg {
-                    Type::TypeVar(tv) => has_valid_constraints(tv.restriction(self)),
-                    Type::Quantified(q) => has_valid_constraints(&q.restriction(self)),
-                    _ => is_constraint(&arg_for_check()),
+                let is_valid = if is_projection {
+                    self.is_subset_eq(&arg_for_check(), &param.upper_bound(self, self.heap))
+                } else {
+                    match arg {
+                        Type::TypeVar(tv) => has_valid_constraints(tv.restriction(self)),
+                        Type::Quantified(q) => has_valid_constraints(&q.restriction(self)),
+                        _ => is_constraint(&arg_for_check()),
+                    }
                 };
                 if !is_valid {
                     let cs = cs.map(|c| self.for_display(c.clone()));

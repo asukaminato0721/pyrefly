@@ -104,6 +104,7 @@ use crate::alt::answers::SolutionsEntry;
 use crate::alt::answers::SolutionsTable;
 use crate::alt::answers::TraceSideEffects;
 use crate::alt::class::class_field::ClassField;
+use crate::alt::class::targs::ProjectionPolarity;
 use crate::alt::traits::Solve;
 use crate::alt::traits::SolveResult;
 use crate::alt::types::class_metadata::ClassSynthesizedFields;
@@ -4255,7 +4256,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 };
                 if let Some(args) = &r.args {
                     let mut ta = (*ta).clone();
-                    args.substitute_into_mut(ta.as_type_mut());
+                    self.substitute_projected_targs_into_type(
+                        args,
+                        ta.as_type_mut(),
+                        None,
+                        ProjectionPolarity::Covariant,
+                        false,
+                    );
                     Cow::Owned(ta)
                 } else {
                     Cow::Borrowed(ta)

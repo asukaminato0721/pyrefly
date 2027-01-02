@@ -35,17 +35,20 @@ pub enum SpecialForm {
     Concatenate,
     Final,
     Generic,
+    In,
     Literal,
     LiteralString,
     Never,
     NoReturn,
     NotRequired,
     Optional,
+    Out,
     Protocol,
     ReadOnly,
     Required,
     #[display("Self")]
     SelfType,
+    Star,
     Tuple,
     Type,
     TypeAlias,
@@ -58,7 +61,7 @@ pub enum SpecialForm {
 }
 
 impl SpecialForm {
-    pub fn new(name: &Name, annotation: &Expr) -> Option<Self> {
+    pub fn new(name: &Name, annotation: &Expr, allow_pyrefly_extensions: bool) -> Option<Self> {
         let declares_special_form = match annotation {
             Expr::Name(x) => x.id == "_SpecialForm",
             Expr::Subscript(ExprSubscript { value, slice, .. }) => {
@@ -70,7 +73,15 @@ impl SpecialForm {
         if !declares_special_form {
             return None;
         }
-        SpecialForm::from_str(name.as_str()).ok()
+        let special = SpecialForm::from_str(name.as_str()).ok()?;
+        if special.is_pyrefly_extension() && !allow_pyrefly_extensions {
+            return None;
+        }
+        Some(special)
+    }
+
+    pub fn is_pyrefly_extension(self) -> bool {
+        matches!(self, Self::In | Self::Out | Self::Star)
     }
 
     pub fn to_type(self, heap: &TypeHeap) -> Type {
@@ -91,6 +102,7 @@ impl SpecialForm {
             | Self::Never
             | Self::NoReturn
             | Self::SelfType
+            | Self::Star
             | Self::TypeAlias
             | Self::TypedDict => false,
             _ => true,

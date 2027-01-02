@@ -113,6 +113,20 @@ impl Var {
     }
 }
 
+/// A use-site variance projection for a generic type argument (`out T`, `in T`, `*`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Visit, VisitMut, TypeEq, TypeOrd)]
+pub enum TypeProjection {
+    /// Covariant projection (`Out[T]` / `out T`): upper bound `T`, lower bound `Never`.
+    Out(Box<Type>),
+    /// Contravariant projection (`In[T]` / `in T`): lower bound `T`, upper bound is the type
+    /// parameter's upper bound.
+    In(Box<Type>),
+    /// Star projection (`Star` / `*`): lower bound `Never`, upper bound is the type parameter's
+    /// upper bound.
+    Star,
+}
+
 /// Which of the two uses of `Type::Unpack` this is. They are written the same way in an
 /// annotation but displayed differently, and after a TypedDict instance became an ordinary
 /// `ClassType` the inner type no longer distinguishes them.
@@ -490,6 +504,12 @@ impl TArgs {
         }
     }
 
+    pub fn has_projections(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .any(|ty| matches!(ty, Type::Projection(_)))
+    }
+
     pub fn as_mut(&mut self) -> &mut [Type] {
         self.split_mut().1
     }
@@ -624,7 +644,7 @@ impl TArgs {
     }
 
     /// The arguments without the instance specialization.
-    pub(crate) fn without_specialization(self) -> Self {
+    pub fn without_specialization(self) -> Self {
         match &self.0 {
             Some(inner) if inner.specialization.is_some() => {
                 Self::new(inner.tparams.dupe(), self.as_slice().to_vec())
@@ -1330,6 +1350,8 @@ pub enum Type {
     /// The runtime object produced by `Literal[...]`, wrapping its annotation type.
     LiteralAlias(Box<Type>),
     Unpack(Box<Type>, UnpackKind),
+    /// Use-site variance projection (`out T`, `in T`, `*`) for a generic type argument.
+    Projection(TypeProjection),
     TypeVar(TypeVar),
     SpecialForm(SpecialForm),
     Concatenate(Box<[PrefixParam]>, Box<Type>),
@@ -1441,6 +1463,7 @@ impl Visit for Type {
                 metadata.visit(f);
             }
             Type::Unpack(x, _) => x.visit(f),
+            Type::Projection(x) => x.visit(f),
             Type::TypeVar(x) => x.visit(f),
             Type::Sentinel(x) => x.visit(f),
             Type::SpecialForm(x) => x.visit(f),
@@ -1506,6 +1529,7 @@ impl VisitMut for Type {
                 metadata.visit_mut(f);
             }
             Type::Unpack(x, _) => x.visit_mut(f),
+            Type::Projection(x) => x.visit_mut(f),
             Type::TypeVar(x) => x.visit_mut(f),
             Type::Sentinel(x) => x.visit_mut(f),
             Type::SpecialForm(x) => x.visit_mut(f),
@@ -3096,6 +3120,7 @@ impl Type {
             | Type::Annotated(_, _)
             | Type::LiteralAlias(_)
             | Type::Unpack(..)
+            | Type::Projection(_)
             | Type::TypeVar(_)
             | Type::Concatenate(_, _)
             | Type::ParamSpecValue(_)
@@ -3138,24 +3163,30 @@ impl Type {
             return;
         }
         if let Type::ClassType(cls) = self {
+            let materialize_with_bound = |ty: &mut Type, bound: &Type| {
+                let original = ty.clone();
+                ty.materialize_mut(env);
+                // A well-formed type argument satisfies its parameter's bound, so only
+                // subtypes of the (unmaterialized) bound are possible. The shapeless
+                // `IntTuple` is the top of the shape domain, so intersecting with it is a
+                // no-op.
+                if *ty != original
+                    && !matches!(bound, Type::IntTuple(shape) if shape.is_shapeless())
+                {
+                    *ty = Type::Intersect(Box::new((vec![ty.clone(), bound.clone()], ty.clone())));
+                }
+            };
             for (tparam, targ) in cls.targs_mut().iter_paired_mut() {
                 match &*tparam.restriction(env) {
-                    Restriction::Bound(bound) => {
-                        let original = targ.clone();
-                        targ.materialize_mut(env);
-                        // A well-formed type argument satisfies its parameter's bound, so only
-                        // subtypes of the (unmaterialized) bound are possible. The shapeless
-                        // `IntTuple` is the top of the shape domain, so intersecting with it is a
-                        // no-op.
-                        if *targ != original
-                            && !matches!(bound, Type::IntTuple(shape) if shape.is_shapeless())
-                        {
-                            *targ = Type::Intersect(Box::new((
-                                vec![targ.clone(), bound.clone()],
-                                targ.clone(),
-                            )));
+                    Restriction::Bound(bound) => match targ {
+                        Type::Projection(
+                            TypeProjection::Out(inner) | TypeProjection::In(inner),
+                        ) => {
+                            materialize_with_bound(inner, bound);
                         }
-                    }
+                        Type::Projection(TypeProjection::Star) => {}
+                        _ => materialize_with_bound(targ, bound),
+                    },
                     _ => targ.materialize_mut(env),
                 }
             }

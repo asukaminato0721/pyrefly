@@ -2219,17 +2219,18 @@ def exhaustive(value: MyUnion) -> str:
 testcase!(
     test_match_structural_pattern_on_object,
     r#"
+from pyrefly_extensions import Star
 from typing import Any, Mapping, Sequence, assert_type
 
 def mapping_pattern(value: object) -> None:
     match value:
         case {"id": str(x)}:
             assert_type(x, str)
-            assert_type(value, Mapping[Any, Any])
+            assert_type(value, Mapping[Star, Star])
         case {"id": 1, **rest}:
-            assert_type(rest, dict[Any, Any])
+            assert_type(rest, dict[object, object])
         case {}:
-            assert_type(value, Mapping[Any, Any])
+            assert_type(value, Mapping[Star, Star])
         case _:
             assert_type(value, object)
 
@@ -2237,9 +2238,9 @@ def sequence_pattern(value: object) -> None:
     match value:
         case [str(first), *rest]:
             assert_type(first, str)
-            assert_type(value, Sequence[Any])
+            assert_type(value, Sequence[object])
         case ("a", 1):
-            assert_type(value, Sequence[Any])
+            assert_type(value, Sequence[object])
         case _:
             assert_type(value, object)
 "#,
@@ -2261,24 +2262,24 @@ def iterable(value: Iterable[int]) -> None:
 def collection(value: Collection[str]) -> None:
     match value:
         case {"k": v}:
-            assert_type(value, Mapping[str, Any])
+            assert_type(value, Mapping[str, object])
 
 def sized(value: Sized) -> None:
     match value:
         case [x]:
-            assert_type(value, Sequence[Any])
+            assert_type(value, Sequence[object])
 
 def base(value: Base) -> None:
     match value:
         case {"k": v}:
-            reveal_type(value)  # E: revealed type: Base & Mapping[Unknown, Unknown]
+            reveal_type(value)  # E: revealed type: Base & Mapping[*, *]
         case [x]:
-            reveal_type(value)  # E: revealed type: Base & Sequence[Unknown]
+            reveal_type(value)  # E: revealed type: Base & Sequence[*]
 
 def typevar[T](value: T) -> None:
     match value:
         case {"k": v}:
-            reveal_type(value)  # E: revealed type: Mapping[Unknown, Unknown] & T
+            reveal_type(value)  # E: revealed type: Mapping[*, *] & T
 
 # An `Any` subject stays `Any`, so captured values are explicit `Any`s rather than implicit ones.
 def any_subject(value: Any, mixed: Any | Iterable[int]) -> None:
@@ -3008,7 +3009,7 @@ def mapping(m: Mapping[str, int]) -> None:
 def object_subject(o: object) -> None:
     match o:
         case {**rest}:
-            assert_type(rest, dict[Any, Any])
+            assert_type(rest, dict[object, object])
 
 def union(u: dict[str, int] | Mapping[bytes, str] | int) -> None:
     match u:

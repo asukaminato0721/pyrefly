@@ -25,6 +25,7 @@ use pyrefly_types::typed_dict::AnonymousTypedDictInner;
 use pyrefly_types::types::NeverStyle;
 use pyrefly_types::types::SuperObj;
 use pyrefly_types::types::Type;
+use pyrefly_types::types::TypeProjection;
 use pyrefly_types::types::Union;
 use pyrefly_util::lined_buffer::PythonASTRange;
 use serde::Serialize;
@@ -488,6 +489,29 @@ pub(super) fn type_to_indexed_shape(
         ),
         Type::None => indexed_named_leaf(table, "None"),
         Type::SpecialForm(special_form) => indexed_named_leaf(table, special_form.to_string()),
+        Type::Projection(proj) => match proj {
+            TypeProjection::Out(inner) => {
+                let inner = type_to_indexed_shape(context, inner, table);
+                insert_indexed_named(
+                    table,
+                    "pyrefly_extensions.Out",
+                    vec![inner],
+                    None,
+                    Vec::new(),
+                )
+            }
+            TypeProjection::In(inner) => {
+                let inner = type_to_indexed_shape(context, inner, table);
+                insert_indexed_named(
+                    table,
+                    "pyrefly_extensions.In",
+                    vec![inner],
+                    None,
+                    Vec::new(),
+                )
+            }
+            TypeProjection::Star => indexed_named_leaf(table, "pyrefly_extensions.Star"),
+        },
         Type::Ellipsis => indexed_named_leaf(table, "..."),
         Type::Materialization => indexed_named_leaf(table, "Materialization"),
         Type::Falsy => indexed_named_leaf(table, "Falsy"),

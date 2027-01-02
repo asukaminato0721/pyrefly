@@ -584,6 +584,9 @@ impl TypeConverter<'_> {
             // --- Materialization is a solver artifact ---
             PyreflyType::Materialization => builtin("unknown"),
 
+            // --- Type projections have no TSP representation ---
+            PyreflyType::Projection(_) => builtin("unknown"),
+
             // --- `Falsy` and `Truthy` only appear inside an intersection, which converts to its fallback ---
             PyreflyType::Falsy | PyreflyType::Truthy | PyreflyType::HasAttr(_) => {
                 builtin("unknown")

@@ -4771,7 +4771,7 @@ def iterate[T](*items: T | Iterable[T]) -> Iterator[T]:
         if isinstance(item, str):
             yield cast(T, item)
         elif isinstance(item, Iterable):
-            yield from item
+            yield from item  # E: Cannot yield from `Generator[object]`
         else:
             yield item
 "#,

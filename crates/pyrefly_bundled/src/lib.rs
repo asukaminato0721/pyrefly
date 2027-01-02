@@ -54,6 +54,10 @@ pub const BUNDLED_THIRD_PARTY_DIGEST: &[u8; 32] =
 /// identifier, so no import can reach it. `build.rs` spells the same name.
 pub const TYPESHED_OVERLAY_DIR: &str = "pyrefly-overlay";
 
+/// Relative stub path and contents for the built-in `pyrefly_extensions` module.
+pub const PYREFLY_EXTENSIONS_PATH: &str = "pyrefly_extensions.pyi";
+pub const PYREFLY_EXTENSIONS_STUB: &str = include_str!("../pyrefly_extensions.pyi");
+
 #[derive(Clone, Copy)]
 enum PathFilter {
     /// Filter for stdlib files (typeshed/stdlib/...)

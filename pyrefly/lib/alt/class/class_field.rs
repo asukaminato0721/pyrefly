@@ -103,6 +103,7 @@ use crate::alt::callable::AnyTypeSite;
 use crate::alt::class::attrs::attrs_setattr_frozen;
 use crate::alt::class::attrs::is_attrs_function;
 use crate::alt::class::pydantic::pydantic_read_only_reason;
+use crate::alt::class::targs::ProjectionPolarity;
 use crate::alt::types::class_bases::ClassBases;
 use crate::alt::types::class_metadata::ClassMetadata;
 use crate::alt::types::class_metadata::DataclassKind;
@@ -963,13 +964,15 @@ impl ClassField {
         })
     }
 
-    fn as_raw_special_method_type(
+    fn as_raw_special_method_type<Ans: LookupAnswer>(
         &self,
-        heap: &TypeHeap,
+        solver: &AnswersSolver<Ans>,
         instance: &Instance,
-        env: &dyn TypeEnv,
     ) -> Option<Type> {
-        match self.instantiate_for(heap, instance, env).0 {
+        if solver.has_projected_targs(instance.targs) {
+            return solver.as_projected_raw_special_method_type(self, instance);
+        }
+        match self.instantiate_for(solver.heap, instance, solver).0 {
             ClassFieldInner::Descriptor { ty, .. } => Some(ty),
             ClassFieldInner::Method { ty, .. } => Some(ty),
             // `ProxyMethod` is currently only used by ordinary attribute lookup and `__call__`
@@ -993,7 +996,7 @@ impl ClassField {
         solver: &AnswersSolver<Ans>,
         instance: &Instance,
     ) -> Option<Type> {
-        self.as_raw_special_method_type(solver.heap, instance, solver)
+        self.as_raw_special_method_type(solver, instance)
             .and_then(|ty| make_bound_method(solver, instance, ty).ok())
     }
 
@@ -4079,6 +4082,115 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         None
     }
 
+    /// Instantiate a class field for an instance whose `targs` contain use-site projections.
+    /// For mutable attributes, also returns the contravariantly substituted write type.
+    #[inline(never)]
+    fn instantiate_projected_field_for_instance(
+        &self,
+        field: &ClassField,
+        instance: &Instance,
+    ) -> (ClassField, Option<Type>) {
+        let receiver = instance.to_type(self.heap, self);
+        let skip_first_param_flip = match &field.0 {
+            ClassFieldInner::Property { .. } => true,
+            ClassFieldInner::Method { ty, .. } => ty
+                .toplevel_func_metadata()
+                .is_none_or(|meta| !meta.flags.is_staticmethod && !meta.flags.is_classmethod),
+            _ => false,
+        };
+        let projected_write_type = match &field.0 {
+            ClassFieldInner::ClassAttribute {
+                ty,
+                is_classvar: false,
+                read_only_reason: None,
+                descriptor_union: false,
+                ..
+            }
+            | ClassFieldInner::InstanceAttribute {
+                ty,
+                read_only_reason: None,
+                ..
+            } => {
+                let mut write_ty = ty.clone();
+                self.substitute_projected_targs_into_type(
+                    instance.targs,
+                    &mut write_ty,
+                    Some(&receiver),
+                    ProjectionPolarity::Contravariant,
+                    false,
+                );
+                Some(self.normalize_attr_ty(write_ty))
+            }
+            _ => None,
+        };
+        let instantiated = field.instantiate_helper(&mut |ty| {
+            self.substitute_projected_targs_into_type(
+                instance.targs,
+                ty,
+                Some(&receiver),
+                ProjectionPolarity::Covariant,
+                skip_first_param_flip,
+            );
+        });
+        (instantiated, projected_write_type)
+    }
+
+    #[inline(never)]
+    fn as_projected_raw_special_method_type(
+        &self,
+        field: &ClassField,
+        instance: &Instance,
+    ) -> Option<Type> {
+        match self
+            .instantiate_projected_field_for_instance(field, instance)
+            .0
+            .0
+        {
+            ClassFieldInner::Descriptor { ty, .. }
+            | ClassFieldInner::Method { ty, .. }
+            | ClassFieldInner::NestedClass { ty, .. }
+            | ClassFieldInner::Property { ty, .. } => Some(ty),
+            ClassFieldInner::ProxyMethod { .. } | ClassFieldInner::InstanceAttribute { .. } => None,
+            ClassFieldInner::ClassAttribute { ty, .. } => match field.initialization() {
+                ClassFieldInitialization::ClassBody(_) => Some(ty),
+                ClassFieldInitialization::Method
+                | ClassFieldInitialization::ClassMethod
+                | ClassFieldInitialization::Uninitialized { .. }
+                | ClassFieldInitialization::Magic => None,
+            },
+        }
+    }
+
+    #[inline(never)]
+    fn as_projected_instance_attribute(
+        &self,
+        field_name: &Name,
+        field: &ClassField,
+        instance: &Instance,
+        self_quantified: Option<Quantified>,
+    ) -> ClassAttribute {
+        let (instantiated_field, projected_write_type) =
+            self.instantiate_projected_field_for_instance(field, instance);
+        let mut attr = self.build_instance_attribute(
+            field_name,
+            instantiated_field,
+            instance,
+            self_quantified,
+        );
+        if let Some(write_ty) = projected_write_type
+            && let ClassAttribute::ReadWrite {
+                read_type,
+                write_type,
+                ..
+            } = &mut attr
+            && write_type.is_none()
+            && &write_ty != read_type
+        {
+            *write_type = Some(write_ty);
+        }
+        attr
+    }
+
     pub(crate) fn as_instance_attribute(
         &self,
         field_name: &Name,
@@ -4104,7 +4216,30 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             },
             None => instance,
         };
-        match field.instantiate_for(self.heap, instance, self).0 {
+        if self.has_projected_targs(instance.targs) {
+            return self.as_projected_instance_attribute(
+                field_name,
+                field,
+                instance,
+                self_quantified,
+            );
+        }
+        self.build_instance_attribute(
+            field_name,
+            field.instantiate_for(self.heap, instance, self),
+            instance,
+            self_quantified,
+        )
+    }
+
+    fn build_instance_attribute(
+        &self,
+        field_name: &Name,
+        instantiated_field: ClassField,
+        instance: &Instance,
+        self_quantified: Option<Quantified>,
+    ) -> ClassAttribute {
+        match instantiated_field.0 {
             ClassFieldInner::Property { ty, .. } => {
                 // Properties on instances bind to the getter/setter
                 if let Some(getter) = ty.is_property_setter_with_getter() {
@@ -5813,7 +5948,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         .and_then(|member| {
             member
                 .value
-                .as_raw_special_method_type(self.heap, &Instance::of_class(cls), self)
+                .as_raw_special_method_type(self, &Instance::of_class(cls))
         })
     }
 
@@ -6319,7 +6454,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             let new_ty = new_member
                 .value
-                .as_raw_special_method_type(self.heap, &instance, self)?;
+                .as_raw_special_method_type(self, &instance)?;
             Some(new_ty)
         }
     }
@@ -6373,7 +6508,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return None;
         }
         field
-            .as_raw_special_method_type(self.heap, &Instance::of_class(cls), self)
+            .as_raw_special_method_type(self, &Instance::of_class(cls))
             .map(|ty| {
                 match make_bound_classmethod(
                     self.heap,
@@ -6424,9 +6559,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             None
         } else {
             let instance = Instance::of_metaclass(ClassBase::ClassType(cls.clone()), metaclass);
-            let mut ty = attr
-                .value
-                .as_raw_special_method_type(self.heap, &instance, self)?;
+            let mut ty = attr.value.as_raw_special_method_type(self, &instance)?;
             if metadata.is_enum() && attr.defining_class == *self.stdlib.enum_meta().class_object()
             {
                 // The functional enum API creates a subclass of the receiver.
@@ -6445,10 +6578,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     pub(crate) fn resolve_named_tuple_element(&self, cls: &ClassType, name: &Name) -> Option<Type> {
         let field = self.get_class_member(cls.class_object(), name)?;
-        match field
-            .instantiate_for(self.heap, &Instance::of_class(cls), self)
-            .0
-        {
+        let instance = Instance::of_class(cls);
+        let instantiated = if self.has_projected_targs(cls.targs()) {
+            self.instantiate_projected_field_for_instance(&field, &instance)
+                .0
+        } else {
+            field.instantiate_for(self.heap, &instance, self)
+        };
+        match instantiated.0 {
             ClassFieldInner::ClassAttribute {
                 ty,
                 read_only_reason: Some(_),

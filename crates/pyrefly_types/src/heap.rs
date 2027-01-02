@@ -43,6 +43,7 @@ use crate::types::NeverStyle;
 use crate::types::Overload;
 use crate::types::SuperObj;
 use crate::types::Type;
+use crate::types::TypeProjection;
 use crate::types::Union;
 use crate::types::UnionDisplay;
 use crate::types::UnpackKind;
@@ -311,6 +312,26 @@ impl TypeHeap {
     /// Create a `Type::SpecialForm` from a SpecialForm.
     pub fn mk_special_form(&self, special_form: SpecialForm) -> Type {
         Type::SpecialForm(special_form)
+    }
+
+    /// Create a `Type::Projection` from a `TypeProjection`.
+    pub fn mk_projection(&self, projection: TypeProjection) -> Type {
+        Type::Projection(projection)
+    }
+
+    /// Create a covariant use-site projection (`Out[T]`).
+    pub fn mk_out_projection(&self, inner: Type) -> Type {
+        Type::Projection(TypeProjection::Out(Box::new(inner)))
+    }
+
+    /// Create a contravariant use-site projection (`In[T]`).
+    pub fn mk_in_projection(&self, inner: Type) -> Type {
+        Type::Projection(TypeProjection::In(Box::new(inner)))
+    }
+
+    /// Create a star projection (`Star` / `*`).
+    pub fn mk_star_projection(&self) -> Type {
+        Type::Projection(TypeProjection::Star)
     }
 
     /// Create a `Type::Args` from a Quantified.

@@ -77,6 +77,7 @@ mod test {
     mod sys_info;
     mod type_lookup;
     mod type_lookup_popen;
+    mod type_projections;
     mod type_var_tuple;
     mod type_var_tuple_variance;
     mod type_var_use;

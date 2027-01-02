@@ -323,7 +323,7 @@ reveal_type(p.args)  # E: revealed type: tuple[Any, ...]
 reveal_type(p.keywords)  # E: revealed type: dict[str, Any]
 x: object = p
 if isinstance(x, functools.partial):
-    reveal_type(x)  # E: revealed type: partial[Unknown]
+    reveal_type(x)  # E: revealed type: partial[*]
 "#,
 );
 

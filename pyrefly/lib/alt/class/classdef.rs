@@ -251,7 +251,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self.as_superclass(&tuple_class, want)
         } else {
             self.get_ancestor(class.class_object(), want)
-                .map(|ancestor| ancestor.substitute_with(&class.substitution(), self))
+                .map(|ancestor| {
+                    if self.has_projected_targs(class.targs()) {
+                        self.substitute_class_type_with_targs(&ancestor, class.targs())
+                    } else {
+                        ancestor.substitute_with(&class.substitution(), self)
+                    }
+                })
         }
     }
 

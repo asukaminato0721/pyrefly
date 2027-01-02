@@ -159,10 +159,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     pub(crate) fn unwrap_mapping(&self, ty: &Type) -> Option<(Type, Type)> {
         let key = self.fresh_var();
         let value = self.fresh_var();
-        let dict_type = self.heap.mk_class_type(
-            self.stdlib
-                .mapping(key.to_type(self.heap), value.to_type(self.heap)),
-        );
+        let dict_type = self.heap.mk_class_type(self.stdlib.mapping(
+            self.heap.mk_out_projection(key.to_type(self.heap)),
+            value.to_type(self.heap),
+        ));
         if self.is_subset_eq(ty, &dict_type) {
             Some((self.resolve_var(ty, key), self.resolve_var(ty, value)))
         } else {

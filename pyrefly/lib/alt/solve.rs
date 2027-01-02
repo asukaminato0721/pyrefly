@@ -8818,6 +8818,36 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         _ => {}
                     }
                 }
+                // Mapping patterns test key membership at runtime before indexing, so a
+                // mapping whose key parameter is projected (such as `Mapping[*, *]` from
+                // narrowing `object`) permits matching any key and extracts the value's
+                // upper bound without rejecting the key against `Never`.
+                let has_projected_mapping_key = |ty: &Type| {
+                    let is_projected_mapping = |t: &Type| {
+                        matches!(
+                            t,
+                            Type::ClassType(cls)
+                                if self.has_superclass(
+                                    cls.class_object(),
+                                    self.stdlib.mapping_object(),
+                                ) && self
+                                    .as_superclass(cls, self.stdlib.mapping_object())
+                                    .is_some_and(|m| matches!(
+                                        m.targs().as_slice().first(),
+                                        Some(Type::Projection(_))
+                                    ))
+                        )
+                    };
+                    match ty {
+                        Type::Intersect(x) => x.0.iter().any(is_projected_mapping),
+                        _ => is_projected_mapping(ty),
+                    }
+                };
+                if has_projected_mapping_key(binding.ty())
+                    && let Some((_, val_ty)) = self.unwrap_mapping(binding.ty())
+                {
+                    return val_ty;
+                }
                 let arg = CallArg::ty(&key_ty, mapping_key.range());
                 self.call_method_or_error(
                     binding.ty(),
@@ -9419,6 +9449,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         // `body_scopes` side table on `Bindings`.
                         Some(self.untype_self(range, errors))
                     }
+                    Type::SpecialForm(SpecialForm::Star) => Some(self.heap.mk_star_projection()),
                     _ => Some(self.validate_untyped_type_var_context(*t, range, errors, context)),
                 }
             }
@@ -9642,6 +9673,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 range,
                 ErrorKind::InvalidAnnotation,
                 "`ParamSpec` *args is only allowed in an *args annotation".to_owned(),
+            );
+        }
+        let allows_type_projection = matches!(
+            type_form_context,
+            TypeFormContext::TypeArgument(parent) | TypeFormContext::ShapeTypeArgument(parent)
+                if !matches!(parent, TypeFormContext::BaseClassList | TypeFormContext::GenericBase)
+        );
+        if !allows_type_projection && matches!(ty, Type::Projection(_)) {
+            return self.error(
+                errors,
+                range,
+                ErrorKind::InvalidAnnotation,
+                "Type projections (`Out`, `In`, `Star`) are only allowed as type arguments"
+                    .to_owned(),
             );
         }
         if !matches!(

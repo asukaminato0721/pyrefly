@@ -60,6 +60,7 @@ use pyrefly_types::types::Substitution;
 use pyrefly_types::types::TArgs;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::Type;
+use pyrefly_types::types::TypeProjection;
 use pyrefly_types::types::Var;
 use pyrefly_util::display::DisplayWith;
 use pyrefly_util::display::DisplayWithCtx;
@@ -1257,6 +1258,48 @@ impl Solver {
     /// Variables that have not yet been bound will remain as Var.
     ///
     /// In addition, if the type exceeds a large depth, it will be replaced with `Any`.
+    /// Follow already-answered `Var` links shallowly to check whether `v` resolves to a
+    /// `Type::Projection`. Does not mutate or force unsolved variables.
+    pub(crate) fn var_is_projection(&self, mut v: Var) -> bool {
+        let lock = self.variables.lock();
+        let mut steps = 0;
+        while steps < 32 {
+            steps += 1;
+            match &*lock.get(v) {
+                Variable::Answer {
+                    ty: Type::Projection(_),
+                    ..
+                } => return true,
+                Variable::Answer {
+                    ty: Type::Var(next),
+                    ..
+                } => v = *next,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(crate) fn var_projection(&self, mut v: Var) -> Option<TypeProjection> {
+        let lock = self.variables.lock();
+        let mut steps = 0;
+        while steps < 32 {
+            steps += 1;
+            match &*lock.get(v) {
+                Variable::Answer {
+                    ty: Type::Projection(proj),
+                    ..
+                } => return Some(proj.clone()),
+                Variable::Answer {
+                    ty: Type::Var(next),
+                    ..
+                } => v = *next,
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub(crate) fn expand(&self, mut t: Type, env: &dyn TypeEnv) -> Type {
         self.expand_mut(&mut t, env);
         t
@@ -2494,6 +2537,44 @@ impl Solver {
             env,
         )
         .1
+    }
+
+    /// Like `finish_quantified`, but pins unsolved `TypeVar` parameters to star projections
+    /// (when `project_to_star` is true, for `ClassType` targets) or their upper bound (otherwise,
+    /// e.g. for covariant tuple targets) rather than `Unknown`.
+    pub(crate) fn finish_quantified_with_projection(
+        &self,
+        vs: QuantifiedHandle,
+        project_to_star: bool,
+        env: &dyn TypeEnv,
+    ) {
+        if vs.0.is_empty() {
+            return;
+        }
+        let lock = self.variables.lock();
+        for &v in &vs.0 {
+            let mut e = lock.get_mut(v);
+            if let Variable::Quantified {
+                quantified: q,
+                bounds,
+                ..
+            } = &mut *e
+            {
+                let solved = self.solve_bounds(mem::take(bounds), env);
+                *e = if let Some(bound) = solved {
+                    Variable::answer(bound)
+                } else if q.kind() == QuantifiedKind::TypeVar {
+                    let ty = if project_to_star {
+                        self.heap.mk_star_projection()
+                    } else {
+                        q.upper_bound(env, &self.heap)
+                    };
+                    Variable::answer(ty)
+                } else {
+                    Variable::answer(quantified_gradual_type_without_default(q, env))
+                };
+            }
+        }
     }
 
     /// Finish every quantified set registered with a call boundary.

@@ -19,7 +19,7 @@ mod new_type;
 mod pydantic;
 mod pydantic_lax;
 mod synthesized_classes_shared;
-mod targs;
+pub(crate) mod targs;
 mod targs_cursor;
 mod total_ordering;
 mod tparams;

@@ -29,6 +29,7 @@ use pyrefly_types::type_var::Variance;
 use pyrefly_types::types::CallableView;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::Type;
+use pyrefly_types::types::TypeProjection;
 use pyrefly_util::display::DisplayWith;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
@@ -604,8 +605,29 @@ impl<Ans: LookupAnswer> AnswersSolver<'_, '_, Ans> {
             }
             Type::ClassType(class) => {
                 for (param, ty) in class.targs().iter_paired() {
-                    let variance = on_edge(class.class_object(), param);
-                    self.on_type(path.compose(variance), ty, on_edge, on_var);
+                    match ty {
+                        Type::Projection(TypeProjection::Out(inner)) => {
+                            self.on_type(
+                                path.compose_direction(DirectionalVariance::Covariant),
+                                inner,
+                                on_edge,
+                                on_var,
+                            );
+                        }
+                        Type::Projection(TypeProjection::In(inner)) => {
+                            self.on_type(
+                                path.compose_direction(DirectionalVariance::Contravariant),
+                                inner,
+                                on_edge,
+                                on_var,
+                            );
+                        }
+                        Type::Projection(TypeProjection::Star) => {}
+                        _ => {
+                            let variance = on_edge(class.class_object(), param);
+                            self.on_type(path.compose(variance), ty, on_edge, on_var);
+                        }
+                    }
                 }
             }
             Type::Quantified(q) => on_var(q, path.into_state()),

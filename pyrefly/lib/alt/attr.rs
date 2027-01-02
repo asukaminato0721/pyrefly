@@ -3156,6 +3156,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             | Type::TypeLevelDslCall(_)
             | Type::NamedInts(_)
             | Type::Unpack(..)
+            | Type::Projection(_)
             | Type::Concatenate(_, _)
             | Type::ParamSpecValue(_)
             | Type::Materialization

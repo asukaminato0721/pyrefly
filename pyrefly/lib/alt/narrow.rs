@@ -1001,13 +1001,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Run `f` with the freshened instance type produced by unwrapping `right` as class info.
+    /// When `project_unsolved` is true, unsolved `TypeVar` parameters become star projections
+    /// (for class types) or their upper bound (for covariant tuples) instead of `Unknown`.
     fn with_fresh_class_info_target(
         &self,
         left: &Type,
         right: &Type,
+        project_unsolved: bool,
         f: impl FnOnce(Type) -> Type,
     ) -> Option<Type> {
         let (tparams, right) = self.unwrap_class_info_target(left, right)?;
+        let target_is_class_type = matches!(right, Type::ClassType(_));
         let (vs, right) =
             self.solver()
                 .fresh_quantified_ignoring_defaults(&tparams, right, self.uniques, self);
@@ -1015,8 +1019,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // These are safe to ignore, as the only possible specialization errors are handled elsewhere:
         // * If `left` is an invalid specialization, the error has already been reported at its definition site.
         // * Unsafe runtime protocol overlaps are separately checked for in special_calls.rs.
-        let _specialization_errors = self.finish_quantified(vs, false);
-        Some(result)
+        if project_unsolved {
+            self.solver()
+                .finish_quantified_with_projection(vs, target_is_class_type, self);
+            Some(self.solver().expand(result, self))
+        } else {
+            let _specialization_errors = self.finish_quantified(vs, false);
+            Some(result)
+        }
     }
 
     /// Strip top-level `Any` from `ty` for `isinstance` narrowing.
@@ -1116,7 +1126,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Only a known class object establishes the runtime class to test against.
         let is_known_class = matches!(right, Type::ClassDef(_) | Type::SpecializedClassDef(_));
         self.distribute_over_union(left, |l| {
-            self.with_fresh_class_info_target(l, right, |right| {
+            self.with_fresh_class_info_target(l, right, true, |right| {
                 if is_known_class && self.is_numeric_promotion(l, &right) {
                     self.heap.mk_never()
                 } else if right.is_any() {
@@ -1168,7 +1178,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             if definite.is_none() || has_dynamic_alternative {
                 res.push(
-                    self.with_fresh_class_info_target(left, &right, |right| right)
+                    self.with_fresh_class_info_target(left, &right, false, |right| right)
                         .unwrap_or_else(|| left.clone()),
                 );
             }
@@ -1416,7 +1426,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
         let narrow = |left: &Type, right| {
             if let Some(left_untyped) = self.untype_opt(left.clone(), range, errors) {
-                self.with_fresh_class_info_target(&left_untyped, &right, |right| {
+                self.with_fresh_class_info_target(&left_untyped, &right, false, |right| {
                     self.issubclass_result(
                         self.intersect_with_fallback(
                             &left_untyped,
