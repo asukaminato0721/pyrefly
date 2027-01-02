@@ -452,6 +452,7 @@ impl<'a> CallKeyword<'a> {
         solver: &AnswersSolver<Ans>,
         errors: &ErrorCollector,
         owner: &'a Owner<Type>,
+        first_use_vars: &SmallSet<Var>,
         env: &dyn TypeEnv,
     ) -> (Self, bool) {
         let ty = self.value.infer(solver, errors);
@@ -467,7 +468,9 @@ impl<'a> CallKeyword<'a> {
                 .materialize(env);
             (mapped, true)
         } else {
-            solver.solver().materialize_for_overload(&ty, env)
+            solver
+                .solver()
+                .materialize_for_overload(&ty, first_use_vars, env)
         };
         (
             Self {
@@ -556,12 +559,16 @@ impl<'a> CallArg<'a> {
         solver: &AnswersSolver<Ans>,
         errors: &ErrorCollector,
         owner: &'a Owner<Type>,
+        first_use_vars: &SmallSet<Var>,
         env: &dyn TypeEnv,
     ) -> (Self, bool) {
         match self {
             Self::Arg(value) => {
                 let ty = value.infer(solver, errors);
-                let (materialized, changed) = solver.solver().materialize_for_overload(&ty, env);
+                let (materialized, changed) =
+                    solver
+                        .solver()
+                        .materialize_for_overload(&ty, first_use_vars, env);
                 (
                     Self::Arg(CallValue::Plain(TypeOrExpr::Type(
                         owner.push(materialized),
@@ -581,7 +588,9 @@ impl<'a> CallArg<'a> {
                         .materialize(env);
                     (iterable, true)
                 } else {
-                    solver.solver().materialize_for_overload(&ty, env)
+                    solver
+                        .solver()
+                        .materialize_for_overload(&ty, first_use_vars, env)
                 };
                 (
                     Self::Star(

@@ -1238,11 +1238,20 @@ impl Solver {
         result
     }
 
-    /// Materializes gradual types and unsolved partial variables (`PartialContained` and
-    /// `PartialQuantified`) in `ty` for overload disambiguation, returning the materialized
+    /// Materializes gradual types and unsolved first-use partial variables (`PartialContained`
+    /// and `PartialQuantified`) in `ty` for overload disambiguation, returning the materialized
     /// type and whether anything was materialized.
-    pub(crate) fn materialize_for_overload(&self, ty: &Type, env: &dyn TypeEnv) -> (Type, bool) {
-        if !ty.may_contain_placeholder_var() {
+    ///
+    /// Only variables in `first_use_vars` are treated as gradual here: ephemeral empty containers
+    /// or constructors written directly as call arguments (e.g., `[]`, `{}`, `set()`, `([], [])`)
+    /// are meant to be contextually typed by the overload rather than treated as ambiguous.
+    pub(crate) fn materialize_for_overload(
+        &self,
+        ty: &Type,
+        first_use_vars: &SmallSet<Var>,
+        env: &dyn TypeEnv,
+    ) -> (Type, bool) {
+        if first_use_vars.is_empty() || !ty.may_contain_placeholder_var() {
             let materialized = ty.materialize(env);
             let changed = *ty != materialized;
             return (materialized, changed);
@@ -1251,7 +1260,9 @@ impl Solver {
         let mut has_partial = false;
         let mut replaced = expanded.clone();
         replaced.transform_mut(&mut |t| {
-            if let Type::Var(v) = t {
+            if let Type::Var(v) = t
+                && first_use_vars.contains(v)
+            {
                 let lock = self.variables.lock();
                 let variable = lock.get(*v);
                 match &*variable {

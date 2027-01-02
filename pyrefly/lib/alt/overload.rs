@@ -1096,9 +1096,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 }
             }
-            // Placeholder vars from arguments (or `self`) that disagreed across candidate
-            // overloads and were materialized in Step 5. If multiple overloads still survive
-            // Step 5, the call is ambiguous and must not pin these vars to a single overload.
+            // First-use partial vars from arguments that disagreed across candidate overloads
+            // and were materialized in Step 5. If multiple overloads still survive Step 5, the
+            // call is ambiguous and must not pin these vars to a single overload.
             let mut ambiguous_vars: Vec<Var> = Vec::new();
             if matched_overloads.len() > 1 {
                 // Step 5: for each overload, check whether it's the case that all possible
@@ -1111,9 +1111,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // ambiguity in overload selection. This matches pyright, mypy, and ty.
                 let owner = Owner::new();
                 let mut changed = false;
+                let first_use_vars: SmallSet<Var> = self
+                    .active_first_use_types()
+                    .iter()
+                    .flat_map(Type::collect_maybe_placeholder_vars)
+                    .collect();
                 let mut collect_ambiguous_vars = |ty: &Type| {
+                    if first_use_vars.is_empty() {
+                        return;
+                    }
                     for var in ty.collect_maybe_placeholder_vars() {
-                        if !ambiguous_vars.contains(&var) {
+                        if first_use_vars.contains(&var) && !ambiguous_vars.contains(&var) {
                             ambiguous_vars.push(var);
                         }
                     }
@@ -1150,19 +1158,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let changed = &materialized != first;
                     Some((owner.push(materialized), changed))
                 };
-                let materialized_self_obj = self_obj.map(|obj| {
-                    if !should_materialize(ArgumentKey::Positional(0)) {
-                        obj.clone()
-                    } else {
-                        let (materialized, self_changed) =
-                            self.solver().materialize_for_overload(obj, self);
-                        if self_changed {
-                            changed = true;
-                            collect_ambiguous_vars(obj);
-                        }
-                        materialized
-                    }
-                });
                 let self_offset = usize::from(self_obj.is_some());
                 // Re-inferring an expression without a hint can manufacture gradual ambiguity.
                 // Use an agreed lambda type when available, but materialize any genuine `Any`.
@@ -1181,7 +1176,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         {
                             (CallArg::ty(ty, arg.range()), changed)
                         } else {
-                            arg.materialize(self, &materialize_errors, &owner, self)
+                            arg.materialize(
+                                self,
+                                &materialize_errors,
+                                &owner,
+                                &first_use_vars,
+                                self,
+                            )
                         };
                         if arg_changed {
                             changed = true;
@@ -1212,7 +1213,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 changed,
                             )
                         } else {
-                            kw.materialize(self, &materialize_errors, &owner, self)
+                            kw.materialize(self, &materialize_errors, &owner, &first_use_vars, self)
                         };
                         if arg_changed {
                             changed = true;
@@ -1256,7 +1257,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             let res = self.call_overload(
                                 o.func,
                                 metadata,
-                                materialized_self_obj.as_ref(),
+                                self_obj,
                                 &materialized_args,
                                 &materialized_keywords,
                                 arguments_range,

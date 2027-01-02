@@ -126,3 +126,22 @@ def soft_hint(x: RegularNestedList[[1], int]) -> None:
     x or [[1], [2, 3]]
 "#,
 );
+
+testcase!(
+    test_overloaded_regular_nested_list_empty_nested_literal,
+    shape_extensions_env(),
+    r#"
+from typing import Any, assert_type, overload
+from shape_extensions import IntTuple, RegularNestedList
+
+class Array[Shape: IntTuple]: ...
+
+@overload
+def asarray[Shape: IntTuple](x: RegularNestedList[Shape, int]) -> Array[Shape]: ...
+@overload
+def asarray(x: Any) -> Array[IntTuple]: ...
+def asarray(x: Any) -> Any: ...
+
+assert_type(asarray([[], []]), Array[[2, 0]])
+"#,
+);

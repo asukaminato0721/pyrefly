@@ -106,20 +106,36 @@ def test(q):
 );
 
 testcase!(
-    test_ambiguous_overload_on_partial_generic_receiver,
+    test_ephemeral_empty_containers_in_overload_arguments,
     r#"
-from typing import Any, assert_type, overload
+from typing import Any, Generic, TypeVar, assert_type, overload
 
-class Box[T]:
-    @overload
-    def get(self: "Box[int]") -> int: ...
-    @overload
-    def get(self: "Box[str]") -> str: ...
-    def get(self) -> int | str: ...
+T = TypeVar("T")
+U = TypeVar("U")
 
-b = Box()
-assert_type(b.get(), Any)
-assert_type(b, Box[Any])
+class Key(Generic[T]): ...
+
+class Store:
+    @overload
+    def pop(self, key: Key[T], default: T, /) -> T: ...
+    @overload
+    def pop(self, key: Key[T], default: U, /) -> T | U: ...
+    def pop(self, key: Any, default: Any, /) -> Any: ...
+
+def test(
+    store: Store,
+    set_key: Key[set[str]],
+    groups: dict[str, tuple[list[int], list[int]]],
+    d: dict[str, Any],
+) -> None:
+    assert_type(store.pop(set_key, set()), set[str])
+    deposits, receipts = groups.get("k", ([], []))
+    assert_type(deposits, list[int])
+    assert_type(receipts, list[int])
+
+    ethernets = {}
+    ethernets.update(d)
+    assert_type(ethernets, dict[str, Any])
 "#,
 );
 
