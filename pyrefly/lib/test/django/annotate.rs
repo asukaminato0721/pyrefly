@@ -645,14 +645,22 @@ django_testcase!(
     test_annotate_reference_reverse_relations_and_non_fields,
     r#"
 from typing import Any, ClassVar, Final, assert_type
+from django.contrib.auth.models import Permission, User
+from django.contrib.contenttypes.models import ContentType
 from django.db import models
 
 class Author(models.Model):
     name = models.CharField(max_length=10)
 
+class Tag(models.Model):
+    label = models.CharField(max_length=10)
+
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    tags = models.ManyToManyField(Tag, related_name="tagged_books", related_query_name="tagged_book")
     title = models.CharField(max_length=10)
+    draft_label: str = "draft"
+    note: str
     KIND = "book"
     MAX_LEN: ClassVar[int] = 10
     VERSION: Final[int] = 1
@@ -662,6 +670,8 @@ class Book(models.Model):
         return self.title
 
     def helper(self) -> str:
+        self.runtime_attr = "runtime"
+        self.runtime_field = models.CharField(max_length=10)  # type: ignore[bad-assignment]
         return self.title
 
 class Review(models.Model):
@@ -674,7 +684,17 @@ class DefaultBook(models.Model):
 assert_type(Author.objects.annotate(t=models.F("defaultbook__title")).get().t, str | None)
 assert_type(Author.objects.annotate(k=models.F("books")).get().k, int | None)
 assert_type(Author.objects.annotate(k=models.F("defaultbook")).get().k, int | None)
+assert_type(Author.objects.annotate(k=models.F("defaultbook_set")).get().k, Any)
 assert_type(Review.objects.annotate(k=models.F("book__author__books")).get().k, int | None)
+assert_type(Book.objects.annotate(k=models.F("tags")).get().k, int | None)
+assert_type(Book.objects.annotate(t=models.F("tags__label")).get().t, str | None)
+assert_type(Tag.objects.annotate(k=models.F("tagged_book")).get().k, int | None)
+assert_type(Tag.objects.annotate(t=models.F("tagged_book__title")).get().t, str | None)
+assert_type(Tag.objects.annotate(k=models.F("tagged_books")).get().k, Any)
+assert_type(Book.objects.annotate(t=models.F("draft_label")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("note")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("runtime_attr")).get().t, Any)
+assert_type(Book.objects.annotate(t=models.F("runtime_field")).get().t, Any)
 assert_type(Book.objects.annotate(t=models.F("label")).get().t, Any)
 assert_type(Book.objects.annotate(t=models.F("helper")).get().t, Any)
 assert_type(Book.objects.annotate(t=models.F("KIND")).get().t, Any)
@@ -682,6 +702,153 @@ assert_type(Book.objects.annotate(t=models.F("MAX_LEN")).get().t, Any)
 assert_type(Book.objects.annotate(t=models.F("VERSION")).get().t, Any)
 assert_type(Book.objects.annotate(t=models.F("objects")).get().t, Any)
 assert_type(Book.objects.annotate(t=models.F("_state")).get().t, Any)
+assert_type(Book.objects.annotate(k=models.F("author_id")).get().k, int)
+assert_type(Permission.objects.annotate(k=models.F("content_type_id")).get().k, int)
+assert_type(ContentType.objects.annotate(k=models.F("id")).get().k, int)
+assert_type(User.objects.annotate(t=models.F("EMAIL_FIELD")).get().t, Any)
+"#,
+);
+
+django_testcase!(
+    test_annotate_reference_related_query_name_separate_from_accessor,
+    r#"
+from typing import Any, assert_type
+from django.db import models
+from django.db.models.fields.related_descriptors import RelatedManager
+
+def dynamic_query_name() -> str:
+    return "dynamic"
+
+class Author(models.Model):
+    name = models.CharField(max_length=10)
+
+class Place(models.Model):
+    name = models.CharField(max_length=10)
+
+class Book(models.Model):
+    author = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_name="books",
+        related_query_name="written_book",
+    )
+    title = models.CharField(max_length=10)
+
+class HiddenBook(models.Model):
+    author = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_name="+",
+        related_query_name="hidden_book",
+    )
+    title = models.CharField(max_length=10)
+
+class SuppressedBook(models.Model):
+    author = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_name="+",
+    )
+
+class CustomSetBook(models.Model):
+    author = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_name="custom_set",
+    )
+
+class DynamicQueryBook(models.Model):
+    author = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_name="dynamic_books",
+        related_query_name=dynamic_query_name(),
+    )
+
+class MetaDefaultBook(models.Model):
+    author = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_query_name="meta_query_book",
+    )
+    title = models.CharField(max_length=10)
+
+    class Meta:
+        default_related_name = "meta_books"
+
+class Restaurant(models.Model):
+    place = models.OneToOneField(
+        Place,
+        on_delete=models.CASCADE,
+        related_name="dining_spot",
+        related_query_name="eatery",
+    )
+    cuisine = models.CharField(max_length=10)
+
+# Python reverse accessors still follow `related_name` / `default_related_name`.
+assert_type(Author().books, RelatedManager[Book])
+Author().written_book  # E: Object of class `Author` has no attribute `written_book`
+Author().hidden_book  # E: Object of class `Author` has no attribute `hidden_book`
+assert_type(Author().meta_books, RelatedManager[MetaDefaultBook])
+assert_type(Place().dining_spot, Restaurant)
+Place().eatery  # E: Object of class `Place` has no attribute `eatery`
+
+# Query names follow `related_query_name` independently of Python accessors.
+assert_type(Author.objects.annotate(k=models.F("written_book")).get().k, int | None)
+assert_type(Author.objects.annotate(t=models.F("written_book__title")).get().t, str | None)
+assert_type(Author.objects.annotate(k=models.F("books")).get().k, Any)
+
+assert_type(Author.objects.annotate(k=models.F("hidden_book")).get().k, int | None)
+assert_type(Author.objects.annotate(t=models.F("hidden_book__title")).get().t, str | None)
+assert_type(Author.objects.annotate(k=models.F("suppressedbook")).get().k, Any)
+
+assert_type(Author.objects.annotate(k=models.F("custom_set")).get().k, int | None)
+assert_type(Author.objects.annotate(k=models.F("custom")).get().k, Any)
+
+assert_type(Author.objects.annotate(k=models.F("dynamic_books")).get().k, Any)
+
+assert_type(Author.objects.annotate(k=models.F("meta_query_book")).get().k, int | None)
+assert_type(Author.objects.annotate(t=models.F("meta_query_book__title")).get().t, str | None)
+assert_type(Author.objects.annotate(k=models.F("meta_books")).get().k, Any)
+
+assert_type(Place.objects.annotate(k=models.F("eatery")).get().k, int | None)
+assert_type(Place.objects.annotate(t=models.F("eatery__cuisine")).get().t, str | None)
+assert_type(Place.objects.annotate(k=models.F("dining_spot")).get().k, Any)
+"#,
+);
+
+testcase!(
+    test_annotate_reference_cross_module_related_query_name,
+    {
+        let mut env = django_env();
+        env.add(
+            "library",
+            r#"
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=10)
+
+class Book(models.Model):
+    author = models.ForeignKey(
+        Author,
+        on_delete=models.CASCADE,
+        related_name="books",
+        related_query_name="written_book",
+    )
+    title = models.CharField(max_length=10)
+"#,
+        );
+        env
+    },
+    r#"
+from typing import Any, assert_type
+from django.db import models
+from library import Author
+
+assert_type(Author.objects.annotate(k=models.F("written_book")).get().k, int | None)
+assert_type(Author.objects.annotate(t=models.F("written_book__title")).get().t, str | None)
+assert_type(Author.objects.annotate(k=models.F("books")).get().k, Any)
 "#,
 );
 
@@ -698,6 +865,9 @@ class BitHandler:
 class BitField(models.BigIntegerField):
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
 class AbstractMessage(models.Model):
     class Meta:
         abstract = True
@@ -706,12 +876,26 @@ class AbstractMessage(models.Model):
 
 class Message(AbstractMessage):
     title: str = models.CharField(max_length=100)  # type: ignore[bad-assignment]
+    author: Author = models.ForeignKey(Author, on_delete=models.CASCADE)  # type: ignore[bad-assignment]
+    label: str = "draft"
+
+    def reset(self) -> None:
+        self.flags = BitHandler()
 
 row = Message.objects.annotate(
     flags_copy=models.F("flags"),
     title_copy=models.F("title"),
+    author_key=models.F("author"),
+    author_id_copy=models.F("author_id"),
+    author_name=models.F("author__name"),
 ).get()
 assert_type(row.flags_copy, BitHandler)
 assert_type(row.title_copy, str)
+assert_type(row.author_key, int)
+assert_type(row.author_id_copy, int)
+assert_type(row.author_name, str)
+Message.objects.annotate(flags=models.Value(1))  # E: Annotation `flags` conflicts with a field on model `Message`
+Message.objects.annotate(author_id=models.Value(1))  # E: Annotation `author_id` conflicts with a field on model `Message`
+Message.objects.annotate(label=models.Value("ok"))
 "#,
 );

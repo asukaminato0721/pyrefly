@@ -766,27 +766,47 @@ pub(crate) struct DjangoModelMetadata {
 }
 
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq, Default)]
-pub(crate) struct DjangoReverseRelationIndex(SmallMap<Class, ClassSynthesizedFields>);
+pub(crate) struct DjangoReverseRelationIndex {
+    /// Python reverse relation accessors synthesized on each target model.
+    accessors: SmallMap<Class, ClassSynthesizedFields>,
+    /// Reverse relation query names usable in Django ORM expressions on each target model.
+    query_relations: SmallMap<Class, SmallMap<Name, Class>>,
+}
 
 impl DjangoReverseRelationIndex {
-    pub(crate) fn new(map: SmallMap<Class, ClassSynthesizedFields>) -> Self {
-        Self(map)
+    pub(crate) fn new(
+        accessors: SmallMap<Class, ClassSynthesizedFields>,
+        query_relations: SmallMap<Class, SmallMap<Name, Class>>,
+    ) -> Self {
+        Self {
+            accessors,
+            query_relations,
+        }
     }
 
     pub(crate) fn get(&self, cls: &Class) -> Option<&ClassSynthesizedFields> {
-        self.0.get(cls)
+        self.accessors.get(cls)
+    }
+
+    pub(crate) fn get_query_relation(&self, cls: &Class, name: &Name) -> Option<Class> {
+        self.query_relations.get(cls)?.get(name).copied()
     }
 }
 
 impl<'e> DisplayWith<dyn TypeEnv + 'e> for DjangoReverseRelationIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, _env: &(dyn TypeEnv + 'e)) -> fmt::Result {
-        write!(f, "DjangoReverseRelationIndex(len={})", self.0.len())
+        write!(
+            f,
+            "DjangoReverseRelationIndex(accessors={}, query_relations={})",
+            self.accessors.len(),
+            self.query_relations.len()
+        )
     }
 }
 
 impl VisitMut<Type> for DjangoReverseRelationIndex {
     fn recurse_mut(&mut self, f: &mut dyn FnMut(&mut Type)) {
-        for (_, fields) in self.0.iter_mut() {
+        for (_, fields) in self.accessors.iter_mut() {
             fields.recurse_mut(f);
         }
     }
@@ -794,7 +814,7 @@ impl VisitMut<Type> for DjangoReverseRelationIndex {
 
 impl VisitTrait<Type> for DjangoReverseRelationIndex {
     fn recurse<'a>(&'a self, f: &mut dyn FnMut(&'a Type)) {
-        for (_, fields) in self.0.iter() {
+        for (_, fields) in self.accessors.iter() {
             fields.recurse(f);
         }
     }

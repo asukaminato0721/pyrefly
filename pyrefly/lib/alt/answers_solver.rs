@@ -2957,6 +2957,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .reduce(ClassSynthesizedFields::combine)
     }
 
+    pub(crate) fn django_reverse_query_relation(&self, cls: &Class, name: &Name) -> Option<Class> {
+        let lookup = |key| {
+            self.get_from_module(LookupModule::Exact(key), &KeyDjangoRelations)
+                .and_then(|index| index.get_query_relation(cls, name))
+        };
+        let mut result = lookup(cls.module_key());
+        if self.module().key() != cls.module_key() {
+            let local = lookup(self.module().key());
+            result = result.or(local);
+        }
+        // Each module must record its own dependencies, even when another solve already
+        // computed the relation index. Answer lookup memoizes the indices.
+        for key in self.answers.django_model_modules() {
+            let found = lookup(key);
+            result = result.or(found);
+        }
+        result
+    }
+
     /// Access the thread-local state for trace recording.
     pub(crate) fn trace_state(&self) -> &ThreadState {
         self.thread_state

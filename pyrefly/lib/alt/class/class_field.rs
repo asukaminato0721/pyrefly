@@ -429,11 +429,21 @@ impl ClassFieldInitialization {
     }
 }
 
+/// Whether a model class member was declared as a Django `Field`, preserved separately from
+/// any explicit Python attribute annotation.
+#[derive(Debug, Clone, Copy, Default, TypeEq, PartialEq, Eq, Visit, VisitMut)]
+pub(crate) enum DjangoDeclaredFieldKind {
+    #[default]
+    None,
+    Field,
+    ForeignKeyLike,
+}
+
 /// Raw information about an attribute declared somewhere in a class. We need to
 /// know whether it is initialized in the class body in order to determine
 /// both visibility rules and whether method binding should be performed.
 #[derive(Debug, Clone, TypeEq, PartialEq, Eq, Visit, VisitMut)]
-pub(crate) struct ClassField(ClassFieldInner, IsInherited);
+pub(crate) struct ClassField(ClassFieldInner, IsInherited, DjangoDeclaredFieldKind);
 
 pub(crate) enum ClassFieldVariance<'a> {
     Method(&'a Type),
@@ -580,6 +590,7 @@ impl ClassField {
                 is_staticmethod: false,
             },
             IsInherited::Maybe,
+            DjangoDeclaredFieldKind::None,
         )
     }
 
@@ -648,6 +659,7 @@ impl ClassField {
                 read_only_reason: None,
             },
             IsInherited::Maybe,
+            DjangoDeclaredFieldKind::None,
         )
     }
 
@@ -666,6 +678,7 @@ impl ClassField {
                     is_abstract: false,
                 },
                 IsInherited::Maybe,
+                DjangoDeclaredFieldKind::None,
             )
         } else if ty.has_toplevel_func_metadata() {
             // Synthesized methods (like __init__, __eq__, __iter__, etc.)
@@ -677,6 +690,7 @@ impl ClassField {
                     is_classvar,
                 },
                 IsInherited::Maybe,
+                DjangoDeclaredFieldKind::None,
             )
         } else {
             ClassField(
@@ -691,6 +705,7 @@ impl ClassField {
                     is_staticmethod: false,
                 },
                 IsInherited::Maybe,
+                DjangoDeclaredFieldKind::None,
             )
         }
     }
@@ -708,6 +723,7 @@ impl ClassField {
                 is_staticmethod: false,
             },
             IsInherited::Maybe,
+            DjangoDeclaredFieldKind::None,
         )
     }
 
@@ -734,6 +750,7 @@ impl ClassField {
                         is_abstract: *is_abstract,
                     },
                     self.1.clone(),
+                    self.2,
                 )
             }
             ClassFieldInner::Descriptor {
@@ -758,6 +775,7 @@ impl ClassField {
                         descriptor,
                     },
                     self.1.clone(),
+                    self.2,
                 )
             }
             ClassFieldInner::Method {
@@ -777,6 +795,7 @@ impl ClassField {
                         is_classvar: *is_classvar,
                     },
                     self.1.clone(),
+                    self.2,
                 )
             }
             ClassFieldInner::ProxyMethod { target, ty } => {
@@ -788,12 +807,13 @@ impl ClassField {
                         ty,
                     },
                     self.1.clone(),
+                    self.2,
                 )
             }
             ClassFieldInner::NestedClass { ty } => {
                 let mut ty = ty.clone();
                 f(&mut ty);
-                Self(ClassFieldInner::NestedClass { ty }, self.1.clone())
+                Self(ClassFieldInner::NestedClass { ty }, self.1.clone(), self.2)
             }
             ClassFieldInner::ClassAttribute {
                 ty,
@@ -821,6 +841,7 @@ impl ClassField {
                         is_staticmethod: *is_staticmethod,
                     },
                     self.1.clone(),
+                    self.2,
                 )
             }
             ClassFieldInner::InstanceAttribute {
@@ -837,6 +858,7 @@ impl ClassField {
                         read_only_reason: read_only_reason.clone(),
                     },
                     self.1.clone(),
+                    self.2,
                 )
             }
         }
@@ -1214,33 +1236,16 @@ impl ClassField {
         )
     }
 
-    /// Whether this member is a class-body attribute or descriptor with an explicit type
-    /// annotation (excluding `ClassVar`, `Final`, methods, and `staticmethod`).
-    pub(crate) fn is_explicitly_annotated_data_attribute(&self) -> bool {
-        match &self.0 {
-            ClassFieldInner::ClassAttribute {
-                annotation: Some(ann),
-                initialization,
-                is_classvar: false,
-                is_staticmethod: false,
-                ..
-            } => {
-                ann.ty.is_some()
-                    && !ann.is_final()
-                    && !matches!(
-                        initialization,
-                        ClassFieldInitialization::Method | ClassFieldInitialization::ClassMethod
-                    )
-            }
-            ClassFieldInner::Descriptor {
-                annotation: Some(ann),
-                descriptor,
-                ..
-            } => {
-                ann.ty.is_some() && !ann.is_class_var() && !ann.is_final() && !descriptor.is_method
-            }
-            _ => false,
-        }
+    pub(crate) fn django_field_kind(&self) -> DjangoDeclaredFieldKind {
+        self.2
+    }
+
+    pub(crate) fn is_django_field(&self) -> bool {
+        self.2 != DjangoDeclaredFieldKind::None
+    }
+
+    pub(crate) fn is_django_foreign_key_like(&self) -> bool {
+        self.2 == DjangoDeclaredFieldKind::ForeignKeyLike
     }
 
     pub(crate) fn is_uninit_class_var(&self) -> bool {
@@ -2349,8 +2354,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     )
                 {
                     let inherits_setter = match parent_field.value.as_ref() {
-                        ClassField(ClassFieldInner::Property { .. }, _) => true,
-                        ClassField(ClassFieldInner::Descriptor { descriptor, .. }, _) => {
+                        ClassField(ClassFieldInner::Property { .. }, ..) => true,
+                        ClassField(ClassFieldInner::Descriptor { descriptor, .. }, ..) => {
                             direct_annotation.is_none()
                                 || !self
                                     .resolve_descriptor_setter(
@@ -2369,7 +2374,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             ClassFieldInner::ClassAttribute {
                                 is_instance_var, ..
                             },
-                            _,
+                            ..,
                         ) => {
                             inherited_instance_var = *is_instance_var;
                             false
@@ -2379,8 +2384,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     if inherits_setter {
                         // The child uses the inherited setter. IsInherited::No skips
                         // the override check because the field is not redefined.
-                        let ClassField(inner, _) = parent_field.value.into_owned();
-                        return ClassField(inner, IsInherited::No);
+                        let ClassField(inner, _, django_field_kind) =
+                            parent_field.value.into_owned();
+                        return ClassField(inner, IsInherited::No, django_field_kind);
                     }
                 }
 
@@ -2879,35 +2885,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let is_abstract = ty.is_abstract_method();
 
         // Detect if this is a property or descriptor and construct the appropriate variant
-        let class_field = if matches!(field_definition, ClassFieldDefinition::NestedClass { .. }) {
+        let inner = if matches!(field_definition, ClassFieldDefinition::NestedClass { .. }) {
             // Nested classes have their own variant
-            ClassField(ClassFieldInner::NestedClass { ty }, is_inherited)
+            ClassFieldInner::NestedClass { ty }
         } else if let Some((target, ty)) = proxy_method {
-            ClassField(ClassFieldInner::ProxyMethod { target, ty }, is_inherited)
+            ClassFieldInner::ProxyMethod { target, ty }
         } else if ty.is_property_getter() || ty.is_property_setter_with_getter().is_some() {
-            ClassField(ClassFieldInner::Property { ty, is_abstract }, is_inherited)
+            ClassFieldInner::Property { ty, is_abstract }
         } else if let Some(descriptor) = descriptor {
-            ClassField(
-                ClassFieldInner::Descriptor {
-                    ty,
-                    annotation,
-                    descriptor,
-                },
-                is_inherited,
-            )
+            ClassFieldInner::Descriptor {
+                ty,
+                annotation,
+                descriptor,
+            }
         } else if is_method(class, &ty, &initialization, name, annotation.as_ref()) {
             // Use helper functions to compute flags for unions
             let is_abstract_flag = has_any_abstract(&ty);
             let is_classvar = annotation.as_ref().is_some_and(|ann| ann.is_class_var());
-            ClassField(
-                ClassFieldInner::Method {
-                    ty,
-                    is_abstract: is_abstract_flag,
-                    is_function_without_return_annotation,
-                    is_classvar,
-                },
-                is_inherited,
-            )
+            ClassFieldInner::Method {
+                ty,
+                is_abstract: is_abstract_flag,
+                is_function_without_return_annotation,
+                is_classvar,
+            }
         } else {
             // Decide between ClassAttribute and InstanceAttribute
             let is_class_var = annotation.as_ref().is_some_and(|ann| ann.is_class_var());
@@ -2919,25 +2919,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
             match (&initialization, is_class_var, is_enum_value_field) {
                 // Enum `_value_` field: always InstanceAttribute
-                (_, _, true) => ClassField(
-                    ClassFieldInner::InstanceAttribute {
-                        ty,
-                        annotation,
-                        read_only_reason,
-                    },
-                    is_inherited,
-                ),
+                (_, _, true) => ClassFieldInner::InstanceAttribute {
+                    ty,
+                    annotation,
+                    read_only_reason,
+                },
                 // Instance attributes: only those assigned in methods
                 // Note: annotation-only (Uninitialized) fields are treated as ClassAttribute
                 // to avoid false positives, even though semantically they're instance-only
-                (ClassFieldInitialization::Method, false, false) => ClassField(
+                (ClassFieldInitialization::Method, false, false) => {
                     ClassFieldInner::InstanceAttribute {
                         ty,
                         annotation,
                         read_only_reason,
-                    },
-                    is_inherited,
-                ),
+                    }
+                }
                 // Everything else is a class attribute
                 _ => {
                     let is_staticmethod =
@@ -2948,22 +2944,38 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         && (initialization != ClassFieldInitialization::ClassMethod
                             || inherited_instance_var)
                         && !ClassField::is_class_metadata_attribute(name);
-                    ClassField(
-                        ClassFieldInner::ClassAttribute {
-                            ty,
-                            annotation,
-                            initialization: plain_default_initialization.unwrap_or(initialization),
-                            read_only_reason,
-                            descriptor_union,
-                            is_classvar: is_class_var,
-                            is_instance_var,
-                            is_staticmethod,
-                        },
-                        is_inherited,
-                    )
+                    ClassFieldInner::ClassAttribute {
+                        ty,
+                        annotation,
+                        initialization: plain_default_initialization.unwrap_or(initialization),
+                        read_only_reason,
+                        descriptor_union,
+                        is_classvar: is_class_var,
+                        is_instance_var,
+                        is_staticmethod,
+                    }
                 }
             }
         };
+        let django_field_kind = match &inner {
+            ClassFieldInner::Descriptor { ty, annotation, .. }
+            | ClassFieldInner::ClassAttribute { ty, annotation, .. }
+            | ClassFieldInner::InstanceAttribute { ty, annotation, .. } => self
+                .django_declared_field_kind(
+                    class,
+                    metadata,
+                    name,
+                    ty,
+                    annotation.as_ref(),
+                    field_definition,
+                    range,
+                ),
+            ClassFieldInner::Property { .. }
+            | ClassFieldInner::Method { .. }
+            | ClassFieldInner::ProxyMethod { .. }
+            | ClassFieldInner::NestedClass { .. } => DjangoDeclaredFieldKind::None,
+        };
+        let class_field = ClassField(inner, is_inherited, django_field_kind);
 
         // *** Everything below here is for validation only and has no impact on downstream analysis ***
 

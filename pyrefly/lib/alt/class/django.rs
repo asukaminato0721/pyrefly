@@ -8,6 +8,7 @@
 use std::iter;
 
 use pyrefly_config::error_kind::ErrorKind;
+use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::is_python_identifier;
@@ -54,6 +55,7 @@ use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::class::class_field::ClassAttribute;
 use crate::alt::class::class_field::ClassField;
+use crate::alt::class::class_field::DjangoDeclaredFieldKind;
 use crate::alt::class::class_metadata::inherits_known_class;
 use crate::alt::class::enums::VALUE_PROP;
 use crate::alt::types::class_metadata::ClassMetadata;
@@ -175,6 +177,7 @@ fn has_keyword_true(call_expr: &ExprCall, name: &Name) -> bool {
 }
 
 const RELATED_NAME: Name = Name::new_static("related_name");
+const RELATED_QUERY_NAME: Name = Name::new_static("related_query_name");
 
 const RELATED_MANAGER: Name = Name::new_static("RelatedManager");
 
@@ -578,7 +581,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return true;
         }
         if let Some(member) = self.get_non_synthesized_class_member(model, name)
-            && self.is_django_field_type(&member.ty())
+            && member.is_django_field()
         {
             return true;
         }
@@ -586,11 +589,86 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && !base_name.is_empty()
             && let Some(member) =
                 self.get_non_synthesized_class_member(model, &Name::new(base_name))
-            && self.is_django_foreign_key_like_type(&member.ty())
+            && member.is_django_foreign_key_like()
         {
             return true;
         }
         false
+    }
+
+    pub(crate) fn django_declared_field_kind(
+        &self,
+        class: &Class,
+        metadata: &ClassMetadata,
+        name: &Name,
+        ty: &Type,
+        annotation: Option<&Annotation>,
+        field_definition: &ClassFieldDefinition,
+        range: TextRange,
+    ) -> DjangoDeclaredFieldKind {
+        if !metadata.is_django_model() || annotation.is_some_and(|ann| ann.is_class_var()) {
+            return DjangoDeclaredFieldKind::None;
+        }
+        let kind_for_type = |ty: &Type| {
+            if self.is_django_foreign_key_like_type(ty) {
+                DjangoDeclaredFieldKind::ForeignKeyLike
+            } else if self.is_django_field_type(ty) {
+                DjangoDeclaredFieldKind::Field
+            } else {
+                DjangoDeclaredFieldKind::None
+            }
+        };
+        match field_definition {
+            ClassFieldDefinition::AssignedInBody { value, .. } => {
+                let kind = kind_for_type(ty);
+                if kind != DjangoDeclaredFieldKind::None {
+                    return kind;
+                }
+                if annotation.and_then(|ann| ann.ty.as_ref()).is_none() {
+                    return DjangoDeclaredFieldKind::None;
+                }
+                // Preserve that the initializer declared a Django `Field` even when an explicit
+                // annotation overrides the Python attribute type (e.g. `flags: BitHandler = BitField()`).
+                let init_ty = match value.as_ref() {
+                    ExprOrBinding::Expr(expr) => self.expr_infer(expr, &self.error_swallower()),
+                    ExprOrBinding::Binding(binding) => self
+                        .solve_binding(binding, range, &self.error_swallower())
+                        .into_ty(),
+                };
+                let init_ty = self.solver().force(init_ty, self);
+                kind_for_type(&init_ty)
+            }
+            ClassFieldDefinition::DeclaredByAnnotation { .. }
+            | ClassFieldDefinition::DefinedInMethod { .. } => {
+                if matches!(
+                    field_definition,
+                    ClassFieldDefinition::DeclaredByAnnotation { .. }
+                ) {
+                    let kind = kind_for_type(ty);
+                    if kind != DjangoDeclaredFieldKind::None {
+                        return kind;
+                    }
+                }
+                if Ast::is_mangled_attr(name) {
+                    return DjangoDeclaredFieldKind::None;
+                }
+                self.get_mro_for_class(class)
+                    .ancestors(self.stdlib)
+                    .find_map(|ancestor| {
+                        self.get_non_synthesized_field_from_current_class_only(
+                            ancestor.class_object(),
+                            name,
+                        )
+                    })
+                    .map_or(DjangoDeclaredFieldKind::None, |parent| {
+                        parent.django_field_kind()
+                    })
+            }
+            ClassFieldDefinition::DefinedWithoutAssign { .. } => kind_for_type(ty),
+            ClassFieldDefinition::MethodLike { .. }
+            | ClassFieldDefinition::NestedClass { .. }
+            | ClassFieldDefinition::DeclaredWithoutAnnotation => DjangoDeclaredFieldKind::None,
+        }
     }
 
     fn is_django_field_type(&self, ty: &Type) -> bool {
@@ -1124,7 +1202,110 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         nullable
     }
 
-    /// Resolve a literal Django field path, including traversal through related managers.
+    /// Resolve a single query field or relation segment on a Django model.
+    ///
+    /// Query names are resolved from positive Django evidence (annotations, declared Django
+    /// fields, primary keys, `<fk>_id` attnames, and reverse query names), never from arbitrary
+    /// Python attributes or Python reverse accessor names.
+    fn django_query_field_type(&self, model: &ClassType, name: &Name) -> Option<Type> {
+        let base = self.heap.mk_class_type(model.clone());
+        if let Some(ty) = self.django_annotated_fields(&base).get(name) {
+            return Some(ty.clone());
+        }
+        let model_cls = model.class_object();
+        if !self.get_metadata_for_class(model_cls).is_django_model() {
+            return None;
+        }
+        if *name == PK {
+            return self.get_pk_field_type(model_cls).map(|(ty, _)| ty);
+        }
+        if let Some(member) = self.get_non_synthesized_class_member(model_cls, name)
+            && member.is_django_field()
+        {
+            let ty = if let Some(mut query_type) = self.django_field_query_type(&member.ty()) {
+                if !model.targs().is_empty() {
+                    model.targs().substitute_into_member(&mut query_type, &base);
+                }
+                query_type
+            } else {
+                self.attr_infer_for_type(
+                    &base,
+                    name,
+                    TextRange::default(),
+                    &self.error_swallower(),
+                    None,
+                )
+            };
+            // A forward many-to-many relation joins to the target model and may match no rows.
+            return Some(self.distribute_over_union(&ty, |member| {
+                if let Type::ClassType(manager) = member
+                    && self.is_django_manager_type(member)
+                    && let Some(base) =
+                        self.django_known_base(manager, KnownClass::DjangoBaseManager)
+                    && let Some(target) = base.targs().as_slice().first()
+                {
+                    self.union(target.clone(), self.heap.mk_none())
+                } else {
+                    member.clone()
+                }
+            }));
+        }
+        if *name == ID
+            && self
+                .get_metadata_for_class(model_cls)
+                .django_model_metadata()
+                .is_some_and(|meta| meta.custom_primary_key_field.is_none())
+        {
+            return self.get_pk_field_type(model_cls).map(|(ty, _)| ty);
+        }
+        if let Some(fk_name) = name.as_str().strip_suffix("_id")
+            && !fk_name.is_empty()
+            && let fk_name = Name::new(fk_name)
+            && let Some(fk_member) = self.get_non_synthesized_class_member(model_cls, &fk_name)
+            && fk_member.is_django_foreign_key_like()
+        {
+            let fk_ty = self
+                .django_field_query_type(&fk_member.ty())
+                .unwrap_or_else(|| {
+                    self.attr_infer_for_type(
+                        &base,
+                        &fk_name,
+                        TextRange::default(),
+                        &self.error_swallower(),
+                        None,
+                    )
+                });
+            return Some(self.distribute_over_union(&fk_ty, |member| {
+                if member.is_none() {
+                    member.clone()
+                } else if let Type::ClassType(cls) = member
+                    && self
+                        .get_metadata_for_class(cls.class_object())
+                        .is_django_model()
+                {
+                    self.get_pk_field_type(cls.class_object())
+                        .map(|(pk, _)| pk)
+                        .unwrap_or_else(|| self.heap.mk_any_implicit())
+                } else {
+                    self.heap.mk_any_implicit()
+                }
+            }));
+        }
+        let mro = self.get_mro_for_class(model_cls);
+        let reverse_source = iter::once(model_cls)
+            .chain(
+                mro.ancestors_no_object()
+                    .iter()
+                    .map(ClassType::class_object)
+                    .take_while(|cls| !cls.is(KnownClass::DjangoModel)),
+            )
+            .filter(|cls| self.get_metadata_for_class(cls).is_django_model())
+            .find_map(|cls| self.django_reverse_query_relation(cls, name));
+        // A reverse relation uses a SQL left join and can have no matching rows.
+        reverse_source.map(|source| self.union(self.instantiate(&source), self.heap.mk_none()))
+    }
+
+    /// Resolve a literal Django field path across model fields and relations.
     fn django_expression_reference(&self, source: &Type, row: &Type) -> Type {
         let Type::Literal(lit) = source else {
             return self.heap.mk_any_implicit();
@@ -1134,94 +1315,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let mut ty = row.clone();
         for part in path.split("__") {
+            let name = Name::new(part);
             ty = self.distribute_over_union(&ty, |base| {
                 if base.is_none() {
                     return base.clone();
                 }
-                let related_manager = match base {
-                    Type::ClassType(cls) => {
-                        self.django_known_base(cls, KnownClass::DjangoBaseManager)
-                    }
-                    _ => None,
-                };
-                let base = if let Some(manager) = &related_manager {
-                    manager
-                        .targs()
-                        .as_slice()
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| self.heap.mk_any_implicit())
-                } else {
-                    base.clone()
-                };
-                let mut name = Name::new(part);
-                if let Some(ty) = self.django_annotated_fields(&base).get(&name) {
-                    return ty.clone();
-                }
-                let Type::ClassType(model) = &base else {
+                let Type::ClassType(model) = base else {
                     return self.heap.mk_any_implicit();
                 };
-                if !self
-                    .get_metadata_for_class(model.class_object())
-                    .is_django_model()
-                {
-                    return self.heap.mk_any_implicit();
-                }
-                let declared = self.get_non_synthesized_class_member_and_defining_class(
-                    model.class_object(),
-                    &name,
-                );
-                let field_type = declared.as_ref().map(|member| member.value.ty());
-                let ty = if let Some(query_type) = field_type
-                    .as_ref()
-                    .and_then(|ty| self.django_field_query_type(ty))
-                {
-                    query_type
-                } else {
-                    let is_django_field = field_type.as_ref().is_some_and(|ty| {
-                        ty.as_unions().iter().all(|member| {
-                            matches!(member, Type::ClassType(field)
-                                if self.inherits_from_django_field(field.class_object()))
-                        })
-                    });
-                    let is_annotated_field = declared.as_ref().is_some_and(|member| {
-                        !member.defining_class.is(KnownClass::DjangoModel)
-                            && member.value.is_explicitly_annotated_data_attribute()
-                    }) && field_type
-                        .as_ref()
-                        .is_some_and(|ty| !self.is_django_manager_type(ty));
-                    let generated = declared.is_none()
-                        && (((name == ID || name.ends_with("_id"))
-                            && self.get_class_member(model.class_object(), &name).is_some())
-                            || self
-                                .django_reverse_relations(model.class_object())
-                                .is_some_and(|fields| fields.get(&name).is_some()));
-                    if !is_django_field && !is_annotated_field && !generated && name != PK {
-                        // Default reverse query names omit the accessor's `_set` suffix.
-                        let reverse = Name::new(format!("{part}_set"));
-                        if declared.is_some()
-                            || !self
-                                .django_reverse_relations(model.class_object())
-                                .is_some_and(|fields| fields.get(&reverse).is_some())
-                        {
-                            return self.heap.mk_any_implicit();
-                        }
-                        name = reverse;
-                    }
-                    self.attr_infer_for_type(
-                        &base,
-                        &name,
-                        TextRange::default(),
-                        &self.error_swallower(),
-                        None,
-                    )
-                };
-                if related_manager.is_some() {
-                    // A reverse relation can have no matching rows in a left join.
-                    self.union(ty, self.heap.mk_none())
-                } else {
-                    ty
-                }
+                self.django_query_field_type(model, &name)
+                    .unwrap_or_else(|| self.heap.mk_any_implicit())
             });
         }
         self.distribute_over_union(&ty, |ty| {
@@ -1233,20 +1336,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // A query returns a relation's stored key, rather than a model instance.
                 self.get_pk_field_type(cls.class_object())
                     .map(|(ty, _)| ty)
-                    .unwrap_or_else(|| self.heap.mk_any_implicit())
-            } else if self.is_django_manager_type(ty)
-                && let Type::ClassType(manager) = ty
-            {
-                // A reverse relation or M2M manager returns the related model's key or None.
-                self.django_known_base(manager, KnownClass::DjangoBaseManager)
-                    .and_then(|base| base.targs().as_slice().first().cloned())
-                    .and_then(|target| match target {
-                        Type::ClassType(target) => self
-                            .get_pk_field_type(target.class_object())
-                            .map(|(ty, _)| ty),
-                        _ => None,
-                    })
-                    .map(|key| self.union(key, self.heap.mk_none()))
                     .unwrap_or_else(|| self.heap.mk_any_implicit())
             } else {
                 ty.clone()
@@ -1431,17 +1520,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 DjangoSpecialization::Field { query_type, .. } => Some(query_type.clone()),
                 _ => None,
             },
-            Type::Union(_) => {
-                let mut found = false;
-                let result = self.distribute_over_union(ty, |member| {
-                    if let Some(query_type) = self.django_field_query_type(member) {
-                        found = true;
-                        query_type
-                    } else {
-                        member.clone()
-                    }
-                });
-                found.then_some(result)
+            Type::Union(union) => {
+                let members = union
+                    .members
+                    .iter()
+                    .map(|member| self.django_field_query_type(member))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(self.unions(members))
             }
             _ => None,
         }
@@ -2656,10 +2741,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // Attribute lookup handles cycles between models' primary keys.
             let pk_type = if self
                 .get_non_synthesized_class_member(model, pk_field_name)
-                .is_some_and(|field| {
-                    matches!(field.ty(), Type::ClassType(field)
-                        if self.is_foreign_key_like_field(field.class_object()))
-                }) {
+                .is_some_and(|field| field.is_django_foreign_key_like())
+            {
                 self.attr_infer_for_type(
                     &pk_type,
                     &PK,
@@ -2804,7 +2887,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         _range: TextRange,
         _errors: &ErrorCollector,
     ) -> DjangoReverseRelationIndex {
-        let mut per_class = SmallMap::new();
+        let mut per_class_accessors = SmallMap::new();
+        let mut per_class_query_relations = SmallMap::new();
 
         for candidate_class in &binding.classes {
             let Some(source_class) = &self.get_idx(candidate_class.class_idx).0 else {
@@ -2847,33 +2931,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 {
                     continue;
                 }
-                let Some(related_name) = self.django_related_name(
+                if let Some(related_name) = self.django_related_name(
                     call_expr,
                     source_class,
                     relation_kind,
                     &default_related_name,
-                ) else {
-                    continue;
-                };
-                let Some(related_type) =
+                ) && let Some(related_type) =
                     self.django_reverse_field_type(relation_kind, source_class)
-                else {
-                    continue;
-                };
-
-                per_class
-                    .entry(*target_class)
-                    .or_insert_with(SmallMap::new)
-                    .insert(related_name, ClassSynthesizedField::new(related_type));
+                {
+                    per_class_accessors
+                        .entry(*target_class)
+                        .or_insert_with(SmallMap::new)
+                        .insert(related_name, ClassSynthesizedField::new(related_type));
+                }
+                if let Some(query_name) = self.django_related_query_name(
+                    call_expr,
+                    source_class,
+                    relation_kind,
+                    &default_related_name,
+                ) {
+                    per_class_query_relations
+                        .entry(*target_class)
+                        .or_insert_with(SmallMap::new)
+                        .insert(query_name, *source_class);
+                }
             }
         }
 
         let mut reverse_relations = SmallMap::new();
-        for (class, fields) in per_class.into_iter_hashed() {
+        for (class, fields) in per_class_accessors.into_iter_hashed() {
             reverse_relations.insert_hashed(class, ClassSynthesizedFields::new(fields));
         }
 
-        DjangoReverseRelationIndex::new(reverse_relations)
+        DjangoReverseRelationIndex::new(reverse_relations, per_class_query_relations)
     }
 
     fn django_relation_kind(&self, expr: &Expr) -> Option<DjangoRelationKind> {
@@ -3021,6 +3111,75 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             name.push_str("_set");
         }
         Name::new(name)
+    }
+
+    /// Resolve the reverse query name (`related_query_name`) for a relational field, which
+    /// Django uses in `F(...)` and queryset lookups independently of the Python accessor name.
+    fn django_related_query_name(
+        &self,
+        call_expr: &ExprCall,
+        source_class: &Class,
+        relation_kind: DjangoRelationKind,
+        default_related_name: &DjangoDefaultRelatedName<'_>,
+    ) -> Option<Name> {
+        let has_unpacked_kwargs = call_expr
+            .arguments
+            .keywords
+            .iter()
+            .any(|kw| kw.arg.is_none());
+        let has_starred_args = call_expr
+            .arguments
+            .args
+            .iter()
+            .any(|arg| arg.is_starred_expr());
+        let positional_arg = |index: Option<usize>| {
+            (!has_starred_args)
+                .then_some(index)
+                .flatten()
+                .and_then(|index| call_expr.arguments.args.get(index))
+        };
+        let (related_name_pos, related_query_name_pos) = match relation_kind {
+            DjangoRelationKind::ForeignKey => (Some(2), Some(3)),
+            DjangoRelationKind::ManyToMany => (Some(1), Some(2)),
+            DjangoRelationKind::OneToOne => (None, None),
+        };
+        let explicit_query_name = find_keyword(call_expr, &RELATED_QUERY_NAME)
+            .or_else(|| positional_arg(related_query_name_pos));
+        match explicit_query_name {
+            Some(Expr::StringLiteral(lit)) if !lit.value.is_empty() => {
+                return self.format_related_name(lit.value.to_str(), source_class, false);
+            }
+            Some(Expr::NoneLiteral(_) | Expr::StringLiteral(_)) => {}
+            None => {
+                if has_unpacked_kwargs || has_starred_args {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let explicit_related_name =
+            find_keyword(call_expr, &RELATED_NAME).or_else(|| positional_arg(related_name_pos));
+        match explicit_related_name {
+            Some(Expr::StringLiteral(lit)) if !lit.value.is_empty() => {
+                return self.format_related_name(lit.value.to_str(), source_class, false);
+            }
+            Some(Expr::NoneLiteral(_) | Expr::StringLiteral(_)) => {}
+            None => {
+                if has_unpacked_kwargs || has_starred_args {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        match default_related_name {
+            DjangoDefaultRelatedName::Implicit => {
+                Some(Name::new(source_class.name(self).as_str().to_lowercase()))
+            }
+            DjangoDefaultRelatedName::Literal(raw) => {
+                self.format_related_name(raw, source_class, true)
+            }
+            DjangoDefaultRelatedName::Suppressed => None,
+        }
     }
 
     fn format_related_name(
